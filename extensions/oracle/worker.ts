@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { appendFile, readFile, rm, watch } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
 import { BrowserSession } from "./browser.ts";
 import { getOracleJobsDir, getOracleStatePath, getProviderSpec } from "./config.ts";
@@ -17,11 +17,14 @@ import {
   normalizeConversationKey,
   readJobFromDir,
   releaseExclusiveProcessLock,
+  removeRetainedArchive,
   writeJsonAtomic,
   writeTextAtomic,
   type OracleJob,
   type OracleJobPhase,
 } from "./jobs.ts";
+import chatgptDriver from "./providers/chatgpt.ts";
+import grokDriver from "./providers/grok.ts";
 import type { ProviderDriver } from "./providers/types.ts";
 
 async function appendLog(logPath: string, line: string): Promise<void> {
@@ -86,13 +89,14 @@ async function waitForCapacitySlot(job: OracleJob, signal: AbortSignal): Promise
 }
 
 async function loadProviderDriver(provider: OracleJob["provider"], overrideModulePath?: string): Promise<ProviderDriver> {
-  const moduleUrl = overrideModulePath
-    ? new URL(`file://${resolve(overrideModulePath)}`).href
-    : new URL(`./providers/${provider}.ts`, import.meta.url).href;
-  const loaded = (await import(moduleUrl)) as { default?: ProviderDriver; run?: ProviderDriver["run"] };
-  if (loaded.default && typeof loaded.default.run === "function") return loaded.default;
-  if (typeof loaded.run === "function") return { run: loaded.run };
-  throw new Error(`Provider module ${moduleUrl} does not export a valid ProviderDriver.`);
+  if (overrideModulePath) {
+    const moduleUrl = pathToFileURL(resolve(overrideModulePath)).href;
+    const loaded = (await import(moduleUrl)) as { default?: ProviderDriver; run?: ProviderDriver["run"] };
+    if (loaded.default && typeof loaded.default.run === "function") return loaded.default;
+    if (typeof loaded.run === "function") return { run: loaded.run };
+    throw new Error(`Provider module ${moduleUrl} does not export a valid ProviderDriver.`);
+  }
+  return provider === "chatgpt" ? chatgptDriver : grokDriver;
 }
 
 export interface RunWorkerOptions {
@@ -256,6 +260,7 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
         : String(error);
     const now = new Date().toISOString();
     await log(cancelled ? "Cancelled." : `Failed: ${error instanceof Error ? (error.stack ?? error.message) : message}`);
+    await removeRetainedArchive(job);
     await persist({
       status: cancelled ? "cancelled" : "failed",
       phase: cancelled ? "cancelled" : "failed",
@@ -274,7 +279,14 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
 }
 
 const isDirectEntry =
-  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+  Boolean(process.argv[1]) &&
+  (() => {
+    try {
+      return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+    } catch {
+      return resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+    }
+  })();
 
 if (isDirectEntry) {
   const targetJobDir = process.argv[2];

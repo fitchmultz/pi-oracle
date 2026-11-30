@@ -128,23 +128,16 @@ export function buildPlatformBuildCommand(targetName = "ubuntu", packageName = "
   lines.push("");
   lines.push('echo "=== platform dependencies ==="');
   lines.push('DEPS_EXIT=0');
-  if (targetName === "ubuntu") {
-    lines.push('if command -v zstd >/dev/null 2>&1; then ZSTD_INSTALL_EXIT=0; else echo "zstd missing on Ubuntu target; use a smoke image with zstd installed before running platform smoke"; ZSTD_INSTALL_EXIT=1; fi');
-  } else {
-    lines.push('if command -v zstd >/dev/null 2>&1; then ZSTD_INSTALL_EXIT=0; else echo "zstd missing on macOS target; install it on the host before running platform smoke"; ZSTD_INSTALL_EXIT=1; fi');
-  }
-  lines.push('if [ "$ZSTD_INSTALL_EXIT" -ne 0 ]; then DEPS_EXIT=1; fi');
-  lines.push('AGENT_BROWSER_BIN="$(command -v agent-browser || true)"');
-  lines.push('if [ -n "$AGENT_BROWSER_BIN" ]; then AGENT_BROWSER_INSTALL_EXIT=0; else echo "agent-browser missing on target PATH; install it in target setup before running platform smoke"; AGENT_BROWSER_INSTALL_EXIT=1; fi');
+  lines.push('AGENT_BROWSER_BIN="$PWD/node_modules/.bin/agent-browser"');
+  lines.push('if [ ! -x "$AGENT_BROWSER_BIN" ]; then AGENT_BROWSER_BIN="$(command -v agent-browser || true)"; fi');
+  lines.push('if [ -n "$AGENT_BROWSER_BIN" ] && "$AGENT_BROWSER_BIN" --version >/dev/null 2>&1; then AGENT_BROWSER_INSTALL_EXIT=0; else echo "bundled agent-browser unavailable after npm ci"; AGENT_BROWSER_INSTALL_EXIT=1; fi');
   lines.push('if [ "$AGENT_BROWSER_INSTALL_EXIT" -ne 0 ]; then DEPS_EXIT=1; fi');
-  lines.push('echo "PLATFORM_ZSTD_INSTALL_EXIT=$ZSTD_INSTALL_EXIT"');
   lines.push('echo "PLATFORM_AGENT_BROWSER_INSTALL_EXIT=$AGENT_BROWSER_INSTALL_EXIT"');
   lines.push('echo "PLATFORM_DEPS_EXIT=$DEPS_EXIT"');
-  lines.push('command -v zstd || true');
   lines.push('if [ -n "$AGENT_BROWSER_BIN" ]; then echo "$AGENT_BROWSER_BIN"; fi');
   lines.push("");
   lines.push('echo "=== platform verification ==="');
-  lines.push('AGENT_BROWSER_PATH="$AGENT_BROWSER_BIN" npm run verify:oracle:platform 2>&1');
+  lines.push('env -u AGENT_BROWSER_PATH -u PI_ORACLE_AGENT_BROWSER_BIN npm run verify:oracle:platform 2>&1');
   lines.push('TEST_EXIT=$?');
   lines.push('echo "PLATFORM_NPM_TEST_EXIT=$TEST_EXIT"');
   lines.push("");

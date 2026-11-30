@@ -95,8 +95,9 @@ export async function probeProviderAuthInPage(
   if (provider === "chatgpt") {
     return session.evalJson<ProviderAuthProbe>(
       `(async () => {
-        const href = location.href;
-        const onOrigin = href.startsWith("https://chatgpt.com") || href.startsWith("https://chat.openai.com");
+        const onOrigin =
+          location.protocol === "https:" &&
+          (location.hostname === "chatgpt.com" || location.hostname === "chat.openai.com");
         if (!onOrigin) return JSON.stringify({ authenticated: false, reason: "redirected" });
         const hasLoginBtn = Array.from(document.querySelectorAll("button, a")).some((el) =>
           /^Log in$/i.test((el.textContent || "").trim())
@@ -124,8 +125,7 @@ export async function probeProviderAuthInPage(
 
   return session.evalJson<ProviderAuthProbe>(
     `(() => {
-      const href = location.href;
-      if (!href.startsWith("https://grok.com")) {
+      if (location.protocol !== "https:" || location.hostname !== "grok.com") {
         return JSON.stringify({ authenticated: false, reason: "redirected" });
       }
       const accountBtn = document.querySelector('button[aria-label^="Account menu"]');

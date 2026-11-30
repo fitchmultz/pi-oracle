@@ -4,8 +4,7 @@ FROM cimg/node:24.21
 USER root
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends zstd rsync \
+  && apt-get install -y --no-install-recommends rsync \
   && rm -rf /var/lib/apt/lists/*
-RUN npm install -g npm \
-  && npm install -g --allow-scripts=agent-browser agent-browser
+RUN npm install -g npm
 USER circleci

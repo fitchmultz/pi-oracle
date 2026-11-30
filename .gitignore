@@ -10,6 +10,7 @@ node_modules/
 .scratchpad.md
 progress.md
 review.md
+extensions/oracle/worker.mjs
 
 # CueLoop local/runtime state (do not commit)
 .cueloop/

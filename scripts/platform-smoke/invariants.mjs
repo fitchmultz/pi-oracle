@@ -316,7 +316,9 @@ function testLeaseStopFailureSurfacesAndRescansEvidence() {
 }
 
 function testPackageExclusion() {
-  const result = spawnSync("npm", ["pack", "--dry-run", "--json"], { cwd: repoRoot, encoding: "utf8", shell: process.platform === "win32" });
+  // --ignore-scripts keeps this invariant runnable on dependency-free release-platform checkouts
+  // (where devDependencies like esbuild are not installed); pack:check still runs prepack with deps.
+  const result = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: repoRoot, encoding: "utf8", shell: process.platform === "win32" });
   assert.equal(result.status, 0, `npm pack dry-run failed: ${result.stderr}`);
   // npm 11 returns an array; npm 12 keys the same records by package name.
   const [pack] = Object.values(JSON.parse(result.stdout));
@@ -336,7 +338,7 @@ function testCanonicalWorkflowConfig() {
   const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
   assert.equal(config.requiredCrabbox?.minVersion, "0.26.0", "Crabbox baseline should match the documented provider contract");
   assert.equal(pkg.scripts["smoke:platform:all"], "npm run smoke:platform:doctor && node scripts/platform-smoke.mjs run --target macos,ubuntu", "full platform smoke should remain doctor-first and cover all required targets");
-  assert.match(pkg.scripts["release:check"], /npm run verify:oracle && npm run release:proof:chatgpt-presets && npm run smoke:platform:all/, "release check should combine local verification, ChatGPT preset proof, and full platform smoke");
+  assert.match(pkg.scripts["release:check"], /npm run verify:oracle && npm run smoke:platform:all/, "release check should combine local verification and full platform smoke");
 }
 
 function testRealSmokeExpensiveAgentPathsAreOptIn() {

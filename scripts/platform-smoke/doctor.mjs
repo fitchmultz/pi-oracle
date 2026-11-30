@@ -69,8 +69,8 @@ function runCrabboxDoctor(cbox, label, args, timeout = 120_000) {
 }
 
 function runTargetToolProbe(cbox, targetName, config) {
-  const required = ["node", "npm", "git", "tar", "rsync", "zstd", "agent-browser"];
-  const command = `missing=""; for tool in ${required.join(" ")}; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done; if [ -n "$missing" ]; then echo "missing=$missing"; exit 1; fi; zstd --version >/dev/null && agent-browser --version >/dev/null && echo tools-ok`;
+  const required = ["node", "npm", "git", "rsync"];
+  const command = `missing=""; for tool in ${required.join(" ")}; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done; if [ -n "$missing" ]; then echo "missing=$missing"; exit 1; fi; echo tools-ok`;
   const baseArgs = buildTargetBaseArgs(targetName, config);
   if (targetName === "macos") baseArgs.push("--reclaim");
   const { status, signal, error, stdout, stderr } = spawnSync(cbox, ["run", ...baseArgs, "--no-sync", "--shell", command], {

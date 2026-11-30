@@ -582,6 +582,7 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
   const latest = readJobFromDir(jobDir) ?? job;
   if (isTerminalStatus(latest.status)) return latest;
 
+  await removeRetainedArchive(latest);
   const now = new Date().toISOString();
   const next: OracleJob = {
     ...latest,
@@ -595,7 +596,7 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
   return next;
 }
 
-async function removeRetainedArchive(job: OracleJob): Promise<void> {
+export async function removeRetainedArchive(job: OracleJob): Promise<void> {
   if (!job.archivePath || job.archiveDeletedAfterUpload) return;
   try {
     const info = await lstat(job.archivePath);
