@@ -250,12 +250,18 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   await writeFile(join(repoDir, "vendor", "lib", "index.js"), "export const vendored = true;\n");
   await mkdir(join(repoDir, "shared-target"), { recursive: true });
   await writeFile(join(repoDir, "shared-target", "util.ts"), "export const u = 1;\n");
+  await writeFile(join(repoDir, "shared-target", "nested.log"), "ignored inside symlinked dir\n");
   await symlink(join(repoDir, "shared-target"), join(repoDir, "linked-dir"));
 
   // Symlinks targeting excluded secret/state paths inside root must also be excluded.
   await symlink(join(repoDir, "secrets"), join(repoDir, "expose-secrets"));
   await symlink(join(repoDir, ".pi"), join(repoDir, "expose-pi"));
   await symlink(join(repoDir, ".env"), join(repoDir, "expose-env.txt"));
+
+  // Symlinks targeting gitignored directories or files inside root must also be excluded.
+  await symlink(join(repoDir, "ignored-dir"), join(repoDir, "public-ignored"));
+  await symlink(join(repoDir, "ignored-dir", "junk.txt"), join(repoDir, "link-ignored.txt"));
+  await symlink(join(repoDir, "debug.log"), join(repoDir, "link-debug.txt"));
 
   await writeFile(join(outsideDir, "host-secret.txt"), "escape!\n");
 
@@ -291,6 +297,10 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   assert.ok(!zstRes.includedPaths.includes("expose-secrets/token.txt"));
   assert.ok(!zstRes.includedPaths.includes("expose-pi/oracle.json"));
   assert.ok(!zstRes.includedPaths.includes("expose-env.txt"));
+  assert.ok(!zstRes.includedPaths.includes("public-ignored/junk.txt"));
+  assert.ok(!zstRes.includedPaths.includes("link-ignored.txt"));
+  assert.ok(!zstRes.includedPaths.includes("link-debug.txt"));
+  assert.ok(!zstRes.includedPaths.includes("linked-dir/nested.log"));
   assert.ok(!zstRes.includedPaths.includes("ignored-dir/junk.txt"));
   assert.ok(!zstRes.includedPaths.includes("debug.log"));
 

@@ -175,6 +175,32 @@ async function listGitFiles(cwd: string, relTarget: string, signal?: AbortSignal
   }
 }
 
+type GitIgnoreChecker = (relPath: string) => Promise<boolean>;
+
+function createGitIgnoreChecker(rootReal: string, signal?: AbortSignal): GitIgnoreChecker {
+  const cache = new Map<string, boolean>();
+  return async (relPath: string): Promise<boolean> => {
+    const normalized = toPosixPath(relPath).replace(/^\/+|\/+$/g, "");
+    if (!normalized || normalized === ".") return false;
+    const cached = cache.get(normalized);
+    if (cached !== undefined) return cached;
+    try {
+      await execFileAsync("git", ["check-ignore", "--quiet", "--", normalized], {
+        cwd: rootReal,
+        encoding: "utf8",
+        signal,
+      });
+      cache.set(normalized, true);
+      return true;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // git check-ignore exits 1 when not ignored, 128 outside a git repo.
+      cache.set(normalized, false);
+      return false;
+    }
+  };
+}
+
 async function walkDirectory(
   rootReal: string,
   dirAbs: string,
@@ -182,6 +208,7 @@ async function walkDirectory(
   out: Set<string>,
   ancestorRealDirs: ReadonlySet<string>,
   signal?: AbortSignal,
+  isGitIgnored?: GitIgnoreChecker,
 ): Promise<void> {
   if (signal?.aborted) throw new Error("Archive collection aborted");
   const dirReal = await realpath(dirAbs);
@@ -196,11 +223,13 @@ async function walkDirectory(
   for (const entry of entries) {
     if (signal?.aborted) throw new Error("Archive collection aborted");
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const entryRealRel = toPosixPath(relative(rootReal, join(dirReal, entry.name)));
     if (entry.isDirectory()) {
       if (ALWAYS_EXCLUDED_DIR_NAMES.has(entry.name) || (!relPrefix && ROOT_EXCLUDED_DIR_NAMES.has(entry.name))) {
         continue;
       }
-      await walkDirectory(rootReal, join(dirReal, entry.name), rel, out, nextAncestors, signal);
+      if (isGitIgnored && entryRealRel && (await isGitIgnored(entryRealRel))) continue;
+      await walkDirectory(rootReal, join(dirReal, entry.name), rel, out, nextAncestors, signal, isGitIgnored);
       continue;
     }
     if (entry.isSymbolicLink()) {
@@ -217,15 +246,17 @@ async function walkDirectory(
       const targetStat = await stat(targetReal);
       const targetRel = toPosixPath(relative(rootReal, targetReal));
       if (targetRel && isExcludedRelativePath(targetRel)) continue;
+      if (isGitIgnored && targetRel && (await isGitIgnored(targetRel))) continue;
       if (targetStat.isDirectory()) {
         if (isExcludedRelativePath(rel)) continue;
-        await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, signal);
+        await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, signal, isGitIgnored);
       } else if (targetStat.isFile()) {
         out.add(rel);
       }
       continue;
     }
     if (entry.isFile()) {
+      if (isGitIgnored && entryRealRel && (await isGitIgnored(entryRealRel))) continue;
       out.add(rel);
     }
   }
@@ -257,6 +288,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
   const candidateRelPaths = new Set<string>();
   const emptyAncestors = new Set<string>();
   let excludedCount = 0;
+  let isGitIgnored: GitIgnoreChecker | undefined;
 
   for (const rawInput of options.files) {
     if (signal?.aborted) throw new Error("Archive creation aborted");
@@ -279,6 +311,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
     if (isDir) {
       const gitFiles = await listGitFiles(rootReal, relToRoot || ".", signal);
       if (gitFiles) {
+        isGitIgnored ??= createGitIgnoreChecker(rootReal, signal);
         for (const gitRel of gitFiles) {
           const cleanRel = gitRel.replace(/\/+$/, "");
           if (!cleanRel) continue;
@@ -307,7 +340,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
             }
             const targetStat = await stat(targetReal);
             const targetRel = toPosixPath(relative(rootReal, targetReal));
-            if (targetRel && isExcludedRelativePath(targetRel)) {
+            if (targetRel && (isExcludedRelativePath(targetRel) || (await isGitIgnored(targetRel)))) {
               excludedCount += 1;
               continue;
             }
@@ -316,7 +349,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
                 excludedCount += 1;
                 continue;
               }
-              await walkDirectory(rootReal, targetReal, cleanRel, candidateRelPaths, emptyAncestors, signal);
+              await walkDirectory(rootReal, targetReal, cleanRel, candidateRelPaths, emptyAncestors, signal, isGitIgnored);
               continue;
             }
           }
@@ -362,7 +395,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
       const targetStat = await stat(targetReal);
       if (!targetStat.isFile()) continue;
       const targetRel = toPosixPath(relative(rootReal, targetReal));
-      if (targetRel && isExcludedRelativePath(targetRel)) {
+      if (targetRel && (isExcludedRelativePath(targetRel) || (isGitIgnored && (await isGitIgnored(targetRel))))) {
         excludedCount += 1;
         continue;
       }
