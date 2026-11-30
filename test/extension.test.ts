@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { getOracleStatePath } from "../extensions/oracle/config.ts";
+import { readJob } from "../extensions/oracle/jobs.ts";
+
+test("extension registers all 5 tools & 5 commands and executes preflight, submit, status, read, and cancel via Pi SDK", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-ext-int-"));
+  const projectDir = join(root, "project");
+  const agentDir = join(root, "agent");
+  const dataDir = join(root, "oracle-data");
+  const jobsDir = join(root, "jobs");
+  await mkdir(projectDir, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await mkdir(join(dataDir, "state"), { recursive: true });
+  await mkdir(jobsDir, { recursive: true });
+  await writeFile(join(projectDir, "README.md"), "# Test Project\n");
+
+  const mockDriverPath = join(root, "mock-driver.ts");
+  await writeFile(
+    mockDriverPath,
+    `export async function run(ctx: any) {
+      await ctx.onConversation({ chatUrl: "https://chatgpt.com/c/ext-test-1" });
+      await ctx.onArchiveUploaded();
+      return { responseText: "Extension test oracle reply.", chatUrl: "https://chatgpt.com/c/ext-test-1", artifacts: [] };
+    }\n`,
+  );
+
+  const oldEnv = { ...process.env };
+  Object.assign(process.env, {
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_ORACLE_DATA_DIR: dataDir,
+    PI_ORACLE_JOBS_DIR: jobsDir,
+    PI_ORACLE_DRIVER_MODULE: mockDriverPath,
+    PI_OFFLINE: "1",
+  });
+  t.after(async () => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in oldEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, oldEnv);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  const loader = new DefaultResourceLoader({
+    cwd: projectDir,
+    agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noThemes: true,
+    noContextFiles: true,
+    additionalExtensionPaths: [fileURLToPath(new URL("../", import.meta.url))],
+  });
+  await loader.reload();
+  assert.deepEqual(loader.getExtensions().errors, []);
+
+  const ext = loader.getExtensions().extensions[0];
+  assert.ok(ext);
+  assert.deepEqual(Array.from(ext.tools.keys()).sort(), [
+    "oracle_cancel",
+    "oracle_preflight",
+    "oracle_read",
+    "oracle_status",
+    "oracle_submit",
+  ]);
+  assert.deepEqual(Array.from(ext.commands.keys()).sort(), [
+    "oracle-auth",
+    "oracle-cancel",
+    "oracle-clean",
+    "oracle-read",
+    "oracle-status",
+  ]);
+
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsPath: null,
+    modelsStorePath: join(agentDir, "models-store.json"),
+    allowModelNetwork: false,
+  });
+  const faux = fauxProvider();
+  faux.setResponses([fauxAssistantMessage("ok")]);
+  modelRuntime.registerNativeProvider(faux.provider);
+
+  const { session } = await createAgentSession({
+    cwd: projectDir,
+    agentDir,
+    modelRuntime,
+    resourceLoader: loader,
+    model: faux.getModel(),
+    settingsManager,
+    sessionManager: SessionManager.inMemory(projectDir),
+    noTools: "builtin",
+  });
+
+  try {
+    await session.bindExtensions({ mode: "json" });
+    const findTool = (name: string) => {
+      const found = session.agent.state.tools.find((t) => t.name === name);
+      assert.ok(found, `expected active tool ${name}`);
+      return found;
+    };
+    const preflight = findTool("oracle_preflight");
+    const submit = findTool("oracle_submit");
+    const readTool = findTool("oracle_read");
+
+    // Unauthenticated preflight reports ready: false cleanly.
+    const unauth = await preflight.execute("c1", { provider: "chatgpt" });
+    assert.equal((unauth.structuredContent as { ready?: boolean }).ready, false);
+
+    // Unauthenticated submit returns isError: true.
+    const unauthSubmit = await submit.execute("c2", { prompt: "hi", files: ["."], provider: "chatgpt" });
+    assert.equal(unauthSubmit.isError, true);
+
+    // Seed auth state, verify preflight ready: true, submit job, and wait for detached TS worker completion.
+    await writeFile(getOracleStatePath("chatgpt"), JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }));
+    const ready = await preflight.execute("c3", { provider: "chatgpt" });
+    assert.equal((ready.structuredContent as { ready?: boolean }).ready, true);
+
+    const dispatched = await submit.execute(
+      "c4",
+      { prompt: "Review README", files: ["README.md"], provider: "chatgpt", preset: "instant" },
+    );
+    assert.notEqual(dispatched.isError, true);
+    const jobId = (dispatched.structuredContent as { jobId: string }).jobId;
+    assert.ok(jobId);
+
+    for (let i = 0; i < 60; i += 1) {
+      const current = readJob(jobId);
+      if (current?.status === "complete" || current?.status === "failed") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(readJob(jobId)?.status, "complete");
+
+    const readRes = await readTool.execute("c5", { jobId: jobId.slice(0, 8) });
+    assert.notEqual(readRes.isError, true);
+    assert.equal((readRes.structuredContent as { responseText?: string }).responseText, "Extension test oracle reply.");
+  } finally {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  }
+});

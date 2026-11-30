@@ -1,154 +1,976 @@
-// Purpose: Register the oracle extension, wire commands/tools/workers, and manage per-session background maintenance.
-// Responsibilities: Bootstrap oracle commands and tools, start or stop polling, and surface startup/config availability in the pi session UI.
-// Scope: Extension entrypoint only; lifecycle mutation lives in lib modules and browser execution lives in worker scripts.
-// Usage: Loaded by pi as the extension module declared in package.json.
-// Invariants/Assumptions: Oracle only runs against persisted sessions, and startup maintenance should be best-effort without breaking session initialization.
-import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadOracleConfig } from "./lib/config.js";
-import { registerOracleCommands } from "./lib/commands.js";
-import { getSessionFile, pruneTerminalOracleJobs, reconcileStaleOracleJobs } from "./lib/jobs.js";
-import { isLockTimeoutError, withGlobalReconcileLock } from "./lib/locks.js";
-import { isOracleProjectTrusted } from "./lib/trust.js";
-import { refreshOracleStatus, setOracleReadiness, startPoller, stopPoller } from "./lib/poller.js";
-import { promoteQueuedJobs } from "./lib/queue.js";
-import { assertOracleSubmitPrerequisites, hasPersistedSessionFile } from "./lib/runtime.js";
-import { registerOracleTools } from "./lib/tools.js";
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { archiveFilenameForJob, createContextArchive, OracleArchiveTooLargeError } from "./archive.ts";
+import { authenticateProvider, hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
+import { resolveAgentBrowserCommand } from "./browser.ts";
+import {
+  CHATGPT_TIERS,
+  getProviderSpec,
+  GROK_MODES,
+  loadOracleConfig,
+  normalizeChatGptTier,
+  normalizeGrokMode,
+  normalizeProvider,
+  ORACLE_PROVIDERS,
+  type ChatGptTier,
+  type GrokMode,
+  type OracleConfig,
+  type OracleProvider,
+} from "./config.ts";
+import {
+  cancelJob,
+  cleanJobDir,
+  createJobRecord,
+  getJobDir,
+  isTerminalStatus,
+  JobWatcher,
+  listJobs,
+  pruneExpiredJobs,
+  reconcileDeadWorker,
+  resolveJobByIdOrPrefix,
+  spawnDetachedWorker,
+  type OracleJob,
+} from "./jobs.ts";
+import { extractChatGptConversation } from "./providers/common.ts";
 
-function readPromptTemplate(path: string): string | undefined {
+const WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
+
+const AUTH_COMPLETIONS = [
+  { value: "chatgpt", label: "chatgpt", description: "Sign in to ChatGPT (chatgpt.com) in an isolated browser" },
+  { value: "grok", label: "grok", description: "Sign in to Grok (grok.com) in an isolated browser" },
+] as const;
+
+const CLEAN_COMPLETIONS = [
+  { value: "all", label: "all", description: "Remove all completed, failed, and cancelled Oracle jobs for this project" },
+] as const;
+
+interface CompletionOption {
+  readonly value: string;
+  readonly label: string;
+  readonly description: string;
+}
+
+function fuzzyMatchOptions(prefix: string, options: readonly CompletionOption[]) {
+  const leadingTrimmed = prefix.replace(/^\s+/, "");
+  if (leadingTrimmed === "") {
+    return options.map((opt) => ({ value: opt.value, label: opt.label, description: opt.description }));
+  }
+  if (/\s/.test(leadingTrimmed)) return null;
+
+  const needle = leadingTrimmed.toLowerCase();
+  const scored: Array<{ score: number; index: number; opt: CompletionOption }> = [];
+
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = options[i]!;
+    const hay = opt.value.toLowerCase();
+    if (hay === needle) {
+      scored.push({ score: 0, index: i, opt });
+      continue;
+    }
+    if (hay.startsWith(needle)) {
+      scored.push({ score: 1, index: i, opt });
+      continue;
+    }
+    if (hay.includes(needle)) {
+      scored.push({ score: 2, index: i, opt });
+      continue;
+    }
+    // Subsequence match (e.g. "CGT" -> "chatgpt").
+    let pos = 0;
+    let matched = true;
+    for (const ch of needle) {
+      const idx = hay.indexOf(ch, pos);
+      if (idx === -1) {
+        matched = false;
+        break;
+      }
+      pos = idx + 1;
+    }
+    if (matched) scored.push({ score: 3, index: i, opt });
+  }
+
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => a.score - b.score || a.index - b.index);
+  return scored.map(({ opt }) => ({ value: opt.value, label: opt.label, description: opt.description }));
+}
+
+function isProjectTrustedSafe(ctx: ExtensionContext): boolean {
+  const maybeTrusted = (ctx as { isProjectTrusted?: () => boolean }).isProjectTrusted;
+  return typeof maybeTrusted === "function" ? maybeTrusted.call(ctx) === true : false;
+}
+
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+type JsonObject = { [key: string]: JsonValue };
+
+function toJsonObject(input: Record<string, unknown>): JsonObject {
+  const out: JsonObject = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== undefined) out[key] = value as JsonValue;
+  }
+  return out;
+}
+
+function getConfig(ctx: ExtensionContext): OracleConfig {
+  return loadOracleConfig(ctx.cwd, { projectTrusted: isProjectTrustedSafe(ctx) });
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function modelLabel(job: OracleJob): string {
+  return job.provider === "chatgpt" ? `chatgpt/${job.tier ?? "pro"}` : `grok/${job.mode ?? "expert"}`;
+}
+
+function readLogTail(logPath: string, maxLines = 15): string {
+  if (!existsSync(logPath)) return "";
   try {
-    return readFileSync(path, "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
+    return readFileSync(logPath, "utf8").trim().split(/\r?\n/).slice(-maxLines).join("\n");
   } catch {
-    return undefined;
+    return "";
   }
 }
 
-function oracleReadinessFromError(error: unknown): "auth_needed" | "config_error" {
-  const message = error instanceof Error ? error.message : String(error);
-  return /auth seed profile/i.test(message) ? "auth_needed" : "config_error";
+function formatJobSummaryLine(job: OracleJob): string {
+  const shortId = job.id.slice(0, 8);
+  const parts = [`${shortId}`, modelLabel(job), job.status];
+  if (!isTerminalStatus(job.status) && job.phase !== job.status) parts.push(`(${job.phase})`);
+  if (job.artifacts.length > 0) parts.push(`${job.artifacts.length} artifact${job.artifacts.length === 1 ? "" : "s"}`);
+  if (job.chatUrl) parts.push(job.chatUrl);
+  if (job.error) parts.push(`error: ${job.error}`);
+  return parts.join(" · ");
 }
 
-function expandOraclePromptTemplate(source: string, args: string): string {
-  return source.replaceAll("$@", args).replaceAll("$ARGUMENTS", args);
+function formatWakeupContent(job: OracleJob): string {
+  const header = `Oracle job ${job.id} (${modelLabel(job)}) finished with status: ${job.status}.`;
+  if (job.status === "complete") {
+    const responseText = existsSync(job.responsePath) ? readFileSync(job.responsePath, "utf8").trim() : "";
+    const preview = responseText.length > 8_000 ? `${responseText.slice(0, 8_000)}\n\n...[truncated; read full file at ${job.responsePath}]` : responseText;
+    const lines = [
+      header,
+      `Response file: ${job.responsePath}`,
+      ...(job.chatUrl ? [`Conversation URL: ${job.chatUrl}`] : []),
+      ...(job.artifacts.length > 0
+        ? [
+            `Artifacts (${job.artifacts.length}):`,
+            ...job.artifacts.map((a) => `- ${a.name} (${formatBytes(a.bytes)}): ${a.path}`),
+          ]
+        : []),
+      ...(job.artifactWarnings?.length ? [`Warnings: ${job.artifactWarnings.join("; ")}`] : []),
+      "",
+      preview || "(empty response)",
+    ];
+    return lines.join("\n");
+  }
+
+  const tail = readLogTail(job.workerLogPath, 10);
+  return [
+    header,
+    ...(job.error ? [`Error: ${job.error}`] : []),
+    `Worker log: ${job.workerLogPath}`,
+    ...(tail ? ["", "Log tail:", tail] : []),
+  ].join("\n");
 }
 
-function parseOracleInput(text: string): { command: "oracle" | "oracle-followup"; args: string } | undefined {
-  const match = text.match(/^\/(oracle(?:-followup)?)(?:\s+([\s\S]*))?$/);
-  if (!match) return undefined;
-  return { command: match[1] as "oracle" | "oracle-followup", args: (match[2] ?? "").trim() };
+function formatStatusReport(cwd: string, jobs: OracleJob[], config: OracleConfig): string {
+  const lines: string[] = ["Oracle status:"];
+  const authSummary = ORACLE_PROVIDERS.map((provider) => {
+    const ready = hasProviderAuthState(provider);
+    const meta = readProviderAuthMeta(provider);
+    const detail = ready ? (meta?.accountHint ? `signed in (${meta.accountHint})` : "signed in") : "not signed in";
+    return `${provider}: ${detail}`;
+  });
+  lines.push(`Auth: ${authSummary.join(" | ")}`);
+  lines.push(
+    `Defaults: provider=${config.defaults.provider}, chatgpt=${config.defaults.chatgptTier}, grok=${config.defaults.grokMode}`,
+  );
+  lines.push("");
+
+  if (jobs.length === 0) {
+    lines.push(`No Oracle jobs found for ${cwd}.`);
+    return lines.join("\n");
+  }
+
+  lines.push(`Jobs (${jobs.length}):`);
+  for (const job of jobs.slice(0, 20)) {
+    lines.push(`- ${formatJobSummaryLine(job)}`);
+  }
+  if (jobs.length > 20) {
+    lines.push(`...and ${jobs.length - 20} older jobs.`);
+  }
+  return lines.join("\n");
 }
 
-function formatOracleUserCommand(command: "oracle" | "oracle-followup", args: string): string {
-  return `/${command} ${args}`;
-}
+export default function oracleExtension(pi: ExtensionAPI): void {
+  let watcher: JobWatcher | undefined;
+  let activeCtx: ExtensionContext | undefined;
 
-function oracleDispatchMessage(command: "oracle" | "oracle-followup", args: string, template: string) {
-  return {
-    customType: "oracle-dispatch-request",
-    content: expandOraclePromptTemplate(template, args),
-    display: false,
-    details: { command, userRequest: args },
+  const updateFooterStatus = (activeCount: number) => {
+    if (!activeCtx?.hasUI) return;
+    if (activeCount > 0) {
+      activeCtx.ui.setStatus("oracle", activeCtx.ui.theme.fg("accent", `oracle: ${activeCount} active`));
+    } else {
+      activeCtx.ui.setStatus("oracle", undefined);
+    }
   };
-}
 
-export default function oracleExtension(pi: ExtensionAPI) {
-  const extensionDir = import.meta.dirname;
-  const workerPath = join(extensionDir, "worker", "run-job.mjs");
-  const authWorkerPath = join(extensionDir, "worker", "auth-bootstrap.mjs");
-  const promptDir = join(extensionDir, "..", "..", "prompts");
-
-  const oraclePrompt = readPromptTemplate(join(promptDir, "oracle.md"));
-  const oracleFollowupPrompt = readPromptTemplate(join(promptDir, "oracle-followup.md"));
-
-  registerOracleCommands(pi, authWorkerPath, workerPath);
-  registerOracleTools(pi, workerPath, authWorkerPath);
-
-  async function runStartupMaintenance(ctx: ExtensionContext): Promise<void> {
-    try {
-      await withGlobalReconcileLock({ processPid: process.pid, source: "oracle_session_start", cwd: ctx.cwd }, async () => {
-        await reconcileStaleOracleJobs();
-        await pruneTerminalOracleJobs();
-      }, { timeoutMs: 250 });
-    } catch (error) {
-      if (!isLockTimeoutError(error, "reconcile", "global")) throw error;
-    }
-
-    await promoteQueuedJobs({ workerPath, source: "oracle_session_start" });
-  }
-
-  function startPollerForContext(ctx: ExtensionContext) {
-    try {
-      const sessionFile = getSessionFile(ctx);
-      if (ctx.mode === "print" || ctx.mode === "json") {
-        stopPoller(ctx);
-        return;
-      }
-      if (!hasPersistedSessionFile(sessionFile)) {
-        stopPoller(ctx);
-        if (ctx.hasUI) ctx.ui.setStatus("oracle", ctx.ui.theme.fg("accent", "oracle: unavailable"));
-        return;
-      }
-
-      const config = loadOracleConfig(ctx.cwd, { projectConfigTrusted: isOracleProjectTrusted(ctx) });
-      setOracleReadiness(ctx, "loaded");
-      void assertOracleSubmitPrerequisites(config)
-        .then(() => setOracleReadiness(ctx, "ready"))
-        .catch((error) => setOracleReadiness(ctx, oracleReadinessFromError(error)));
-      void runStartupMaintenance(ctx).catch((error) => {
-        const message = `Oracle startup maintenance failed: ${error instanceof Error ? error.message : String(error)}`;
-        console.error(message);
-        if (ctx.hasUI) ctx.ui.notify(message, "warning");
-      });
-      startPoller(pi, ctx, config.poller.intervalMs, workerPath);
-      refreshOracleStatus(ctx);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      stopPoller(ctx);
-      setOracleReadiness(ctx, "config_error");
-      if (ctx.hasUI) {
-        ctx.ui.notify(message, "warning");
-      }
-    }
-  }
-
-  pi.on("resources_discover", async (_event, ctx) => {
-    return ["print", "json", "rpc"].includes(ctx.mode) ? { promptPaths: [promptDir] } : undefined;
-  });
-
-  pi.on("before_agent_start", async (event) => {
-    if (event.messageType !== "user") return;
-    const parsed = parseOracleInput(event.prompt);
-    if (!parsed?.args || (parsed.command === "oracle-followup" && !/^\S+\s+\S/.test(parsed.args))) return;
-    const template = parsed.command === "oracle" ? oraclePrompt : oracleFollowupPrompt;
-    if (!template?.trim()) return;
-    return { message: oracleDispatchMessage(parsed.command, parsed.args, template) };
-  });
-
-  pi.on("input", (event, ctx) => {
-    if (ctx.mode !== "tui" || event.source !== "interactive") return { action: "continue" };
-    const parsed = parseOracleInput(event.text);
-    if (!parsed) return { action: "continue" };
-    if (!parsed.args || (parsed.command === "oracle-followup" && !/^\S+\s+\S/.test(parsed.args))) {
-      ctx.ui.notify(parsed.command === "oracle" ? "Usage: /oracle <request>" : "Usage: /oracle-followup <job-id> <request>", "warning");
-      return { action: "handled" };
-    }
-    const template = parsed.command === "oracle" ? oraclePrompt : oracleFollowupPrompt;
-    if (!template?.trim()) {
-      ctx.ui.notify(`/${parsed.command} is unavailable because its internal dispatch prompt could not be loaded.`, "warning");
-      return { action: "handled" };
-    }
-    ctx.ui.notify("Preparing oracle job… running preflight", "info");
-    const delivery = event.streamingBehavior ? { deliverAs: event.streamingBehavior } : undefined;
-    pi.sendUserMessage(formatOracleUserCommand(parsed.command, parsed.args), delivery);
-    return { action: "handled" };
-  });
+  const resetWatcher = async (ctx: ExtensionContext) => {
+    watcher?.dispose();
+    activeCtx = ctx;
+    const sessionId = ctx.sessionManager.getSessionId();
+    watcher = new JobWatcher({
+      sessionId,
+      cwd: ctx.cwd,
+      onActiveCountChange: (count) => updateFooterStatus(count),
+      onJobTerminal: async (job) => {
+        pi.sendMessage(
+          {
+            customType: "oracle-job-wakeup",
+            content: formatWakeupContent(job),
+            display: false,
+            details: {
+              jobId: job.id,
+              provider: job.provider,
+              status: job.status,
+              responsePath: job.responsePath,
+              chatUrl: job.chatUrl,
+              artifactCount: job.artifacts.length,
+            },
+          },
+          { triggerTurn: true, deliverAs: "followUp" },
+        );
+      },
+      onError: () => {
+        // Never allow background watcher failures to crash the host session.
+      },
+    });
+    await watcher.syncSessionJobs();
+  };
 
   pi.on("session_start", async (_event, ctx) => {
-    startPollerForContext(ctx);
+    const config = getConfig(ctx);
+    void pruneExpiredJobs(config).catch(() => undefined);
+    await resetWatcher(ctx);
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
-    stopPoller(ctx);
+  pi.on("session_shutdown", () => {
+    watcher?.dispose();
+    watcher = undefined;
+    updateFooterStatus(0);
+    activeCtx = undefined;
+  });
+
+  // Fallback when prompt templates are disabled (--expand-prompt-templates=false).
+  // Strictly scoped to direct user messages so custom wake-ups are never misinterpreted.
+  pi.on("before_agent_start", (event) => {
+    if (event.messageType !== "user") return undefined;
+    const raw = event.prompt?.trim() ?? "";
+    const match = raw.match(/^\/(oracle-followup|oracle)(?:\s+([\s\S]+))?$/);
+    if (!match) return undefined;
+    const command = match[1]!;
+    const request = (match[2] ?? "").trim();
+    const guidance =
+      command === "oracle-followup"
+        ? `User invoked /oracle-followup directly with arguments: ${request || "(none)"}. Parse <job-id> <request>, call oracle_preflight with followUpJobId, then dispatch with oracle_submit.`
+        : `User invoked /oracle directly with request: ${request || "(none)"}. Call oracle_preflight first, gather concise project context, then dispatch with oracle_submit.`;
+    return {
+      message: {
+        customType: "oracle-dispatch-request",
+        content: guidance,
+        display: false,
+      },
+    };
+  });
+
+  pi.registerMessageRenderer("oracle-command-output", (message, _options, theme) => {
+    const text = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+    return new Text(theme.fg("text", text), 0, 0);
+  });
+
+  // ---- Tools ----
+
+  pi.registerTool({
+    name: "oracle_preflight",
+    label: "Oracle Preflight",
+    description: "Check Oracle authentication, provider defaults, and follow-up readiness before gathering files or submitting a job.",
+    parameters: Type.Object({
+      provider: Type.Optional(StringEnum([...ORACLE_PROVIDERS], { description: "Provider to check (chatgpt or grok)." })),
+      followUpJobId: Type.Optional(Type.String({ description: "Existing Oracle job ID (or prefix) to continue." })),
+      chatGptConversationId: Type.Optional(
+        Type.String({ description: "Existing browser-created ChatGPT conversation ID or https://chatgpt.com/c/... URL." }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const config = getConfig(ctx);
+      let provider: OracleProvider;
+      let followUpJob: OracleJob | undefined;
+
+      if (params.followUpJobId) {
+        followUpJob = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
+        if (!followUpJob) {
+          const payload = {
+            ready: false,
+            blocker: `Prior Oracle job "${params.followUpJobId}" was not found in this project.`,
+            nextStep: "Run /oracle-status to find a valid job ID.",
+          };
+          return {
+            content: [{ type: "text", text: `${payload.blocker} ${payload.nextStep}` }],
+            details: payload,
+            structuredContent: payload,
+            isError: true,
+          };
+        }
+        if (!followUpJob.chatUrl) {
+          const payload = {
+            ready: false,
+            provider: followUpJob.provider,
+            blocker: `Prior job ${followUpJob.id.slice(0, 8)} has no saved provider conversation URL yet.`,
+            nextStep: "Wait for it to finish or start a fresh /oracle job.",
+          };
+          return {
+            content: [{ type: "text", text: `${payload.blocker} ${payload.nextStep}` }],
+            details: payload,
+            structuredContent: payload,
+            isError: true,
+          };
+        }
+        if (params.provider && normalizeProvider(params.provider) !== followUpJob.provider) {
+          const payload = {
+            ready: false,
+            provider: followUpJob.provider,
+            blocker: `Cannot switch provider on follow-up: job ${followUpJob.id.slice(0, 8)} belongs to ${followUpJob.provider}.`,
+            nextStep: "Omit provider or start a new /oracle job for the other provider.",
+          };
+          return {
+            content: [{ type: "text", text: `${payload.blocker} ${payload.nextStep}` }],
+            details: payload,
+            structuredContent: payload,
+            isError: true,
+          };
+        }
+        provider = followUpJob.provider;
+      } else if (params.chatGptConversationId) {
+        provider = "chatgpt";
+      } else {
+        provider = normalizeProvider(params.provider, config.defaults.provider);
+      }
+
+      const spec = getProviderSpec(provider);
+      const authenticated = hasProviderAuthState(provider);
+      const meta = readProviderAuthMeta(provider);
+      const browserCmd = resolveAgentBrowserCommand();
+
+      const ready = authenticated;
+      const blocker = authenticated
+        ? undefined
+        : `No saved ${spec.label} authentication found.`;
+      const nextStep = authenticated ? undefined : `Run /oracle-auth ${provider} to sign in.`;
+
+      const payload = toJsonObject({
+        ready,
+        provider,
+        defaultTier: provider === "chatgpt" ? config.defaults.chatgptTier : undefined,
+        defaultMode: provider === "grok" ? config.defaults.grokMode : undefined,
+        authenticated,
+        accountHint: meta?.accountHint,
+        authenticatedAt: meta?.authenticatedAt,
+        archiveFormat: spec.archiveFormat,
+        maxArchiveBytes: spec.maxArchiveBytes,
+        browserSource: browserCmd.source,
+        followUpJobId: followUpJob?.id,
+        chatUrl: followUpJob?.chatUrl,
+        ...(blocker ? { blocker, nextStep } : {}),
+      });
+
+      const text = ready
+        ? `Oracle preflight ready (${provider}, ${spec.archiveFormat}, max ${formatBytes(spec.maxArchiveBytes)}${meta?.accountHint ? `, ${meta.accountHint}` : ""}).`
+        : `Oracle preflight blocked: ${blocker} ${nextStep}`;
+
+      return {
+        content: [{ type: "text", text }],
+        details: payload,
+        structuredContent: payload,
+      };
+    },
+    renderCall(args, theme) {
+      const target = args.followUpJobId
+        ? `follow-up ${args.followUpJobId.slice(0, 8)}`
+        : typeof args.provider === "string"
+          ? args.provider
+          : "default";
+      return new Text(theme.fg("toolTitle", "oracle_preflight ") + theme.fg("muted", target), 0, 0);
+    },
+    renderResult(result, _options, theme) {
+      const d = result.details as { ready?: boolean; provider?: string; blocker?: string; accountHint?: string } | undefined;
+      if (d?.ready) {
+        return new Text(
+          theme.fg("success", "✓ Ready ") + theme.fg("text", `${d.provider ?? ""}${d.accountHint ? ` (${d.accountHint})` : ""}`),
+          0,
+          0,
+        );
+      }
+      return new Text(theme.fg("error", "✗ Not ready: ") + theme.fg("muted", d?.blocker ?? "check details"), 0, 0);
+    },
+  });
+
+  pi.registerTool({
+    name: "oracle_submit",
+    label: "Oracle Submit",
+    description:
+      "Archive project context (optional on same-thread follow-ups) and dispatch an async ChatGPT or Grok web oracle job. Completion wakes the session automatically.",
+    parameters: Type.Object({
+      prompt: Type.String({ description: "Complete prompt for the web oracle." }),
+      files: Type.Optional(
+        Type.Array(Type.String(), {
+          description: 'Project-relative files or directories to archive (e.g. ["."], ["src", "package.json"]). Optional on follow-ups.',
+        }),
+      ),
+      provider: Type.Optional(StringEnum([...ORACLE_PROVIDERS], { description: "Provider: chatgpt or grok." })),
+      tier: Type.Optional(
+        StringEnum([...CHATGPT_TIERS], {
+          description: "ChatGPT power tier: instant, medium, high, extra_high, or pro.",
+        }),
+      ),
+      preset: Type.Optional(
+        Type.String({
+          description: "Alias for ChatGPT tier (supports legacy preset names such as pro_extended or thinking_light).",
+        }),
+      ),
+      mode: Type.Optional(
+        StringEnum([...GROK_MODES], {
+          description: "Grok mode: auto, fast, expert, build, or heavy.",
+        }),
+      ),
+      followUpJobId: Type.Optional(Type.String({ description: "Prior Oracle job ID (or prefix) to continue in the same thread." })),
+      chatGptConversationId: Type.Optional(
+        Type.String({ description: "Existing ChatGPT conversation ID or https://chatgpt.com/c/... URL to continue." }),
+      ),
+    }),
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const config = getConfig(ctx);
+      const prompt = params.prompt.trim();
+      if (!prompt) {
+        const err = { code: "empty_prompt", message: "Prompt must not be empty." };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
+
+      let provider: OracleProvider;
+      let followUpToJobId: string | undefined;
+      let chatUrl: string | undefined;
+      let conversationId: string | undefined;
+
+      if (params.followUpJobId) {
+        const prior = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
+        if (!prior) {
+          const err = { code: "job_not_found", message: `Prior Oracle job "${params.followUpJobId}" not found in this project.` };
+          return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+        }
+        if (!prior.chatUrl) {
+          const err = {
+            code: "missing_chat_url",
+            message: `Prior job ${prior.id.slice(0, 8)} has no conversation URL yet (status: ${prior.status}).`,
+          };
+          return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+        }
+        if (params.provider && normalizeProvider(params.provider) !== prior.provider) {
+          const err = {
+            code: "provider_mismatch",
+            message: `Cannot switch providers on follow-up: job ${prior.id.slice(0, 8)} used ${prior.provider}.`,
+          };
+          return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+        }
+        provider = prior.provider;
+        followUpToJobId = prior.id;
+        chatUrl = prior.chatUrl;
+        conversationId = prior.conversationId;
+      } else if (params.chatGptConversationId) {
+        provider = "chatgpt";
+        const raw = params.chatGptConversationId.trim();
+        const urlCandidate = /^https?:\/\//i.test(raw) ? raw : `https://chatgpt.com/c/${raw}`;
+        const parsed = extractChatGptConversation(urlCandidate);
+        if (!parsed.conversationId) {
+          const err = {
+            code: "invalid_conversation_id",
+            message: `Invalid ChatGPT conversation ID or URL: "${raw}".`,
+          };
+          return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+        }
+        chatUrl = parsed.chatUrl;
+        conversationId = parsed.conversationId;
+      } else {
+        provider = normalizeProvider(params.provider, config.defaults.provider);
+      }
+
+      const spec = getProviderSpec(provider);
+      if (!hasProviderAuthState(provider)) {
+        const err = {
+          code: "auth_required",
+          provider,
+          message: `Not signed in to ${spec.label}. Run /oracle-auth ${provider} first.`,
+        };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
+
+      let tier: ChatGptTier | undefined;
+      let mode: GrokMode | undefined;
+      try {
+        if (provider === "chatgpt") {
+          tier = normalizeChatGptTier(params.tier ?? params.preset, config.defaults.chatgptTier);
+        } else {
+          mode = normalizeGrokMode(params.mode, config.defaults.grokMode);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const err = { code: "invalid_model", message };
+        return { content: [{ type: "text", text: message }], details: err, structuredContent: err, isError: true };
+      }
+
+      const jobId = randomUUID();
+      const jobDir = getJobDir(jobId);
+
+      let archivePath: string | undefined;
+      let archiveSha256: string | undefined;
+      let archiveBytes: number | undefined;
+      let archiveFileCount: number | undefined;
+
+      const requestedFiles = params.files?.filter((f) => f.trim().length > 0) ?? [];
+      if (requestedFiles.length > 0) {
+        onUpdate?.({
+          content: [{ type: "text", text: `Building ${spec.archiveFormat} context archive...` }],
+          details: { phase: "archiving", provider },
+        });
+        try {
+          const outPath = join(jobDir, archiveFilenameForJob(jobId, spec.archiveFormat));
+          const archive = await createContextArchive({
+            cwd: ctx.cwd,
+            files: requestedFiles,
+            format: spec.archiveFormat,
+            maxBytes: spec.maxArchiveBytes,
+            outputPath: outPath,
+            signal,
+          });
+          archivePath = archive.archivePath;
+          archiveSha256 = archive.sha256;
+          archiveBytes = archive.bytes;
+          archiveFileCount = archive.fileCount;
+        } catch (error) {
+          if (error instanceof OracleArchiveTooLargeError) {
+            const payload = toJsonObject({
+              code: error.code,
+              message: error.message,
+              archiveBytes: error.archiveBytes,
+              maxBytes: error.maxBytes,
+              fileCount: error.fileCount,
+              topDirectories: error.topDirectories,
+            });
+            return {
+              content: [{ type: "text", text: error.message }],
+              details: payload,
+              structuredContent: payload,
+              isError: true,
+            };
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          const payload = { code: "archive_failed", message };
+          return { content: [{ type: "text", text: message }], details: payload, structuredContent: payload, isError: true };
+        }
+      }
+
+      const { job } = await createJobRecord({
+        id: jobId,
+        provider,
+        tier,
+        mode,
+        cwd: ctx.cwd,
+        sessionId: ctx.sessionManager.getSessionId(),
+        sessionFile: ctx.sessionManager.getSessionFile(),
+        prompt,
+        archivePath,
+        archiveSha256,
+        archiveBytes,
+        archiveFileCount,
+        followUpToJobId,
+        chatUrl,
+        conversationId,
+        config,
+      });
+
+      const spawned = await spawnDetachedWorker(WORKER_SCRIPT_PATH, jobDir);
+      watcher?.track(job.id);
+
+      const payload = toJsonObject({
+        jobId: job.id,
+        provider,
+        tier,
+        mode,
+        status: job.status,
+        workerPid: spawned.pid,
+        responsePath: job.responsePath,
+        artifactsDir: job.artifactsDir,
+        archiveBytes,
+        archiveFileCount,
+        followUpToJobId,
+        chatUrl,
+      });
+
+      const archiveNote = archiveBytes !== undefined ? ` (${archiveFileCount} files, ${formatBytes(archiveBytes)})` : "";
+      const text = [
+        `Dispatched Oracle job ${job.id} (${modelLabel(job)})${archiveNote}.`,
+        `Response path: ${job.responsePath}`,
+        "This session will wake automatically when the job finishes.",
+      ].join("\n");
+
+      return {
+        content: [{ type: "text", text }],
+        details: payload,
+        structuredContent: payload,
+      };
+    },
+    renderCall(args, theme) {
+      const target = typeof args.provider === "string" ? args.provider : "default";
+      const model =
+        typeof args.tier === "string"
+          ? args.tier
+          : typeof args.preset === "string"
+            ? args.preset
+            : typeof args.mode === "string"
+              ? args.mode
+              : "";
+      const scope = args.files?.length ? ` [${args.files.slice(0, 3).join(", ")}${args.files.length > 3 ? ", …" : ""}]` : "";
+      return new Text(
+        theme.fg("toolTitle", "oracle_submit ") +
+          theme.fg("accent", model ? `${target}/${model}` : target) +
+          theme.fg("muted", scope),
+        0,
+        0,
+      );
+    },
+    renderResult(result, { expanded }, theme) {
+      const d = result.details as {
+        jobId?: string;
+        provider?: string;
+        tier?: string;
+        mode?: string;
+        archiveBytes?: number;
+        archiveFileCount?: number;
+        responsePath?: string;
+        message?: string;
+      } | undefined;
+      if (result.isError || !d?.jobId) {
+        return new Text(theme.fg("error", `✗ ${d?.message ?? "Oracle submit failed"}`), 0, 0);
+      }
+      const head =
+        theme.fg("success", "✓ Dispatched ") +
+        theme.fg("accent", d.jobId.slice(0, 8)) +
+        theme.fg("muted", ` (${d.provider}/${d.tier ?? d.mode ?? "default"})`);
+      if (!expanded) return new Text(head, 0, 0);
+      const lines = [head];
+      if (d.archiveBytes !== undefined) {
+        lines.push(theme.fg("dim", `  archive: ${d.archiveFileCount ?? 0} files (${formatBytes(d.archiveBytes)})`));
+      }
+      if (d.responsePath) lines.push(theme.fg("dim", `  response: ${d.responsePath}`));
+      return new Text(lines.join("\n"), 0, 0);
+    },
+  });
+
+  pi.registerTool({
+    name: "oracle_status",
+    label: "Oracle Status",
+    description: "Inspect status of Oracle jobs (all jobs in this project or a single job by ID/prefix).",
+    parameters: Type.Object({
+      jobId: Type.Optional(Type.String({ description: "Optional job ID or unambiguous prefix." })),
+      includeAllProjects: Type.Optional(Type.Boolean({ description: "Include jobs from other projects." })),
+      limit: Type.Optional(Type.Number({ description: "Maximum jobs to return (default 20)." })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const config = getConfig(ctx);
+      if (params.jobId) {
+        const found = resolveJobByIdOrPrefix(params.jobId, {
+          cwd: ctx.cwd,
+          includeAllProjects: params.includeAllProjects,
+        });
+        if (!found) {
+          const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
+          return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+        }
+        const job = await reconcileDeadWorker(found);
+        const payload = toJsonObject({
+          jobId: job.id,
+          provider: job.provider,
+          tier: job.tier,
+          mode: job.mode,
+          status: job.status,
+          phase: job.phase,
+          chatUrl: job.chatUrl,
+          responsePath: job.responsePath,
+          artifactCount: job.artifacts.length,
+          error: job.error,
+        });
+        return { content: [{ type: "text", text: formatJobSummaryLine(job) }], details: payload, structuredContent: payload };
+      }
+
+      const rawJobs = listJobs({ cwd: ctx.cwd, includeAllProjects: params.includeAllProjects });
+      const limit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 20)));
+      const jobs: OracleJob[] = [];
+      for (const job of rawJobs.slice(0, limit)) {
+        jobs.push(await reconcileDeadWorker(job));
+      }
+      const payload = toJsonObject({
+        jobs: jobs.map((j) => toJsonObject({
+          jobId: j.id,
+          provider: j.provider,
+          tier: j.tier,
+          mode: j.mode,
+          status: j.status,
+          phase: j.phase,
+          chatUrl: j.chatUrl,
+          artifactCount: j.artifacts.length,
+          error: j.error,
+        })),
+      });
+      return {
+        content: [{ type: "text", text: formatStatusReport(ctx.cwd, jobs, config) }],
+        details: payload,
+        structuredContent: payload,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "oracle_read",
+    label: "Oracle Read",
+    description: "Read the saved response, conversation URL, and downloaded artifacts for an Oracle job.",
+    parameters: Type.Object({
+      jobId: Type.String({ description: "Job ID or unambiguous prefix." }),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd, includeAllProjects: true });
+      if (!found) {
+        const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
+      const job = await reconcileDeadWorker(found);
+      if (!isTerminalStatus(job.status)) {
+        const payload = toJsonObject({ jobId: job.id, status: job.status, phase: job.phase, chatUrl: job.chatUrl });
+        return {
+          content: [{ type: "text", text: `Job ${job.id} (${modelLabel(job)}) is still ${job.status} (${job.phase}).` }],
+          details: payload,
+          structuredContent: payload,
+        };
+      }
+      if (job.status !== "complete") {
+        const tail = readLogTail(job.workerLogPath);
+        const payload = toJsonObject({ jobId: job.id, status: job.status, error: job.error, workerLogPath: job.workerLogPath });
+        const text = [`Job ${job.id} ended with status: ${job.status}.`, ...(job.error ? [`Error: ${job.error}`] : []), ...(tail ? ["", tail] : [])].join("\n");
+        return { content: [{ type: "text", text }], details: payload, structuredContent: payload, isError: true };
+      }
+
+      const responseText = existsSync(job.responsePath) ? readFileSync(job.responsePath, "utf8").trim() : "";
+      const payload = toJsonObject({
+        jobId: job.id,
+        provider: job.provider,
+        tier: job.tier,
+        mode: job.mode,
+        status: job.status,
+        chatUrl: job.chatUrl,
+        responsePath: job.responsePath,
+        artifacts: job.artifacts,
+        artifactWarnings: job.artifactWarnings,
+        responseText,
+      });
+      const text = [
+        `Oracle job ${job.id} (${modelLabel(job)})`,
+        ...(job.chatUrl ? [`Conversation: ${job.chatUrl}`] : []),
+        ...(job.artifacts.length > 0
+          ? [`Artifacts:`, ...job.artifacts.map((a) => `- ${a.name} (${formatBytes(a.bytes)}): ${a.path}`)]
+          : []),
+        "",
+        responseText || "(empty response)",
+      ].join("\n");
+      return { content: [{ type: "text", text }], details: payload, structuredContent: payload };
+    },
+  });
+
+  pi.registerTool({
+    name: "oracle_cancel",
+    label: "Oracle Cancel",
+    description: "Cancel an active Oracle job and stop its detached worker process.",
+    parameters: Type.Object({
+      jobId: Type.String({ description: "Job ID or unambiguous prefix." }),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd, includeAllProjects: true });
+      if (!found) {
+        const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
+      const cancelled = await cancelJob(found.id);
+      const payload = toJsonObject({ jobId: cancelled.id, status: cancelled.status, completedAt: cancelled.completedAt });
+      return {
+        content: [{ type: "text", text: `Cancelled Oracle job ${cancelled.id} (status: ${cancelled.status}).` }],
+        details: payload,
+        structuredContent: payload,
+      };
+    },
+  });
+
+  // ---- Slash Commands ----
+
+  const emitCommandOutput = (text: string) => {
+    pi.sendMessage({ customType: "oracle-command-output", content: text, display: true }, { triggerTurn: false });
+  };
+
+  pi.registerCommand("oracle-auth", {
+    description: "Authenticate ChatGPT or Grok in an isolated browser window (/oracle-auth [chatgpt|grok])",
+    getArgumentCompletions: (prefix) => fuzzyMatchOptions(prefix, AUTH_COMPLETIONS),
+    async handler(args, ctx) {
+      const config = getConfig(ctx);
+      const arg = args.trim();
+      let provider: OracleProvider;
+      try {
+        provider = normalizeProvider(arg || undefined, config.defaults.provider);
+      } catch (error) {
+        emitCommandOutput(error instanceof Error ? error.message : String(error));
+        return;
+      }
+
+      try {
+        const result = await authenticateProvider(provider, config, {
+          onStatus: (msg) => {
+            if (ctx.hasUI) ctx.ui.setStatus("oracle-auth", ctx.ui.theme.fg("accent", msg));
+          },
+        });
+        emitCommandOutput(
+          `Authenticated ${getProviderSpec(provider).label}${result.accountHint ? ` (${result.accountHint})` : ""}. Saved session state to ${result.statePath}.`,
+        );
+      } catch (error) {
+        emitCommandOutput(`Oracle auth failed: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        if (ctx.hasUI) ctx.ui.setStatus("oracle-auth", undefined);
+      }
+    },
+  });
+
+  pi.registerCommand("oracle-status", {
+    description: "Show Oracle provider authentication and recent jobs (/oracle-status [job-id|--all])",
+    async handler(args, ctx) {
+      const config = getConfig(ctx);
+      const trimmed = args.trim();
+      if (trimmed && trimmed !== "--all") {
+        const found = resolveJobByIdOrPrefix(trimmed, { cwd: ctx.cwd, includeAllProjects: true });
+        if (!found) {
+          emitCommandOutput(`Oracle job not found: ${trimmed}`);
+          return;
+        }
+        const job = await reconcileDeadWorker(found);
+        emitCommandOutput(formatJobSummaryLine(job));
+        return;
+      }
+
+      const raw = listJobs({ cwd: ctx.cwd, includeAllProjects: trimmed === "--all" });
+      const jobs: OracleJob[] = [];
+      for (const job of raw.slice(0, 20)) {
+        jobs.push(await reconcileDeadWorker(job));
+      }
+      emitCommandOutput(formatStatusReport(ctx.cwd, jobs, config));
+    },
+  });
+
+  pi.registerCommand("oracle-read", {
+    description: "Read a completed Oracle job response (/oracle-read <job-id>)",
+    async handler(args, ctx) {
+      const needle = args.trim();
+      if (!needle) {
+        emitCommandOutput("Usage: /oracle-read <job-id>");
+        return;
+      }
+      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd, includeAllProjects: true });
+      if (!found) {
+        emitCommandOutput(`Oracle job not found: ${needle}`);
+        return;
+      }
+      const job = await reconcileDeadWorker(found);
+      if (!isTerminalStatus(job.status)) {
+        emitCommandOutput(`Job ${job.id} (${modelLabel(job)}) is still ${job.status} (${job.phase}).`);
+        return;
+      }
+      if (job.status !== "complete") {
+        const tail = readLogTail(job.workerLogPath);
+        emitCommandOutput(
+          [`Job ${job.id} ended with status: ${job.status}.`, ...(job.error ? [`Error: ${job.error}`] : []), ...(tail ? ["", tail] : [])].join("\n"),
+        );
+        return;
+      }
+      const responseText = existsSync(job.responsePath) ? readFileSync(job.responsePath, "utf8").trim() : "";
+      emitCommandOutput(
+        [
+          `Oracle job ${job.id} (${modelLabel(job)})`,
+          ...(job.chatUrl ? [`Conversation: ${job.chatUrl}`] : []),
+          ...(job.artifacts.length > 0
+            ? [`Artifacts:`, ...job.artifacts.map((a) => `- ${a.name} (${formatBytes(a.bytes)}): ${a.path}`)]
+            : []),
+          "",
+          responseText || "(empty response)",
+        ].join("\n"),
+      );
+    },
+  });
+
+  pi.registerCommand("oracle-cancel", {
+    description: "Cancel a running Oracle job (/oracle-cancel <job-id>)",
+    async handler(args, ctx) {
+      const needle = args.trim();
+      if (!needle) {
+        emitCommandOutput("Usage: /oracle-cancel <job-id>");
+        return;
+      }
+      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd, includeAllProjects: true });
+      if (!found) {
+        emitCommandOutput(`Oracle job not found: ${needle}`);
+        return;
+      }
+      const cancelled = await cancelJob(found.id);
+      emitCommandOutput(`Cancelled Oracle job ${cancelled.id} (status: ${cancelled.status}).`);
+    },
+  });
+
+  pi.registerCommand("oracle-clean", {
+    description: "Remove finished Oracle job directories (/oracle-clean <job-id|all>)",
+    getArgumentCompletions: (prefix) => fuzzyMatchOptions(prefix, CLEAN_COMPLETIONS),
+    async handler(args, ctx) {
+      const needle = args.trim();
+      if (!needle) {
+        emitCommandOutput("Usage: /oracle-clean <job-id|all>");
+        return;
+      }
+      if (needle.toLowerCase() === "all") {
+        const jobs = listJobs({ cwd: ctx.cwd });
+        let removed = 0;
+        let skipped = 0;
+        for (const job of jobs) {
+          const res = await cleanJobDir(job.id);
+          if (res.removed) removed += 1;
+          else skipped += 1;
+        }
+        emitCommandOutput(`Cleaned ${removed} finished Oracle job${removed === 1 ? "" : "s"}${skipped ? ` (${skipped} active skipped)` : ""}.`);
+        return;
+      }
+
+      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd, includeAllProjects: true });
+      if (!found) {
+        emitCommandOutput(`Oracle job not found: ${needle}`);
+        return;
+      }
+      const res = await cleanJobDir(found.id);
+      emitCommandOutput(res.removed ? `Removed Oracle job ${found.id}.` : (res.reason ?? "Could not remove job."));
+    },
   });
 }

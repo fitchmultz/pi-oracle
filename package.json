@@ -37,10 +37,7 @@
     "scripts/platform-smoke.mjs",
     "scripts/platform-smoke",
     "scripts/oracle-real-smoke.mjs",
-    "scripts/oracle-auth.test.mjs",
-    "scripts/oracle-cookie-import.test.mjs",
-    "scripts/oracle-model.test.mjs",
-    "scripts/oracle-chatgpt-preset-proof.mjs"
+    "scripts/oracle-native.test.mjs"
   ],
   "pi": {
     "extensions": [
@@ -51,37 +48,33 @@
     ]
   },
   "scripts": {
-    "check:oracle-extension": "node --check extensions/oracle/shared/browser-profile-helpers.mjs && node --check extensions/oracle/shared/process-helpers.mjs && node --check extensions/oracle/shared/state-path-helpers.mjs && node --check extensions/oracle/shared/time-helpers.mjs && node --check extensions/oracle/shared/state-coordination-helpers.mjs && node --check extensions/oracle/shared/job-coordination-helpers.mjs && node --check extensions/oracle/shared/job-lifecycle-helpers.mjs && node --check extensions/oracle/shared/job-observability-helpers.mjs && node --check extensions/oracle/worker/run-job.mjs && node --check extensions/oracle/worker/state-locks.mjs && node --check extensions/oracle/worker/artifact-heuristics.mjs && node --check extensions/oracle/worker/chatgpt-ui-helpers.mjs && node --check extensions/oracle/worker/chatgpt-flow-helpers.mjs && node --check extensions/oracle/worker/auth-flow-helpers.mjs && node --check extensions/oracle/worker/auth-cookie-policy.mjs && node --check extensions/oracle/worker/chromium-cookie-source.mjs && node --check extensions/oracle/worker/linux-chromium-cookie-source.mjs && node --check extensions/oracle/worker/auth-bootstrap.mjs && esbuild extensions/oracle/index.ts --bundle --platform=node --format=esm --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-tui --external:typebox --outfile=/tmp/pi-oracle-extension-check.js",
+    "check:oracle-extension": "esbuild extensions/oracle/index.ts --bundle --platform=node --format=esm --packages=external --outfile=/tmp/pi-oracle-extension-check.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "typecheck:worker-helpers": "tsc --noEmit -p tsconfig.worker-helpers.json",
-    "sanity:oracle": "node --test scripts/oracle-auth.test.mjs scripts/oracle-cookie-import.test.mjs scripts/oracle-model.test.mjs && node scripts/oracle-sanity-runner.mjs",
-    "pack:check": "npm pack --dry-run",
-    "verify:oracle": "npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run check:oracle-release-proof && npm run typecheck && npm run typecheck:worker-helpers && npm run sanity:oracle && npm run pack:check",
     "test:core": "node --test test/core.test.ts",
     "test:runtime": "node --test test/runtime.test.ts",
     "test:providers": "node --test test/providers.test.ts",
-    "test": "npm run verify:oracle",
-    "check:compat": "npm run verify:oracle && npm run test:core && npm run test:runtime && npm run test:providers && node --test scripts/oracle-native.test.mjs",
-    "prepublishOnly": "npm run release:check",
+    "test:extension": "node --test test/extension.test.ts",
+    "test:native": "node --test scripts/oracle-native.test.mjs",
+    "pack:check": "npm pack --dry-run",
     "check:platform-smoke": "node --check scripts/platform-smoke.mjs && node --check scripts/platform-smoke/assertions.mjs && node --check scripts/platform-smoke/artifacts.mjs && node --check scripts/platform-smoke/crabbox-runner.mjs && node --check scripts/platform-smoke/doctor.mjs && node --check scripts/platform-smoke/targets.mjs && node scripts/platform-smoke/invariants.mjs",
+    "check:oracle-real-smoke": "node --check scripts/oracle-real-smoke.mjs",
+    "verify:oracle": "npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run typecheck && npm run test:core && npm run test:runtime && npm run test:providers && npm run test:extension && npm run test:native && npm run pack:check",
+    "verify:oracle:platform": "npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run test:core && npm run test:runtime && npm run test:providers && npm run test:extension && npm run test:native && npm run pack:check",
+    "test": "npm run verify:oracle",
+    "check:compat": "npm run verify:oracle",
+    "prepublishOnly": "npm run release:check",
     "smoke:platform": "node scripts/platform-smoke.mjs",
     "smoke:platform:doctor": "node scripts/platform-smoke.mjs doctor",
     "smoke:platform:ubuntu": "node scripts/platform-smoke.mjs run --target ubuntu",
-    "smoke:platform:all": "npm run smoke:platform:doctor && node scripts/platform-smoke.mjs run --target macos,ubuntu",
     "smoke:platform:macos": "node scripts/platform-smoke.mjs run --target macos",
+    "smoke:platform:all": "npm run smoke:platform:doctor && node scripts/platform-smoke.mjs run --target macos,ubuntu",
     "smoke:real": "npm run smoke:real:packed",
     "smoke:real:doctor": "node scripts/oracle-real-smoke.mjs doctor",
-    "release:check": "npm run verify:oracle && npm run release:proof:chatgpt-presets && npm run smoke:platform:all",
-    "check:oracle-real-smoke": "node --check scripts/oracle-real-smoke.mjs && node --check scripts/oracle-sanity-runner.mjs",
-    "check:oracle-release-proof": "node --check scripts/oracle-chatgpt-preset-proof.mjs",
-    "release:proof:chatgpt-presets": "node scripts/oracle-chatgpt-preset-proof.mjs check",
     "smoke:real:packed": "node scripts/oracle-real-smoke.mjs run --mode packed",
     "smoke:real:source": "node scripts/oracle-real-smoke.mjs run --mode source",
-    "sanity:oracle:platform": "node --test scripts/oracle-auth.test.mjs scripts/oracle-cookie-import.test.mjs scripts/oracle-model.test.mjs && node scripts/oracle-sanity-runner.mjs --mode platform",
-    "verify:oracle:platform": "npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run check:oracle-release-proof && npm run sanity:oracle:platform && npm run pack:check"
+    "release:check": "npm run verify:oracle && npm run smoke:platform:all"
   },
   "dependencies": {
-    "@steipete/sweet-cookie": "^0.3.0",
     "agent-browser": "^0.45.0",
     "modern-tar": "^0.8.7"
   },
@@ -91,16 +84,12 @@
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
-  "overrides": {
-    "protobufjs": "7.6.6"
-  },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@earendil-works/pi-tui": "1.7.0",
     "@types/node": "^22.19.19",
     "esbuild": "^0.28.0",
-    "tsx": "^4.22.3",
     "typebox": "1.3.34",
     "typescript": "^7.0.0"
   },

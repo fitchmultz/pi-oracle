@@ -1,114 +1,86 @@
 # pi-oracle
 
-pi-oracle sends project files and questions from [Pi](https://github.com/earendil-works/pi) to ChatGPT or Grok through your web account. Each job uses an isolated browser and saves its answer locally.
+ChatGPT and Grok web-oracle extension for [Pi](https://github.com/badlogic/pi-mono). Archive project context, dispatch long-running web oracle queries asynchronously, continue conversations in the same provider thread, capture generated downloadable artifacts, and automatically wake your Pi session when results arrive.
 
-![Oracle workflow: Pi packages project files, an isolated browser sends them to ChatGPT or Grok, and Oracle saves the answer locally.](.github/readme/oracle-workflow.png)
+## Highlights
+
+- **Zero external CLI setup**: `pi install npm:pi-oracle` bundles `agent-browser` (native platform binaries via npm `optionalDependencies`) and `modern-tar` + Node 24 native `node:zlib` (`zstd` and `gzip`). No manual `zstd`, `tar`, or global `agent-browser` installation required. If no local Chrome/Chromium is found during `/oracle-auth`, Chrome for Testing is installed automatically via `agent-browser install`.
+- **Clean interactive browser auth**: `/oracle-auth chatgpt` and `/oracle-auth grok` open an isolated headed browser window for you to sign in once, save storage state (`0600`) to `~/.pi/agent/oracle/state/<provider>.json`, and run all subsequent oracle jobs cleanly headless with zero macOS Keychain prompts or Chrome profile cloning.
+- **Live ChatGPT & Grok support**:
+  - **ChatGPT (`chatgpt.com`)**: power tiers `instant`, `medium`, `high`, `extra_high`, and `pro` (`6 Pro`), `.tar.zst` archives up to **512 MB**, follow-up turns, and native `agent-browser download` artifact capture.
+  - **Grok (`grok.com`)**: modes `auto`, `fast`, `expert`, `build`, and `heavy`, `.tar.gz` archives up to **150 MB**, and canonical `/c/<id>` follow-up turns.
+- **Zero idle overhead**: Event-driven `fs.promises.watch` job monitoring runs zero polling timers and zero subprocesses when idle, while still waking your session automatically after restarts.
+
+## Requirements
+
+- Node.js `>=24.22.3` (Apple Silicon macOS or Linux)
+- Official Pi (`@earendil-works/pi-coding-agent`) or Fitch Pi (`fitchmultz/pi`)
 
 ## Install
-
-Use a supported Node.js release on Apple Silicon macOS or Linux. Use a current Pi release and a Chromium-family browser.
-
-Install `agent-browser` and `tar`. Install `zstd` for ChatGPT jobs. Check the [platform requirements](docs/reference.md#requirements) for the Node.js minimum, profile copies, and encrypted cookies.
-
-Install Oracle:
 
 ```bash
 pi install npm:pi-oracle
 ```
 
-Start a normal persisted `pi` session in your project directory:
+## Quick Start
 
-```bash
-pi
-```
-
-Oracle cannot submit jobs from `pi --no-session`.
-
-## First job
-
-Sign in to ChatGPT in your source browser profile. Your account must have access to the selected [preset](#settings).
-
-Import your login into Oracle:
+1. Authenticate one or both providers once:
 
 ```text
-/oracle-auth
+/oracle-auth chatgpt
+/oracle-auth grok
 ```
 
-Submit a small request:
+2. Dispatch an oracle job from Pi:
 
 ```text
-/oracle Read README.md and package.json. Explain what this package does.
+/oracle Review the auth flow and highlight race conditions.
+/oracle Use Grok to audit our caching strategy.
 ```
 
-Oracle checks session and authentication readiness before gathering files. It returns a job id and response path after dispatch.
-
-Jobs can queue when browser capacity is full. Oracle sends a best-effort notification to the matching Pi session when a job finishes.
-
-If no notification arrives, find the job and read its answer:
+3. Follow up in the same provider conversation thread:
 
 ```text
-/oracle-status
-/oracle-read <job-id>
+/oracle-followup <job-id> Now propose the minimal patch for finding #2.
 ```
 
-## Commands
+## Commands & Tools
 
 | Command | Purpose |
 | --- | --- |
-| `/oracle <request>` | Submit a question with project files. |
-| `/oracle-followup <job-id> <request>` | Continue the same provider thread. |
-| `/oracle-auth [chatgpt\|grok]` | Import a provider login from your source browser profile. |
-| `/oracle-read [job-id]` | Show status and a saved answer preview. |
-| `/oracle-status [job-id]` | Show status and recent job ids when no explicit id is given. |
-| `/oracle-cancel <job-id>` | Cancel a queued or active job. |
-| `/oracle-clean <job-id\|all>` | Delete finished-job files. A recent notification can delay cleanup; retry at the time shown. |
+| `/oracle <request>` | Preflight, gather project context, and dispatch a ChatGPT or Grok job |
+| `/oracle-followup <job-id> <request>` | Continue an earlier job in the same provider thread |
+| `/oracle-auth [chatgpt\|grok]` | Sign in to ChatGPT or Grok in an isolated headed browser |
+| `/oracle-status [job-id\|--all]` | Show provider auth status and recent jobs |
+| `/oracle-read <job-id>` | Read a completed job's response and downloaded artifacts |
+| `/oracle-cancel <job-id>` | Stop an active job and verify worker termination |
+| `/oracle-clean <job-id\|all>` | Remove finished job directories |
 
-Normal `/oracle` jobs start a fresh provider thread. To continue an existing ChatGPT conversation, include its id or URL in your request.
+Agent tools: `oracle_preflight`, `oracle_submit`, `oracle_status`, `oracle_read`, and `oracle_cancel`.
 
-Answers, logs and artifacts use `${PI_ORACLE_JOBS_DIR:-/tmp}/oracle-<job-id>/`.
+## Configuration
 
-By default, Oracle deletes completed and cancelled jobs after 14 days. It deletes failed jobs after 30 days. Copy files you need to keep. See [retention settings](docs/reference.md#job-retention) for details.
-
-## Settings
-
-Oracle uses ChatGPT and the `pro_extended` preset by default. Change the defaults in `~/.pi/agent/extensions/oracle.json`:
+Optional global config at `~/.pi/agent/oracle.json` (or legacy `~/.pi/agent/extensions/oracle.json`). Trusted projects may override safe defaults in `.pi/oracle.json` (privileged browser paths and auth settings are global-only):
 
 ```json
 {
   "defaults": {
     "provider": "chatgpt",
-    "preset": "thinking_light"
+    "chatgptTier": "pro",
+    "grokMode": "expert"
+  },
+  "browser": {
+    "runMode": "headless",
+    "maxConcurrentJobs": 2
+  },
+  "artifacts": {
+    "capture": true
   }
 }
 ```
 
-For Grok, run `/oracle-auth grok` first. Name Grok in your `/oracle` request. Grok supports Heavy only.
-
-ChatGPT accepts archives up to 250 MiB; Grok accepts up to 200 MiB. See [providers and presets](docs/reference.md#available-providers-and-presets) for archive formats, preset ids and model-picker limits.
-
-Browser and authentication settings use the agent-level config. See [configuration](docs/reference.md#configuration) for project trust rules and custom cookie sources.
-
-To update Oracle, run `pi update npm:pi-oracle`. See [installation options](docs/reference.md#installation-options) for GitHub installs and other update commands.
-
-## Limits and privacy
-
-**Experimental public beta.** Provider pages can change and cause jobs to fail. Check [troubleshooting](docs/reference.md#troubleshooting) if authentication or a job fails.
-
-**Oracle uploads project files to ChatGPT or Grok.** The agent chooses the files. It adds nearby files for context and can send the whole repository for broad or unclear requests.
-
-Default exclusions do not guarantee that an archive contains no sensitive data. Specify an exact file list for private material. Tell the agent to exclude all other files.
-
-Oracle reads provider cookies from your source browser profile. It copies the login into an isolated profile for each job.
-
-Cookie imports do not preserve host-only or partitioned-cookie isolation metadata. Keep browser safe-storage passwords out of project config and shell startup files.
-
-## Details
-
-- [Reference](docs/reference.md): examples, commands, presets, authentication setup and troubleshooting.
-- [Design](docs/ORACLE_DESIGN.md): archives, queue, job state and notifications.
-- [Development](docs/development.md): checks, host compatibility and release gates.
-- [Report a problem](https://github.com/fitchmultz/pi-oracle/issues). Remove sensitive data from job diagnostics before you share them.
+Legacy ChatGPT preset names (such as `pro_extended`, `thinking_light`, `thinking_extended`, `thinking_heavy`, and `instant_auto_switch`) are accepted and normalized automatically to `pro`, `medium`, `high`, `extra_high`, and `instant`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT

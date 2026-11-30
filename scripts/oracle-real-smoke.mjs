@@ -8,6 +8,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync,
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { gunzipSync, zstdDecompressSync } from "node:zlib";
+import { unpackTar } from "modern-tar";
 
 const DEFAULT_PROVIDER = "zai";
 const DEFAULT_MODEL = "glm-5.2";
@@ -112,11 +114,13 @@ async function doctor() {
   const model = env("PI_ORACLE_REAL_TEST_MODEL") ?? DEFAULT_MODEL;
   const failures = [];
   const warnings = [];
+  const bundledAgentBrowser = resolve("node_modules/.bin/agent-browser");
+  const agentBrowserBin = existsSync(bundledAgentBrowser)
+    ? bundledAgentBrowser
+    : (process.platform === "win32" ? "agent-browser.cmd" : "agent-browser");
   const requiredCommands = [
     [piCommand(), ["--version"], "pi CLI"],
-    [process.platform === "win32" ? "tar.exe" : "tar", ["--version"], "tar"],
-    ["zstd", ["--version"], "zstd"],
-    [process.platform === "win32" ? "agent-browser.cmd" : "agent-browser", ["--version"], "agent-browser"],
+    [agentBrowserBin, ["--version"], "agent-browser"],
   ];
   for (const [command, args, label] of requiredCommands) {
     if (!(await commandExists(command, args))) failures.push(`${label} is not available on PATH`);
@@ -228,15 +232,10 @@ function parseJobArchivePath(jobDir) {
 }
 
 async function tarList(archivePath) {
-  const target = process.platform === "win32" ? basename(archivePath) : archivePath;
-  const args = archivePath.endsWith(".tar.gz") ? ["-tzf", target] : ["--zstd", "-tf", target];
-  const result = await runCommand(process.platform === "win32" ? "tar.exe" : "tar", args, {
-    cwd: process.platform === "win32" ? dirname(archivePath) : process.cwd(),
-    env: process.env,
-    timeoutMs: 60_000,
-  });
-  if (result.code !== 0) throw new Error(`tar failed for ${archivePath}: ${result.stderr || result.stdout}`);
-  return result.stdout.split(/\r?\n/).filter(Boolean);
+  const raw = readFileSync(archivePath);
+  const tarBytes = archivePath.endsWith(".tar.gz") ? gunzipSync(raw) : zstdDecompressSync(raw);
+  const entries = await unpackTar(tarBytes);
+  return entries.map((entry) => entry.header.name).filter(Boolean);
 }
 
 function entryExists(entries, path) {
@@ -402,9 +401,9 @@ async function run(mode = "packed") {
     const agent1 = join(runDir, "agent1");
     const sessions1 = join(runDir, "sessions1");
     const jobs1 = join(runDir, "jobs1");
-    const authSeed1 = join(agent1, "extensions", "oracle-auth-seed-profile");
-    mkdirSync(authSeed1, { recursive: true });
-    writeFileSync(join(authSeed1, ".oracle-seed-generation"), "real-smoke-fake-worker\n");
+    const stateDir1 = join(agent1, "oracle", "state");
+    mkdirSync(stateDir1, { recursive: true });
+    writeFileSync(join(stateDir1, "chatgpt.json"), '{"cookies":[]}\n');
     mkdirSync(sessions1, { recursive: true });
     mkdirSync(jobs1, { recursive: true });
 
@@ -457,9 +456,9 @@ async function run(mode = "packed") {
       const sessions2 = join(runDir, "sessions2");
       const jobs2 = join(runDir, "jobs2");
       const outside = join(tmpRoot, "outside");
-      const authSeed2 = join(agent2, "extensions", "oracle-auth-seed-profile");
-      mkdirSync(authSeed2, { recursive: true });
-      writeFileSync(join(authSeed2, ".oracle-seed-generation"), "real-smoke-fake-worker\n");
+      const stateDir2 = join(agent2, "oracle", "state");
+      mkdirSync(stateDir2, { recursive: true });
+      writeFileSync(join(stateDir2, "chatgpt.json"), '{"cookies":[]}\n');
       mkdirSync(sessions2, { recursive: true });
       mkdirSync(jobs2, { recursive: true });
       mkdirSync(outside, { recursive: true });
@@ -485,7 +484,7 @@ async function run(mode = "packed") {
       const symlinkOutput = `${symlinkResult.stdout}\n${symlinkResult.stderr}`;
       assert(
         "symlink-rejected",
-        symlinkOutput.includes("archive_input_symlink_escape") || symlinkOutput.includes("Archive input must resolve inside the project cwd without symlink escapes"),
+        symlinkOutput.includes("escapes project root") || symlinkOutput.includes("archive_failed"),
         "symlink escape test output did not show the actual oracle_submit rejection evidence",
       );
       assert("symlink-no-job-created", !jobDir2, "symlink escape rejection should not create an oracle job");
