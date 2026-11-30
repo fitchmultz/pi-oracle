@@ -1,38 +1,33 @@
 import { existsSync } from "node:fs";
-import { appendFile, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, readFile, rm, watch } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
 import { BrowserSession } from "./browser.ts";
-import { getOracleStatePath, getProviderSpec } from "./config.ts";
+import { getOracleJobsDir, getOracleStatePath, getProviderSpec } from "./config.ts";
 import {
+  acquireExclusiveProcessLock,
   getJobJsonPath,
+  getProcessStartToken,
+  getWorkerLockPath,
   isJobCancelRequested,
-  isProcessAlive,
+  isJobWorkerAlive,
   isTerminalStatus,
   listJobs,
+  normalizeConversationKey,
   readJobFromDir,
+  releaseExclusiveProcessLock,
   writeJsonAtomic,
+  writeTextAtomic,
   type OracleJob,
   type OracleJobPhase,
 } from "./jobs.ts";
 import type { ProviderDriver } from "./providers/types.ts";
 
-const SLOT_POLL_MS = 2_000;
-
 async function appendLog(logPath: string, line: string): Promise<void> {
   const stamp = new Date().toISOString();
   await appendFile(logPath, `[${stamp}] ${line}\n`, { mode: 0o600 }).catch(() => undefined);
 }
-
-async function writeTextAtomic(filePath: string, text: string): Promise<void> {
-  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tempPath, text, { mode: 0o600 });
-  await rename(tempPath, filePath);
-}
-
-const FRESH_JOB_GRACE_MS = 5_000;
 
 function isEarlierJob(a: OracleJob, b: OracleJob): boolean {
   const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
@@ -42,33 +37,42 @@ function isEarlierJob(a: OracleJob, b: OracleJob): boolean {
 
 function activeCompetitors(currentJob: OracleJob): { runningCount: number; sameConversationBusy: boolean } {
   const all = listJobs({ includeAllProjects: true });
-  const now = Date.now();
+  const currentConvKey = normalizeConversationKey(currentJob.chatUrl, currentJob.conversationId);
   let occupiedSlots = 0;
   let sameConversationBusy = false;
 
   for (const other of all) {
     if (other.id === currentJob.id) continue;
     if (isTerminalStatus(other.status)) continue;
-    const alive = other.workerPid
-      ? isProcessAlive(other.workerPid)
-      : now - Date.parse(other.createdAt) < FRESH_JOB_GRACE_MS;
-    if (!alive) continue;
+    if (!isJobWorkerAlive(other)) continue;
 
     const blocksCurrent = other.status === "running" || isEarlierJob(other, currentJob);
     if (!blocksCurrent) continue;
 
     occupiedSlots += 1;
-    if (
-      currentJob.conversationId &&
-      other.conversationId &&
-      other.provider === currentJob.provider &&
-      other.conversationId === currentJob.conversationId
-    ) {
+    const otherConvKey = normalizeConversationKey(other.chatUrl, other.conversationId);
+    if (currentConvKey && otherConvKey && other.provider === currentJob.provider && otherConvKey === currentConvKey) {
       sameConversationBusy = true;
     }
   }
 
   return { runningCount: occupiedSlots, sameConversationBusy };
+}
+
+async function waitForCapacitySlot(job: OracleJob, signal: AbortSignal): Promise<void> {
+  const hasSlot = () => {
+    const { runningCount, sameConversationBusy } = activeCompetitors(job);
+    return runningCount < job.browserConfig.maxConcurrentJobs && !sameConversationBusy;
+  };
+  if (hasSlot()) return;
+
+  const jobsRoot = getOracleJobsDir();
+  const watcher = watch(jobsRoot, { recursive: true, signal });
+  if (hasSlot()) return;
+  for await (const _event of watcher) {
+    if (signal.aborted) break;
+    if (hasSlot()) break;
+  }
 }
 
 async function loadProviderDriver(provider: OracleJob["provider"], overrideModulePath?: string): Promise<ProviderDriver> {
@@ -91,9 +95,27 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   if (!initial) throw new Error(`No valid job.json found in ${jobDir}`);
   if (isTerminalStatus(initial.status)) return initial;
 
+  const lockPath = getWorkerLockPath(jobDir);
+  const lock = await acquireExclusiveProcessLock(lockPath);
+  if (!lock) {
+    // Another live worker already owns this job; exit without mutating job.json.
+    return readJobFromDir(jobDir) ?? initial;
+  }
+
+  const latestBeforeClaim = readJobFromDir(jobDir) ?? initial;
+  if (isTerminalStatus(latestBeforeClaim.status)) {
+    await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    return latestBeforeClaim;
+  }
+
+  const startToken = lock.startToken ?? getProcessStartToken(process.pid);
+  const nonce = process.env.PI_ORACLE_WORKER_NONCE?.trim() || lock.nonce;
+
   let job: OracleJob = {
-    ...initial,
+    ...latestBeforeClaim,
     workerPid: process.pid,
+    workerStartToken: startToken,
+    workerNonce: nonce,
     updatedAt: new Date().toISOString(),
   };
 
@@ -106,33 +128,28 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   process.once("SIGTERM", onSignal);
   process.once("SIGINT", onSignal);
 
-  // Poll the cancel sentinel file while the worker is running so cancellation is responsive even without signals.
-  const cancelPoll = setInterval(() => {
-    if (isJobCancelRequested(jobDir)) {
-      cancelledBySignal = true;
-      controller.abort();
-    }
-  }, 1_000);
-  cancelPoll.unref();
-
   const persist = async (patch: Partial<OracleJob>): Promise<void> => {
     job = { ...job, ...patch, updatedAt: new Date().toISOString() };
     await writeJsonAtomic(getJobJsonPath(jobDir), job);
   };
 
   const log = (line: string) => appendLog(job.workerLogPath, line);
+  const warnings: string[] = [];
 
   let session: BrowserSession | undefined;
   try {
-    await persist({ workerPid: process.pid });
+    await persist({
+      workerPid: process.pid,
+      workerStartToken: startToken,
+      workerNonce: nonce,
+    });
     await log(`Worker started (pid=${process.pid}, provider=${job.provider}, job=${job.id})`);
 
-    // Wait cleanly for concurrency capacity or same-conversation turn completion.
-    while (!controller.signal.aborted && !isJobCancelRequested(jobDir)) {
-      const { runningCount, sameConversationBusy } = activeCompetitors(job);
-      if (runningCount < job.browserConfig.maxConcurrentJobs && !sameConversationBusy) break;
-      await sleep(SLOT_POLL_MS, undefined, { signal: controller.signal });
+    if (controller.signal.aborted || isJobCancelRequested(jobDir)) {
+      throw new Error("Cancelled before start.");
     }
+
+    await waitForCapacitySlot(job, controller.signal);
 
     if (controller.signal.aborted || isJobCancelRequested(jobDir)) {
       throw new Error("Cancelled before start.");
@@ -177,32 +194,45 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
         await log(`Phase -> ${phase}`);
       },
       onConversation: async (info) => {
+        const derivedId = normalizeConversationKey(info.chatUrl, info.conversationId) ?? job.conversationId;
         await persist({
           chatUrl: info.chatUrl,
-          conversationId: info.conversationId ?? job.conversationId,
+          conversationId: derivedId,
         });
         await log(`Conversation -> ${info.chatUrl}`);
       },
       onArchiveUploaded: async () => {
-        if (job.archivePath) {
-          await rm(job.archivePath, { force: true }).catch(() => undefined);
+        if (!job.archivePath) return;
+        try {
+          await rm(job.archivePath, { force: true });
+          if (existsSync(job.archivePath)) {
+            throw new Error(`Archive still exists after unlink: ${job.archivePath}`);
+          }
           await persist({ archiveDeletedAfterUpload: true });
           await log("Uploaded archive deleted from local disk.");
+        } catch (error) {
+          const msg = `Failed to delete uploaded archive ${job.archivePath}: ${error instanceof Error ? error.message : String(error)}`;
+          warnings.push(msg);
+          await persist({ archiveDeletedAfterUpload: false });
+          await log(`Warning: ${msg}`);
         }
       },
       log,
     });
 
     await writeTextAtomic(job.responsePath, `${result.responseText.trim()}\n`);
+    const mergedWarnings = [...warnings, ...(result.artifactWarnings ?? [])];
+    const finalChatUrl = result.chatUrl ?? job.chatUrl;
+    const finalConvId = normalizeConversationKey(finalChatUrl, result.conversationId ?? job.conversationId);
     const now = new Date().toISOString();
     await persist({
       status: "complete",
       phase: "complete",
       completedAt: now,
-      chatUrl: result.chatUrl ?? job.chatUrl,
-      conversationId: result.conversationId ?? job.conversationId,
+      chatUrl: finalChatUrl,
+      conversationId: finalConvId,
       artifacts: result.artifacts,
-      artifactWarnings: result.artifactWarnings?.length ? result.artifactWarnings : undefined,
+      artifactWarnings: mergedWarnings.length ? mergedWarnings : undefined,
       error: undefined,
     });
     await log(`Completed cleanly (${result.responseText.length} chars, ${result.artifacts.length} artifacts).`);
@@ -224,12 +254,12 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     });
     return job;
   } finally {
-    clearInterval(cancelPoll);
     process.off("SIGTERM", onSignal);
     process.off("SIGINT", onSignal);
     if (session) {
       await session.close().catch(() => undefined);
     }
+    await releaseExclusiveProcessLock(lockPath, lock.nonce);
   }
 }
 

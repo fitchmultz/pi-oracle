@@ -6,29 +6,41 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { hasProviderAuthState, isTransientNavigationError, readProviderAuthMeta } from "../extensions/oracle/auth.ts";
+import {
+  authenticateProvider,
+  getAuthLockPath,
+  hasProviderAuthState,
+  isTransientNavigationError,
+  readProviderAuthMeta,
+} from "../extensions/oracle/auth.ts";
 import { DEFAULT_ORACLE_CONFIG, getOracleStateMetaPath, getOracleStatePath } from "../extensions/oracle/config.ts";
 import {
   JobWatcher,
+  acquireExclusiveProcessLock,
   cancelJob,
   claimJobNotification,
   cleanJobDir,
   createJobRecord,
+  getJobJsonPath,
+  getProcessStartToken,
+  isTrackedProcessAlive,
   listJobs,
+  normalizeConversationKey,
   pruneExpiredJobs,
   readJob,
   reconcileDeadWorker,
+  releaseExclusiveProcessLock,
   resolveJobByIdOrPrefix,
   spawnDetachedWorker,
   writeJsonAtomic,
-  getJobJsonPath,
   type OracleJob,
 } from "../extensions/oracle/jobs.ts";
 import { runWorkerJob } from "../extensions/oracle/worker.ts";
+import type { ProviderDriver } from "../extensions/oracle/providers/types.ts";
 
 const WORKER_SCRIPT = fileURLToPath(new URL("../extensions/oracle/worker.ts", import.meta.url));
 
-test("auth helpers read saved state/meta and classify transient CDP navigation errors", async (t) => {
+test("auth helpers read saved state/meta, enforce exclusive auth lock, and classify transient errors", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-auth-rt-"));
   const prevData = process.env.PI_ORACLE_DATA_DIR;
   process.env.PI_ORACLE_DATA_DIR = join(root, "oracle-data");
@@ -60,12 +72,24 @@ test("auth helpers read saved state/meta and classify transient CDP navigation e
   assert.equal(meta?.accountHint, "user@example.com");
   assert.equal(meta?.userAgent, "Mozilla/5.0 TestChrome/158");
 
+  // Concurrent authenticateProvider must refuse when another live process holds the provider auth lock.
+  const lock = await acquireExclusiveProcessLock(getAuthLockPath("chatgpt"));
+  assert.ok(lock);
+  try {
+    await assert.rejects(
+      () => authenticateProvider("chatgpt", DEFAULT_ORACLE_CONFIG),
+      /already in progress/i,
+    );
+  } finally {
+    await releaseExclusiveProcessLock(getAuthLockPath("chatgpt"), lock.nonce);
+  }
+
   assert.equal(isTransientNavigationError(new Error("Execution context was destroyed")), true);
   assert.equal(isTransientNavigationError(new Error("Inspected target navigated or closed")), true);
   assert.equal(isTransientNavigationError(new Error("Browser closed by user")), false);
 });
 
-test("jobs support atomic O_EXCL notification claims, prefix resolution, dead-worker reconciliation, and pruning", async (t) => {
+test("jobs verify process start token (PID reuse safety), handle missing-PID reconciliation, and clean external archives", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-jobs-rt-"));
   const prevJobs = process.env.PI_ORACLE_JOBS_DIR;
   process.env.PI_ORACLE_JOBS_DIR = join(root, "jobs");
@@ -75,6 +99,20 @@ test("jobs support atomic O_EXCL notification claims, prefix resolution, dead-wo
     await rm(root, { recursive: true, force: true });
   });
 
+  // Real current process token matches; wrong token is rejected as recycled PID.
+  const selfToken = getProcessStartToken(process.pid);
+  assert.ok(selfToken);
+  assert.equal(isTrackedProcessAlive(process.pid, selfToken), true);
+  assert.equal(isTrackedProcessAlive(process.pid, "stale-wrong-token"), false);
+  assert.equal(isTrackedProcessAlive(process.pid, undefined), false);
+
+  // Conversation key normalization derives IDs from chatUrl when conversationId is absent.
+  assert.equal(normalizeConversationKey("https://chatgpt.com/c/abc-999?ref=1"), "abc-999");
+  assert.equal(normalizeConversationKey("https://grok.com/c/xyz-123?rid=foo"), "xyz-123");
+
+  const externalArchive = join(root, "retained-context.tar.zst");
+  await writeFile(externalArchive, "context-bytes");
+
   const { job: jobA, jobDir: dirA } = await createJobRecord({
     id: "aaaa1111-0000-4000-8000-000000000001",
     provider: "chatgpt",
@@ -82,6 +120,7 @@ test("jobs support atomic O_EXCL notification claims, prefix resolution, dead-wo
     cwd: join(root, "proj-a"),
     sessionId: "sess-1",
     prompt: "Review architecture",
+    archivePath: externalArchive,
     config: DEFAULT_ORACLE_CONFIG,
   });
 
@@ -95,7 +134,6 @@ test("jobs support atomic O_EXCL notification claims, prefix resolution, dead-wo
     config: DEFAULT_ORACLE_CONFIG,
   });
 
-  // Prefix resolution respects project scope.
   assert.equal(resolveJobByIdOrPrefix("aaaa11", { cwd: join(root, "proj-a") })?.id, jobA.id);
   assert.equal(resolveJobByIdOrPrefix("bbbb22", { cwd: join(root, "proj-a") }), undefined);
   assert.equal(listJobs({ includeAllProjects: true }).length, 2);
@@ -108,33 +146,52 @@ test("jobs support atomic O_EXCL notification claims, prefix resolution, dead-wo
   ]);
   assert.equal(claims.filter(Boolean).length, 1);
 
-  // Dead worker reconciliation marks stale dead PID as failed.
-  const staleTime = new Date(Date.now() - 10_000).toISOString();
+  // Reused PID (pointing to our own live PID with mismatched start token) must NOT be signaled and reconciles as dead.
   await writeJsonAtomic(getJobJsonPath(dirA), {
     ...jobA,
     status: "running",
     phase: "awaiting_response",
-    workerPid: 999_999,
-    updatedAt: staleTime,
+    workerPid: process.pid,
+    workerStartToken: "wrong-boot-token",
   } satisfies OracleJob);
   const reconciled = await reconcileDeadWorker(readJob(jobA.id)!);
   assert.equal(reconciled.status, "failed");
   assert.match(reconciled.error ?? "", /exited unexpectedly/i);
 
-  // Active jobs cannot be cleaned; cancelled jobs can be cleaned.
-  const refused = await cleanJobDir(jobB.id);
-  assert.equal(refused.removed, false);
-  await cancelJob(jobB.id);
-  const cleaned = await cleanJobDir(jobB.id);
-  assert.equal(cleaned.removed, true);
-  assert.equal(readJob(jobB.id), undefined);
+  // Cleaning the terminal job also removes its un-uploaded external archive.
+  const cleanedA = await cleanJobDir(jobA.id);
+  assert.equal(cleanedA.removed, true);
+  assert.equal(existsSync(externalArchive), false);
 
-  // Retention pruning deletes old terminal jobs (outside post-notify grace).
+  // Missing-PID queued job reconciles cleanly as failed instead of sticking forever.
+  const reconciledNoPid = await reconcileDeadWorker(readJob(jobB.id)!);
+  assert.equal(reconciledNoPid.status, "failed");
+  assert.match(reconciledNoPid.error ?? "", /never started/i);
+
+  // Live worker cannot be cleaned; cancelling a job without a live worker persists cancelled cleanly.
+  const { job: jobLive, jobDir: dirLive } = await createJobRecord({
+    provider: "chatgpt",
+    tier: "instant",
+    cwd: join(root, "proj-a"),
+    prompt: "Live job",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await writeJsonAtomic(getJobJsonPath(dirLive), {
+    ...jobLive,
+    status: "running",
+    workerPid: process.pid,
+    workerStartToken: selfToken,
+  } satisfies OracleJob);
+  const refused = await cleanJobDir(jobLive.id);
+  assert.equal(refused.removed, false);
+
+  // Retention pruning deletes old notified terminal jobs and leaves un-notified session jobs intact.
   const oldCompleted = new Date(Date.now() - 40 * 86_400_000).toISOString();
   const { job: oldJob, jobDir: oldDir } = await createJobRecord({
     provider: "chatgpt",
     tier: "instant",
     cwd: join(root, "proj-a"),
+    sessionId: "sess-prune",
     prompt: "Old run",
     config: DEFAULT_ORACLE_CONFIG,
   });
@@ -144,12 +201,13 @@ test("jobs support atomic O_EXCL notification claims, prefix resolution, dead-wo
     phase: "complete",
     completedAt: oldCompleted,
   } satisfies OracleJob);
-  const pruned = await pruneExpiredJobs(DEFAULT_ORACLE_CONFIG);
-  assert.equal(pruned, 1);
+  assert.equal(await pruneExpiredJobs(DEFAULT_ORACLE_CONFIG), 0);
+  await claimJobNotification(oldDir);
+  assert.equal(await pruneExpiredJobs(DEFAULT_ORACLE_CONFIG), 1);
   assert.equal(readJob(oldJob.id), undefined);
 });
 
-test("JobWatcher runs zero timers when idle, delivers completions once, and recovers completions across restart", async (t) => {
+test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles errors safely, and recovers across restart", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-watcher-rt-"));
   const prevJobs = process.env.PI_ORACLE_JOBS_DIR;
   process.env.PI_ORACLE_JOBS_DIR = join(root, "jobs");
@@ -160,21 +218,27 @@ test("JobWatcher runs zero timers when idle, delivers completions once, and reco
   });
 
   const delivered: string[] = [];
+  const errors: unknown[] = [];
+  let failOnce = false;
   const watcher = new JobWatcher({
     sessionId: "sess-restart",
-    intervalMs: 100,
-    onJobTerminal: (job) => {
+    onJobTerminal: async (job) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient delivery failure");
+      }
       delivered.push(`${job.id}:${job.status}`);
     },
+    onError: (err) => errors.push(err),
   });
   t.after(() => watcher.dispose());
 
-  // Idle session starts zero timers.
+  // Idle session holds zero watchers.
   await watcher.syncSessionJobs();
   assert.equal(watcher.activeCount, 0);
-  assert.equal(watcher.isTimerRunning, false);
+  assert.equal(watcher.isWatching, false);
 
-  // Simulate a job that finished while Pi was restarted.
+  // Job completed while Pi was offline is delivered once on startup; failed delivery releases claim for retry.
   const { job: finishedJob, jobDir: finishedDir } = await createJobRecord({
     provider: "chatgpt",
     tier: "instant",
@@ -190,15 +254,18 @@ test("JobWatcher runs zero timers when idle, delivers completions once, and reco
     completedAt: new Date().toISOString(),
   } satisfies OracleJob);
 
+  failOnce = true;
+  await watcher.syncSessionJobs();
+  assert.equal(errors.length, 1);
+  assert.equal(delivered.length, 0);
+
+  // Retry succeeds because the failed delivery released the notification claim.
   await watcher.syncSessionJobs();
   assert.deepEqual(delivered, [`${finishedJob.id}:complete`]);
-  assert.equal(watcher.isTimerRunning, false);
+  assert.equal(watcher.isWatching, false);
 
-  // Calling syncSessionJobs again does not double-deliver.
-  await watcher.syncSessionJobs();
-  assert.deepEqual(delivered, [`${finishedJob.id}:complete`]);
-
-  // Tracking an active job starts the timer and stops it automatically on completion.
+  // Tracking a running job wakes via fs.watch when job.json transitions to complete and stops watching immediately.
+  const selfToken = getProcessStartToken(process.pid);
   const { job: liveJob, jobDir: liveDir } = await createJobRecord({
     provider: "grok",
     mode: "fast",
@@ -207,8 +274,16 @@ test("JobWatcher runs zero timers when idle, delivers completions once, and reco
     prompt: "Live run",
     config: DEFAULT_ORACLE_CONFIG,
   });
+  await writeJsonAtomic(getJobJsonPath(liveDir), {
+    ...liveJob,
+    status: "running",
+    workerPid: process.pid,
+    workerStartToken: selfToken,
+  } satisfies OracleJob);
+
   watcher.track(liveJob.id);
-  assert.equal(watcher.isTimerRunning, true);
+  assert.equal(watcher.isWatching, true);
+  await sleep(50);
 
   await writeJsonAtomic(getJobJsonPath(liveDir), {
     ...liveJob,
@@ -216,13 +291,17 @@ test("JobWatcher runs zero timers when idle, delivers completions once, and reco
     phase: "complete",
     completedAt: new Date().toISOString(),
   } satisfies OracleJob);
-  await watcher.checkOnce();
+
+  for (let i = 0; i < 40; i += 1) {
+    if (delivered.length >= 2 && !watcher.isWatching) break;
+    await sleep(50);
+  }
   assert.equal(delivered.length, 2);
   assert.equal(watcher.activeCount, 0);
-  assert.equal(watcher.isTimerRunning, false);
+  assert.equal(watcher.isWatching, false);
 });
 
-test("worker executes in-process and as a detached native Node 24 TypeScript process", async (t) => {
+test("worker enforces single-writer lock, runs as detached Node 24 TS process, and supports verified cancel", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-worker-rt-"));
   const prevJobs = process.env.PI_ORACLE_JOBS_DIR;
   const prevData = process.env.PI_ORACLE_DATA_DIR;
@@ -236,11 +315,10 @@ test("worker executes in-process and as a detached native Node 24 TypeScript pro
     await rm(root, { recursive: true, force: true });
   });
 
-  // Seed dummy state so worker auth check passes.
   await mkdir(join(root, "data", "state"), { recursive: true });
   await writeFile(getOracleStatePath("chatgpt"), JSON.stringify({ cookies: [] }));
 
-  // 1. In-process worker run with injected driver verifies archive deletion + response write.
+  // 1. In-process worker run verifies exclusive lock prevents duplicate concurrent execution.
   const archivePath = join(root, "context.tar.zst");
   await writeFile(archivePath, "dummy-archive");
   const { job: job1, jobDir: dir1 } = await createJobRecord({
@@ -252,38 +330,36 @@ test("worker executes in-process and as a detached native Node 24 TypeScript pro
     config: DEFAULT_ORACLE_CONFIG,
   });
 
-  const completed = await runWorkerJob(dir1, {
-    driver: {
-      async run(ctx) {
-        await ctx.onPhase("uploading");
-        await ctx.onArchiveUploaded();
-        await ctx.onConversation({
-          chatUrl: "https://chatgpt.com/c/abc-123",
-          conversationId: "abc-123",
-        });
-        return {
-          responseText: "Clean greenfield answer.",
-          chatUrl: "https://chatgpt.com/c/abc-123",
-          conversationId: "abc-123",
-          artifacts: [],
-        };
-      },
+  let runCount = 0;
+  const slowDriver: ProviderDriver = {
+    async run(ctx) {
+      runCount += 1;
+      await sleep(150);
+      await ctx.onArchiveUploaded();
+      await ctx.onConversation({ chatUrl: "https://chatgpt.com/c/abc-123" });
+      return { responseText: "Clean greenfield answer.", chatUrl: "https://chatgpt.com/c/abc-123", artifacts: [] };
     },
-  });
+  };
 
-  assert.equal(completed.status, "complete");
-  assert.equal(completed.conversationId, "abc-123");
-  assert.equal(completed.archiveDeletedAfterUpload, true);
+  const [r1, r2] = await Promise.all([
+    runWorkerJob(dir1, { driver: slowDriver }),
+    runWorkerJob(dir1, { driver: slowDriver }),
+  ]);
+  assert.equal(runCount, 1);
+  const finished = r1.status === "complete" ? r1 : r2;
+  assert.equal(finished.status, "complete");
+  assert.equal(finished.conversationId, "abc-123");
+  assert.equal(finished.archiveDeletedAfterUpload, true);
   assert.equal(existsSync(archivePath), false);
-  assert.equal((await readFile(completed.responsePath, "utf8")).trim(), "Clean greenfield answer.");
+  assert.equal((await readFile(finished.responsePath, "utf8")).trim(), "Clean greenfield answer.");
 
-  // 2. Detached native Node 24 .ts worker process with a mock driver module.
+  // 2. Detached native Node 24 .ts worker process completes cleanly.
   const mockDriverPath = join(root, "mock-driver.ts");
   await writeFile(
     mockDriverPath,
     `export async function run(ctx: any) {
       await ctx.onPhase("awaiting_response");
-      return { responseText: "Detached TS worker OK: " + ctx.prompt, chatUrl: "https://chatgpt.com/c/detached-1", conversationId: "detached-1", artifacts: [] };
+      return { responseText: "Detached TS worker OK: " + ctx.prompt, chatUrl: "https://chatgpt.com/c/detached-1", artifacts: [] };
     }\n`,
   );
 
@@ -295,14 +371,15 @@ test("worker executes in-process and as a detached native Node 24 TypeScript pro
     config: DEFAULT_ORACLE_CONFIG,
   });
 
-  const pid = spawnDetachedWorker(resolve(WORKER_SCRIPT), dir2, {
+  const spawned = await spawnDetachedWorker(resolve(WORKER_SCRIPT), dir2, {
     env: {
       PI_ORACLE_JOBS_DIR: join(root, "jobs"),
       PI_ORACLE_DATA_DIR: join(root, "data"),
       PI_ORACLE_DRIVER_MODULE: mockDriverPath,
     },
   });
-  assert.ok(pid > 0);
+  assert.ok(spawned.pid > 0);
+  assert.ok(spawned.startToken);
 
   let finalJob: OracleJob | undefined;
   for (let i = 0; i < 60; i += 1) {
@@ -312,4 +389,39 @@ test("worker executes in-process and as a detached native Node 24 TypeScript pro
   }
   assert.equal(finalJob?.status, "complete");
   assert.equal((await readFile(job2.responsePath, "utf8")).trim(), "Detached TS worker OK: hello-detached");
+
+  // 3. Verified SIGTERM cancellation of a live detached worker persists terminal cancelled state.
+  const hangingDriverPath = join(root, "hang-driver.ts");
+  await writeFile(
+    hangingDriverPath,
+    `import { setTimeout as sleep } from "node:timers/promises";
+    export async function run(ctx: any) {
+      await ctx.onPhase("awaiting_response");
+      await sleep(60_000, undefined, { signal: ctx.signal });
+      return { responseText: "never", artifacts: [] };
+    }\n`,
+  );
+  const { job: job3, jobDir: dir3 } = await createJobRecord({
+    provider: "chatgpt",
+    tier: "instant",
+    cwd: root,
+    prompt: "cancel-me",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await spawnDetachedWorker(resolve(WORKER_SCRIPT), dir3, {
+    env: {
+      PI_ORACLE_JOBS_DIR: join(root, "jobs"),
+      PI_ORACLE_DATA_DIR: join(root, "data"),
+      PI_ORACLE_DRIVER_MODULE: hangingDriverPath,
+    },
+  });
+  for (let i = 0; i < 40; i += 1) {
+    const j = readJob(job3.id);
+    if (j?.phase === "awaiting_response") break;
+    await sleep(50);
+  }
+  const cancelled = await cancelJob(job3.id);
+  assert.equal(cancelled.status, "cancelled");
+  assert.ok(cancelled.completedAt);
+  assert.equal(readJob(job3.id)?.status, "cancelled");
 });

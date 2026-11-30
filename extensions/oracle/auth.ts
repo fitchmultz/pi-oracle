@@ -1,17 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BrowserSession, ensureChromeInstalled } from "./browser.ts";
 import {
   getOracleDataDir,
+  getOracleStateDir,
   getOracleStateMetaPath,
   getOracleStatePath,
   getProviderSpec,
   type OracleConfig,
   type OracleProvider,
 } from "./config.ts";
+import { acquireExclusiveProcessLock, releaseExclusiveProcessLock, writeJsonAtomic } from "./jobs.ts";
 
 export interface ProviderAuthMeta {
   provider: OracleProvider;
@@ -81,6 +83,10 @@ export function getAuthProfileDir(provider: OracleProvider, agentDir?: string): 
   return join(getOracleDataDir(agentDir), "profiles", provider);
 }
 
+export function getAuthLockPath(provider: OracleProvider, agentDir?: string): string {
+  return join(getOracleStateDir(agentDir), `${provider}.auth.lock`);
+}
+
 export async function probeProviderAuthInPage(
   session: BrowserSession,
   provider: OracleProvider,
@@ -112,7 +118,7 @@ export async function probeProviderAuthInPage(
           reason: authenticated ? undefined : (hasLoginBtn ? "login_required" : "waiting_for_session"),
         });
       })()`,
-      { signal, timeoutMs: 15_000 },
+      { signal },
     );
   }
 
@@ -137,15 +143,8 @@ export async function probeProviderAuthInPage(
         reason: authenticated ? undefined : (hasSignIn ? "login_required" : "waiting_for_session"),
       });
     })()`,
-    { signal, timeoutMs: 15_000 },
+    { signal },
   );
-}
-
-async function writePrivateJsonAtomic(filePath: string, data: unknown): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-  await writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  await rename(tempPath, filePath);
 }
 
 export async function authenticateProvider(
@@ -158,25 +157,34 @@ export async function authenticateProvider(
   const profileDir = getAuthProfileDir(provider, agentDir);
   const statePath = getOracleStatePath(provider, agentDir);
   const metaPath = getOracleStateMetaPath(provider, agentDir);
+  const lockPath = getAuthLockPath(provider, agentDir);
 
-  await ensureChromeInstalled({ signal });
-  await mkdir(profileDir, { recursive: true, mode: 0o700 });
-  await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+  const lock = await acquireExclusiveProcessLock(lockPath);
+  if (!lock) {
+    throw new Error(`Another ${spec.label} authentication session is already in progress. Complete or close it first.`);
+  }
 
-  const session = new BrowserSession(`oracle-auth-${provider}-${randomUUID().slice(0, 8)}`, {
-    profileDir,
-    headed: true,
-    executablePath: config.browser.executablePath,
-    userAgent: config.browser.userAgent,
-    args: config.browser.args,
-    idleTimeout: "0",
-  });
-
-  onStatus?.(`Opening ${spec.label} in an isolated browser window...`);
+  let session: BrowserSession | undefined;
   try {
+    await ensureChromeInstalled({ signal });
+    await mkdir(profileDir, { recursive: true, mode: 0o700 });
+    await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+
+    session = new BrowserSession(`oracle-auth-${provider}-${randomUUID().slice(0, 8)}`, {
+      profileDir,
+      headed: true,
+      executablePath: config.browser.executablePath,
+      userAgent: config.browser.userAgent,
+      args: config.browser.args,
+      idleTimeout: "0",
+    });
+
+    onStatus?.(`Opening ${spec.label} in an isolated browser window...`);
     await session.open(spec.url, { signal });
+
     const deadline = Date.now() + config.auth.timeoutMs;
     let promptedUser = false;
+    let verifiedProbe: ProviderAuthProbe | undefined;
 
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error(`${spec.label} authentication cancelled.`);
@@ -184,35 +192,9 @@ export async function authenticateProvider(
       try {
         const probe = await probeProviderAuthInPage(session, provider, signal);
         if (probe.authenticated) {
-          const tempState = `${statePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-          try {
-            await session.stateSave(tempState, { signal });
-            await chmod(tempState, 0o600);
-            await rename(tempState, statePath);
-          } catch (error) {
-            await rm(tempState, { force: true }).catch(() => undefined);
-            throw error;
-          }
-
-          const authenticatedAt = new Date().toISOString();
-          const userAgent = config.browser.userAgent ?? probe.userAgent;
-          const meta: ProviderAuthMeta = {
-            provider,
-            authenticatedAt,
-            userAgent,
-            accountHint: probe.accountHint,
-          };
-          await writePrivateJsonAtomic(metaPath, meta);
-
-          return {
-            provider,
-            statePath,
-            authenticatedAt,
-            userAgent,
-            accountHint: probe.accountHint,
-          };
+          verifiedProbe = probe;
+          break;
         }
-
         if (!promptedUser) {
           promptedUser = true;
           onStatus?.(`Waiting for ${spec.label} sign-in in the open browser window...`);
@@ -230,10 +212,42 @@ export async function authenticateProvider(
       await sleep(config.auth.pollMs, undefined, { signal });
     }
 
-    throw new Error(
-      `Timed out waiting for ${spec.label} sign-in after ${Math.round(config.auth.timeoutMs / 1000)}s. Rerun /oracle-auth ${provider}.`,
-    );
+    if (!verifiedProbe) {
+      throw new Error(
+        `Timed out waiting for ${spec.label} sign-in after ${Math.round(config.auth.timeoutMs / 1000)}s. Rerun /oracle-auth ${provider}.`,
+      );
+    }
+
+    // Persist auth state outside the retry loop so filesystem/save errors fail immediately.
+    const tempState = `${statePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+    try {
+      await session.stateSave(tempState, { signal });
+      await chmod(tempState, 0o600);
+      await rename(tempState, statePath);
+    } catch (error) {
+      await rm(tempState, { force: true }).catch(() => undefined);
+      throw error;
+    }
+
+    const authenticatedAt = new Date().toISOString();
+    const userAgent = config.browser.userAgent ?? verifiedProbe.userAgent;
+    const meta: ProviderAuthMeta = {
+      provider,
+      authenticatedAt,
+      userAgent,
+      accountHint: verifiedProbe.accountHint,
+    };
+    await writeJsonAtomic(metaPath, meta);
+
+    return {
+      provider,
+      statePath,
+      authenticatedAt,
+      userAgent,
+      accountHint: verifiedProbe.accountHint,
+    };
   } finally {
-    await session.close();
+    if (session) await session.close();
+    await releaseExclusiveProcessLock(lockPath, lock.nonce);
   }
 }
