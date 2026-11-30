@@ -67,11 +67,21 @@ async function waitForCapacitySlot(job: OracleJob, signal: AbortSignal): Promise
   if (hasSlot()) return;
 
   const jobsRoot = getOracleJobsDir();
-  const watcher = watch(jobsRoot, { recursive: true, signal });
-  if (hasSlot()) return;
-  for await (const _event of watcher) {
-    if (signal.aborted) break;
-    if (hasSlot()) break;
+  while (!signal.aborted && !hasSlot()) {
+    // Re-check periodically in case a competing worker dies via SIGKILL without touching jobsRoot.
+    const cycleSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    try {
+      const watcher = watch(jobsRoot, { recursive: true, signal: cycleSignal });
+      if (hasSlot()) return;
+      for await (const _event of watcher) {
+        if (signal.aborted || hasSlot()) return;
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if ((error as NodeJS.ErrnoException)?.name !== "AbortError" && (error as NodeJS.ErrnoException)?.name !== "TimeoutError") {
+        throw error;
+      }
+    }
   }
 }
 

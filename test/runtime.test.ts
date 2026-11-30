@@ -185,7 +185,20 @@ test("jobs verify process start token (PID reuse safety), handle missing-PID rec
   const refused = await cleanJobDir(jobLive.id);
   assert.equal(refused.removed, false);
 
-  // Retention pruning deletes old notified terminal jobs and leaves un-notified session jobs intact.
+  // Stale lock reclaim under concurrency allows exactly one winner.
+  const staleLockPath = join(root, "stale-race.lock");
+  await writeFile(
+    staleLockPath,
+    JSON.stringify({ pid: process.pid, startToken: "dead-old-token", nonce: "stale-1", acquiredAt: new Date().toISOString() }),
+  );
+  const lockWinners = await Promise.all(
+    Array.from({ length: 5 }, () => acquireExclusiveProcessLock(staleLockPath)),
+  );
+  const acquired = lockWinners.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+  assert.equal(acquired.length, 1, "concurrent stale-lock reclaim must grant lock to exactly one winner");
+  await releaseExclusiveProcessLock(staleLockPath, acquired[0]!.nonce);
+
+  // Retention pruning removes expired terminal jobs even when their owning session was never reopened.
   const oldCompleted = new Date(Date.now() - 40 * 86_400_000).toISOString();
   const { job: oldJob, jobDir: oldDir } = await createJobRecord({
     provider: "chatgpt",
@@ -201,8 +214,6 @@ test("jobs verify process start token (PID reuse safety), handle missing-PID rec
     phase: "complete",
     completedAt: oldCompleted,
   } satisfies OracleJob);
-  assert.equal(await pruneExpiredJobs(DEFAULT_ORACLE_CONFIG), 0);
-  await claimJobNotification(oldDir);
   assert.equal(await pruneExpiredJobs(DEFAULT_ORACLE_CONFIG), 1);
   assert.equal(readJob(oldJob.id), undefined);
 });

@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { lstat, mkdir, rename, rm, watch, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, rename, rm, watch, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -238,26 +238,61 @@ export async function acquireExclusiveProcessLock(lockPath: string): Promise<Pro
     acquiredAt: new Date().toISOString(),
   };
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const readLock = (path: string): Partial<ProcessLockInfo> | undefined => {
     try {
-      await writeFile(lockPath, `${JSON.stringify(info, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-      return info;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
-      let existing: Partial<ProcessLockInfo> | undefined;
-      try {
-        existing = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<ProcessLockInfo>;
-      } catch {
-        existing = undefined;
-      }
-      if (existing && isTrackedProcessAlive(existing.pid, existing.startToken)) {
-        return undefined;
-      }
-      // Lock holder is verifiably dead (or malformed); remove stale lock and retry once.
-      await rm(lockPath, { force: true }).catch(() => undefined);
+      return JSON.parse(readFileSync(path, "utf8")) as Partial<ProcessLockInfo>;
+    } catch {
+      return undefined;
     }
+  };
+
+  const tempPath = `${lockPath}.tmp-${process.pid}-${info.nonce.slice(0, 8)}`;
+  const reclaimPath = `${lockPath}.reclaim`;
+  await writeFile(tempPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        // POSIX link() atomically publishes a complete lock file without an empty-file window.
+        await link(tempPath, lockPath);
+        return info;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+        const existing = readLock(lockPath);
+        if (existing && isTrackedProcessAlive(existing.pid, existing.startToken)) {
+          return undefined;
+        }
+
+        // Serialize stale-lock reclaim via an atomic reclaim mutex so two reclaimers
+        // can never unlink a newly-acquired lock.
+        let holdsReclaim = false;
+        try {
+          await link(tempPath, reclaimPath);
+          holdsReclaim = true;
+        } catch (reclaimErr) {
+          if ((reclaimErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw reclaimErr;
+          const reclaimer = readLock(reclaimPath);
+          if (!reclaimer || !isTrackedProcessAlive(reclaimer.pid, reclaimer.startToken)) {
+            await rm(reclaimPath, { force: true }).catch(() => undefined);
+          }
+          continue;
+        }
+
+        try {
+          const recheck = readLock(lockPath);
+          if (recheck && isTrackedProcessAlive(recheck.pid, recheck.startToken)) {
+            return undefined;
+          }
+          await rm(lockPath, { force: true });
+        } finally {
+          if (holdsReclaim) await rm(reclaimPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+    return undefined;
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => undefined);
   }
-  return undefined;
 }
 
 export async function releaseExclusiveProcessLock(lockPath: string, nonce: string): Promise<void> {
@@ -589,8 +624,6 @@ export async function pruneExpiredJobs(config: OracleConfig, agentDir?: string):
   for (const job of jobs) {
     if (!isTerminalStatus(job.status)) continue;
     const jobDir = getJobDir(job.id, agentDir);
-    // Preserve un-notified session jobs until their owning session has been woken up.
-    if (job.sessionId && !isJobNotified(jobDir)) continue;
 
     const retentionMs =
       job.status === "failed" ? config.cleanup.failedJobRetentionMs : config.cleanup.completeJobRetentionMs;
@@ -610,6 +643,8 @@ export interface JobWatcherOptions {
   agentDir?: string;
   sessionId?: string;
   cwd?: string;
+  /** Fallback interval (ms) to reconcile SIGKILL'd workers while active jobs exist (default 15s). */
+  livenessIntervalMs?: number;
   onJobTerminal: (job: OracleJob) => void | Promise<void>;
   onActiveCountChange?: (activeCount: number) => void;
   onError?: (error: unknown) => void;
@@ -617,11 +652,14 @@ export interface JobWatcherOptions {
 
 /**
  * Watches only active jobs belonging to the current session using native `fs.promises.watch`.
- * Runs ZERO polling timers and ZERO subprocesses when idle or running.
+ * Runs ZERO timers and ZERO subprocesses when idle; while jobs are active, keeps a single
+ * low-frequency liveness sweep to catch SIGKILL/OOM exits that never write `job.json`.
  */
 export class JobWatcher {
   private readonly watchers = new Map<string, AbortController>();
   private readonly options: JobWatcherOptions;
+  private livenessTimer: NodeJS.Timeout | undefined;
+  private livenessRunning = false;
   private disposed = false;
 
   constructor(options: JobWatcherOptions) {
@@ -641,6 +679,7 @@ export class JobWatcher {
     const controller = new AbortController();
     this.watchers.set(jobId, controller);
     this.notifyCount();
+    this.ensureLivenessTimer();
 
     const jobDir = getJobDir(jobId, this.options.agentDir);
     void this.watchJobDir(jobId, jobDir, controller);
@@ -681,14 +720,15 @@ export class JobWatcher {
 
   private async watchJobDir(jobId: string, jobDir: string, controller: AbortController): Promise<void> {
     try {
-      // Check immediately in case the job already became terminal before watch attached.
-      if (await this.checkJob(jobId)) return;
       if (controller.signal.aborted || !existsSync(jobDir)) {
         this.untrack(jobId);
         return;
       }
 
+      // Attach watcher before initial check so a terminal write landing during setup cannot be missed.
       const watcher = watch(jobDir, { signal: controller.signal, persistent: false });
+      if (await this.checkJob(jobId)) return;
+
       for await (const _event of watcher) {
         if (controller.signal.aborted) break;
         if (await this.checkJob(jobId)) break;
@@ -721,6 +761,37 @@ export class JobWatcher {
     this.watchers.delete(jobId);
     controller.abort();
     this.notifyCount();
+    if (this.watchers.size === 0) this.stopLivenessTimer();
+  }
+
+  private ensureLivenessTimer(): void {
+    if (this.livenessTimer || this.disposed) return;
+    const intervalMs = this.options.livenessIntervalMs ?? 15_000;
+    this.livenessTimer = setInterval(() => {
+      void this.runLivenessSweep();
+    }, intervalMs);
+    this.livenessTimer.unref();
+  }
+
+  private stopLivenessTimer(): void {
+    if (!this.livenessTimer) return;
+    clearInterval(this.livenessTimer);
+    this.livenessTimer = undefined;
+  }
+
+  private async runLivenessSweep(): Promise<void> {
+    if (this.livenessRunning || this.disposed || this.watchers.size === 0) return;
+    this.livenessRunning = true;
+    try {
+      for (const jobId of Array.from(this.watchers.keys())) {
+        if (this.disposed) break;
+        await this.checkJob(jobId);
+      }
+    } catch (error) {
+      this.options.onError?.(error);
+    } finally {
+      this.livenessRunning = false;
+    }
   }
 
   private notifyCount(): void {
@@ -733,6 +804,7 @@ export class JobWatcher {
 
   dispose(): void {
     this.disposed = true;
+    this.stopLivenessTimer();
     for (const controller of this.watchers.values()) {
       controller.abort();
     }
