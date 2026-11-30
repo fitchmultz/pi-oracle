@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -14,7 +14,7 @@ import {
   isTransientNavigationError,
   readProviderAuthMeta,
 } from "../extensions/oracle/auth.ts";
-import { scrubBrowserSubprocessEnv } from "../extensions/oracle/browser.ts";
+import { resetAgentBrowserCommandCache, runAgentBrowser, scrubBrowserSubprocessEnv } from "../extensions/oracle/browser.ts";
 import { DEFAULT_ORACLE_CONFIG, getOracleStateMetaPath, getOracleStatePath } from "../extensions/oracle/config.ts";
 import {
   JobWatcher,
@@ -111,6 +111,10 @@ test("jobs verify process start token (PID reuse safety), handle missing-PID rec
   // Conversation key normalization derives IDs from chatUrl when conversationId is absent.
   assert.equal(normalizeConversationKey("https://chatgpt.com/c/abc-999?ref=1"), "abc-999");
   assert.equal(normalizeConversationKey("https://grok.com/c/xyz-123?rid=foo"), "xyz-123");
+  assert.equal(normalizeConversationKey("https://grok.com/chat/grok-456"), "grok-456");
+  assert.equal(normalizeConversationKey("https://grok.com/chat/grok-456", "grok-456"), "grok-456");
+  assert.equal(normalizeConversationKey("https://grok.com/chat/grok-456/"), "grok-456");
+  assert.equal(normalizeConversationKey(undefined, "bare-id-1"), "bare-id-1");
 
   const externalArchive = join(root, "retained-context.tar.zst");
   await writeFile(externalArchive, "context-bytes");
@@ -431,12 +435,60 @@ test("worker enforces single-writer lock, runs as detached Node 24 TS process, a
   assert.equal((await readFile(finished.responsePath, "utf8")).trim(), "Clean greenfield answer.");
 
   // 2. Detached native Node 24 .ts worker process completes cleanly.
+  // Also verify safe-storage env vars are scrubbed across BOTH spawnDetachedWorker and runAgentBrowser subprocesses.
+  const prevChromeSecret = process.env.SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD;
+  const prevBraveSecret = process.env.SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD;
+  const prevEdgeSecret = process.env.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD;
+  const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+  process.env.SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD = "leaked-chrome-secret";
+  process.env.SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD = "leaked-brave-secret";
+  process.env.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD = "leaked-edge-secret";
+  t.after(() => {
+    if (prevChromeSecret === undefined) delete process.env.SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD;
+    else process.env.SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD = prevChromeSecret;
+    if (prevBraveSecret === undefined) delete process.env.SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD;
+    else process.env.SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD = prevBraveSecret;
+    if (prevEdgeSecret === undefined) delete process.env.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD;
+    else process.env.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD = prevEdgeSecret;
+    if (prevBin === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    resetAgentBrowserCommandCache();
+  });
+
+  const envProbeBin = join(root, "env-probe.sh");
+  await writeFile(
+    envProbeBin,
+    `#!/bin/sh
+exec ${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify({ chrome: process.env.SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD ?? null, brave: process.env.SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD ?? null, edge: process.env.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD ?? null, dataDir: process.env.PI_ORACLE_DATA_DIR ?? null }))'
+`,
+  );
+  await chmod(envProbeBin, 0o755);
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = envProbeBin;
+  resetAgentBrowserCommandCache();
+  const probeRes = await runAgentBrowser([], { timeoutMs: 5_000 });
+  assert.equal(probeRes.code, 0);
+  const probeEnv = JSON.parse(probeRes.stdout.trim()) as {
+    chrome: string | null;
+    brave: string | null;
+    edge: string | null;
+    dataDir: string | null;
+  };
+  assert.equal(probeEnv.chrome, null);
+  assert.equal(probeEnv.brave, null);
+  assert.equal(probeEnv.edge, null);
+  assert.equal(probeEnv.dataDir, join(root, "data"));
+
   const mockDriverPath = join(root, "mock-driver.ts");
   await writeFile(
     mockDriverPath,
     `export async function run(ctx: any) {
       await ctx.onPhase("awaiting_response");
-      return { responseText: "Detached TS worker OK: " + ctx.prompt, chatUrl: "https://chatgpt.com/c/detached-1", artifacts: [] };
+      const leaked = [
+        process.env.SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD,
+        process.env.SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD,
+        process.env.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD,
+      ].filter(Boolean);
+      return { responseText: "Detached TS worker OK: " + ctx.prompt + " leaked=" + leaked.length, chatUrl: "https://chatgpt.com/c/detached-1", artifacts: [] };
     }\n`,
   );
 
@@ -465,7 +517,7 @@ test("worker enforces single-writer lock, runs as detached Node 24 TS process, a
     await sleep(100);
   }
   assert.equal(finalJob?.status, "complete");
-  assert.equal((await readFile(job2.responsePath, "utf8")).trim(), "Detached TS worker OK: hello-detached");
+  assert.equal((await readFile(job2.responsePath, "utf8")).trim(), "Detached TS worker OK: hello-detached leaked=0");
 
   // 3. Verified SIGTERM cancellation of a live detached worker persists terminal cancelled state.
   const hangingDriverPath = join(root, "hang-driver.ts");

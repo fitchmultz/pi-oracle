@@ -121,16 +121,19 @@ export async function writeJsonAtomic(filePath: string, value: unknown): Promise
 }
 
 export function normalizeConversationKey(chatUrl?: string, conversationId?: string): string | undefined {
-  if (conversationId?.trim()) return conversationId.trim();
-  if (!chatUrl?.trim()) return undefined;
-  try {
-    const parsed = new URL(chatUrl.trim());
-    const match = parsed.pathname.match(/\/c\/([A-Za-z0-9_-]+)/);
-    if (match?.[1]) return match[1];
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
-  } catch {
-    return chatUrl.trim();
+  if (chatUrl?.trim()) {
+    try {
+      const parsed = new URL(chatUrl.trim());
+      const match = parsed.pathname.match(/\/(?:c|chat)\/([A-Za-z0-9_-]+)\/?$/i);
+      if (match?.[1]) return match[1];
+      if (conversationId?.trim()) return conversationId.trim();
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+    } catch {
+      if (conversationId?.trim()) return conversationId.trim();
+      return chatUrl.trim();
+    }
   }
+  return conversationId?.trim() || undefined;
 }
 
 export function readJobFromDir(jobDir: string): OracleJob | undefined {
