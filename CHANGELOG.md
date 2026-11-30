@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.7.40 - 2026-11-30
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(core): add auto-installed deps, config, browser client, and archive builder (POR-202) (1/4) (#107) ([766fc5f](https://github.com/fitchmultz/pi-oracle/commit/766fc5fbf790c6c25e2789499f6029344adfba9c))
+
+### What's Changed
+* feat(core): add auto-installed deps, config, browser client, and archive builder (POR-202) (1/4) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/107
+* feat(runtime): add interactive auth, single-writer jobs, zero-idle watcher, and TS worker (POR-203) (2/4) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/108
+* feat(providers): add live-verified ChatGPT and Grok drivers (POR-204) (3/4) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/110
+* feat(extension): Pi 1.7.0 cutover, legacy removal, smoke & docs (POR-205) (4/4) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/111
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.39...v0.7.40
+
 ## 0.7.39 - 2026-11-27
 
 <!-- npm-release:unreleased:start -->
