@@ -30,6 +30,7 @@ import {
   cleanJobDir,
   createJobRecord,
   getJobDir,
+  isJobWorkerAlive,
   isTerminalStatus,
   JobWatcher,
   listJobs,
@@ -178,6 +179,40 @@ function formatWakeupContent(job: OracleJob): string {
     `Worker log: ${job.workerLogPath}`,
     ...(tail ? ["", "Log tail:", tail] : []),
   ].join("\n");
+}
+
+function checkQueueAdmission(
+  config: OracleConfig,
+  maxArchiveBytes: number,
+  incomingArchiveBytes = 0,
+): { code: "queue_full" | "storage_full"; message: string } | undefined {
+  const maxQueuedJobs = Math.max(1, config.browser.maxConcurrentJobs);
+  const maxRetainedBytes = maxQueuedJobs * maxArchiveBytes;
+  const allJobs = listJobs({ includeAllProjects: true });
+
+  let queuedCount = 0;
+  let retainedBytes = 0;
+  for (const job of allJobs) {
+    if (isTerminalStatus(job.status) || !isJobWorkerAlive(job)) continue;
+    if (job.status === "queued") queuedCount += 1;
+    if (job.archivePath && !job.archiveDeletedAfterUpload && typeof job.archiveBytes === "number") {
+      retainedBytes += job.archiveBytes;
+    }
+  }
+
+  if (queuedCount >= maxQueuedJobs) {
+    return {
+      code: "queue_full",
+      message: `Oracle queue is full (${queuedCount}/${maxQueuedJobs} queued jobs waiting). Wait for active jobs to finish or cancel one before submitting.`,
+    };
+  }
+  if (retainedBytes + incomingArchiveBytes > maxRetainedBytes) {
+    return {
+      code: "storage_full",
+      message: `Oracle queued archive storage limit reached (${formatBytes(retainedBytes + incomingArchiveBytes)} > ${formatBytes(maxRetainedBytes)}). Wait for active uploads to complete before submitting.`,
+    };
+  }
+  return undefined;
 }
 
 function formatStatusReport(cwd: string, jobs: OracleJob[], config: OracleConfig): string {
@@ -572,6 +607,16 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
 
+      const preAdmission = checkQueueAdmission(config, spec.maxArchiveBytes, 0);
+      if (preAdmission) {
+        return {
+          content: [{ type: "text", text: preAdmission.message }],
+          details: preAdmission,
+          structuredContent: preAdmission,
+          isError: true,
+        };
+      }
+
       if (requestedFiles.length > 0) {
         onUpdate?.({
           content: [{ type: "text", text: `Building ${spec.archiveFormat} context archive...` }],
@@ -621,6 +666,17 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       if (signal?.aborted) {
         await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
         return abortedResponse();
+      }
+
+      const postAdmission = checkQueueAdmission(config, spec.maxArchiveBytes, archiveBytes ?? 0);
+      if (postAdmission) {
+        await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+        return {
+          content: [{ type: "text", text: postAdmission.message }],
+          details: postAdmission,
+          structuredContent: postAdmission,
+          isError: true,
+        };
       }
 
       const { job } = await createJobRecord({
@@ -796,7 +852,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       jobId: Type.String({ description: "Job ID or unambiguous prefix." }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd, includeAllProjects: true });
+      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
       if (!found) {
         const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
@@ -856,7 +912,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       jobId: Type.String({ description: "Job ID or unambiguous prefix." }),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd, includeAllProjects: true });
+      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
       if (!found) {
         const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
@@ -933,7 +989,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       const config = getConfig(ctx);
       const trimmed = args.trim();
       if (trimmed && trimmed !== "--all") {
-        const found = resolveJobByIdOrPrefix(trimmed, { cwd: ctx.cwd, includeAllProjects: true });
+        const found = resolveJobByIdOrPrefix(trimmed, { cwd: ctx.cwd });
         if (!found) {
           emitCommandOutput(`Oracle job not found: ${trimmed}`);
           return;
@@ -960,7 +1016,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         emitCommandOutput("Usage: /oracle-read <job-id>");
         return;
       }
-      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd, includeAllProjects: true });
+      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd });
       if (!found) {
         emitCommandOutput(`Oracle job not found: ${needle}`);
         return;
@@ -1000,7 +1056,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         emitCommandOutput("Usage: /oracle-cancel <job-id>");
         return;
       }
-      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd, includeAllProjects: true });
+      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd });
       if (!found) {
         emitCommandOutput(`Oracle job not found: ${needle}`);
         return;
@@ -1037,7 +1093,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return;
       }
 
-      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd, includeAllProjects: true });
+      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd });
       if (!found) {
         emitCommandOutput(`Oracle job not found: ${needle}`);
         return;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +15,16 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../extensions/oracle/config.ts";
 import { parseChatGptConversationTarget, resolveWorkerScriptPath } from "../extensions/oracle/index.ts";
-import { createJobRecord, listJobs, readJob, spawnDetachedWorker } from "../extensions/oracle/jobs.ts";
+import {
+  cancelJob,
+  createJobRecord,
+  getJobJsonPath,
+  getProcessStartToken,
+  listJobs,
+  readJob,
+  spawnDetachedWorker,
+  writeJsonAtomic,
+} from "../extensions/oracle/jobs.ts";
 
 test("extension registers all 5 tools & 5 commands and executes preflight, submit, status, read, and cancel via Pi SDK", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-ext-int-"));
@@ -184,6 +194,57 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     const cancelDone = await cancelTool.execute("c6", { jobId: jobId.slice(0, 8) });
     assert.equal((cancelDone.structuredContent as { cancelled?: boolean }).cancelled, false);
     assert.match(cancelDone.content[0]!.type === "text" ? cancelDone.content[0]!.text : "", /not cancellable/i);
+
+    // Cross-project job IDs are fenced out of read/cancel by default.
+    const otherProject = join(root, "other-project");
+    await mkdir(otherProject, { recursive: true });
+    const otherArchive = join(root, "other-queued.tar.zst");
+    await writeFile(otherArchive, "dummy-archive");
+    const { job: otherJob, jobDir: otherDir } = await createJobRecord({
+      provider: "chatgpt",
+      tier: "instant",
+      cwd: otherProject,
+      prompt: "Other project job",
+      archivePath: otherArchive,
+      archiveBytes: 13,
+      config: DEFAULT_ORACLE_CONFIG,
+    });
+    const foreignRead = await readTool.execute("c7", { jobId: otherJob.id });
+    assert.equal(foreignRead.isError, true);
+    const foreignCancel = await cancelTool.execute("c8", { jobId: otherJob.id });
+    assert.equal(foreignCancel.isError, true);
+
+    // Cancelling a queued job removes its retained un-uploaded archive immediately.
+    assert.equal(existsSync(otherArchive), true);
+    await cancelJob(otherJob.id);
+    assert.equal(existsSync(otherArchive), false);
+
+    // Queue admission rejects submissions once maxConcurrentJobs live queued jobs already exist.
+    const selfToken = getProcessStartToken(process.pid);
+    for (let i = 0; i < DEFAULT_ORACLE_CONFIG.browser.maxConcurrentJobs; i += 1) {
+      const { job: qJob, jobDir: qDir } = await createJobRecord({
+        provider: "chatgpt",
+        tier: "instant",
+        cwd: projectDir,
+        prompt: `Queued ${i}`,
+        config: DEFAULT_ORACLE_CONFIG,
+      });
+      await writeJsonAtomic(getJobJsonPath(qDir), {
+        ...qJob,
+        status: "queued",
+        workerPid: process.pid,
+        workerStartToken: selfToken,
+      });
+    }
+    const queueFull = await submit.execute("c9", {
+      prompt: "Overflow job",
+      files: ["README.md"],
+      provider: "chatgpt",
+      preset: "instant",
+    });
+    assert.equal(queueFull.isError, true);
+    assert.equal((queueFull.structuredContent as { code?: string }).code, "queue_full");
+    assert.ok(otherDir);
   } finally {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();

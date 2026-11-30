@@ -17,6 +17,7 @@ import {
   normalizeConversationKey,
   readJobFromDir,
   releaseExclusiveProcessLock,
+  removeRetainedArchive,
   writeJsonAtomic,
   writeTextAtomic,
   type OracleJob,
@@ -259,6 +260,7 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
         : String(error);
     const now = new Date().toISOString();
     await log(cancelled ? "Cancelled." : `Failed: ${error instanceof Error ? (error.stack ?? error.message) : message}`);
+    await removeRetainedArchive(job);
     await persist({
       status: cancelled ? "cancelled" : "failed",
       phase: cancelled ? "cancelled" : "failed",
