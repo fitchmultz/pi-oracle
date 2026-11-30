@@ -181,13 +181,15 @@ function formatWakeupContent(job: OracleJob): string {
   ].join("\n");
 }
 
+const MAX_ARCHIVE_BYTES_PER_SLOT = Math.max(...ORACLE_PROVIDERS.map((provider) => getProviderSpec(provider).maxArchiveBytes));
+
 function checkQueueAdmission(
   config: OracleConfig,
-  maxArchiveBytes: number,
+  createsArchive: boolean,
   incomingArchiveBytes = 0,
 ): { code: "queue_full" | "storage_full"; message: string } | undefined {
   const maxQueuedJobs = Math.max(1, config.browser.maxConcurrentJobs);
-  const maxRetainedBytes = maxQueuedJobs * maxArchiveBytes;
+  const maxRetainedBytes = maxQueuedJobs * MAX_ARCHIVE_BYTES_PER_SLOT;
   const allJobs = listJobs({ includeAllProjects: true });
 
   let queuedCount = 0;
@@ -206,7 +208,7 @@ function checkQueueAdmission(
       message: `Oracle queue is full (${queuedCount}/${maxQueuedJobs} queued jobs waiting). Wait for active jobs to finish or cancel one before submitting.`,
     };
   }
-  if (retainedBytes + incomingArchiveBytes > maxRetainedBytes) {
+  if (createsArchive && retainedBytes + incomingArchiveBytes > maxRetainedBytes) {
     return {
       code: "storage_full",
       message: `Oracle queued archive storage limit reached (${formatBytes(retainedBytes + incomingArchiveBytes)} > ${formatBytes(maxRetainedBytes)}). Wait for active uploads to complete before submitting.`,
@@ -607,7 +609,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
 
-      const preAdmission = checkQueueAdmission(config, spec.maxArchiveBytes, 0);
+      const preAdmission = checkQueueAdmission(config, requestedFiles.length > 0, 0);
       if (preAdmission) {
         return {
           content: [{ type: "text", text: preAdmission.message }],
@@ -668,7 +670,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return abortedResponse();
       }
 
-      const postAdmission = checkQueueAdmission(config, spec.maxArchiveBytes, archiveBytes ?? 0);
+      const postAdmission = checkQueueAdmission(config, requestedFiles.length > 0, archiveBytes ?? 0);
       if (postAdmission) {
         await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
         return {

@@ -221,6 +221,40 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
 
     // Queue admission rejects submissions once maxConcurrentJobs live queued jobs already exist.
     const selfToken = getProcessStartToken(process.pid);
+    const { job: heavyRunning, jobDir: heavyDir } = await createJobRecord({
+      provider: "chatgpt",
+      tier: "instant",
+      cwd: projectDir,
+      prompt: "Heavy running job",
+      archivePath: join(root, "heavy.tar.zst"),
+      archiveBytes: 2 * 512 * 1024 * 1024 + 1,
+      config: DEFAULT_ORACLE_CONFIG,
+    });
+    await writeJsonAtomic(getJobJsonPath(heavyDir), {
+      ...heavyRunning,
+      status: "running",
+      workerPid: process.pid,
+      workerStartToken: selfToken,
+    });
+    // File-attaching submission is blocked by global storage cap, but zero-archive follow-up is allowed.
+    await writeFile(getOracleStatePath("grok"), JSON.stringify({ cookies: [] }));
+    const storageFull = await submit.execute("c8b", {
+      prompt: "Grok job with files",
+      files: ["README.md"],
+      provider: "grok",
+      preset: "auto",
+    });
+    assert.equal(storageFull.isError, true);
+    assert.equal((storageFull.structuredContent as { code?: string }).code, "storage_full");
+
+    const zeroArchiveFollowUp = await submit.execute("c8c", {
+      prompt: "Follow-up with no files",
+      followUpJobId: jobId,
+    });
+    assert.notEqual(zeroArchiveFollowUp.isError, true);
+    const followUpId = (zeroArchiveFollowUp.structuredContent as { jobId: string }).jobId;
+    await cancelJob(followUpId).catch(() => undefined);
+
     for (let i = 0; i < DEFAULT_ORACLE_CONFIG.browser.maxConcurrentJobs; i += 1) {
       const { job: qJob, jobDir: qDir } = await createJobRecord({
         provider: "chatgpt",
