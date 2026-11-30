@@ -57,8 +57,12 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
     if (!archKey) return undefined;
     let libc: "gnu" | "musl" = "gnu";
     try {
-      if (process.report) process.report.excludeNetwork = true;
-      const report = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;
+      const procReport = process.report as {
+        excludeNetwork?: boolean;
+        getReport?: () => { header?: { glibcVersionRuntime?: string } };
+      } | undefined;
+      if (procReport) procReport.excludeNetwork = true;
+      const report = procReport?.getReport?.();
       if (!report?.header?.glibcVersionRuntime) {
         const loaderArch = archKey === "arm64" ? "aarch64" : "x86_64";
         libc = existsSync(`/lib/ld-musl-${loaderArch}.so.1`) ? "musl" : "gnu";
