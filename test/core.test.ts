@@ -165,6 +165,52 @@ exit 1
   );
 });
 
+test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring children to SIGKILL", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-browser-exec-"));
+  const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+  t.after(async () => {
+    if (prevBin === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    resetAgentBrowserCommandCache();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Stdin-reading binary exits immediately because stdin is closed.
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = "/bin/cat";
+  resetAgentBrowserCommandCache();
+  const catRes = await runAgentBrowser([], { timeoutMs: 2_000 });
+  assert.equal(catRes.code, 0);
+  assert.equal(catRes.stdout, "");
+
+  // Child that ignores SIGTERM is terminated via SIGKILL escalation.
+  const trapScript = join(root, "trap-term.sh");
+  const pidFile = join(root, "child.pid");
+  await writeFile(
+    trapScript,
+    `#!/bin/sh
+exec ${JSON.stringify(process.execPath)} -e '
+  require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 1000);
+'
+`,
+  );
+  await chmod(trapScript, 0o755);
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = trapScript;
+  resetAgentBrowserCommandCache();
+
+  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 250 }), /timed out/i);
+  const childPid = Number((await readFile(pidFile, "utf8")).trim());
+  assert.ok(childPid > 0);
+  let alive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch {
+    alive = false;
+  }
+  assert.equal(alive, false, "timed-out child trapping SIGTERM must be killed by SIGKILL escalation");
+});
+
 test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, and rejects escaping symlinks", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-arc-test-"));
   const repoDir = join(root, "repo");
@@ -206,6 +252,11 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   await writeFile(join(repoDir, "shared-target", "util.ts"), "export const u = 1;\n");
   await symlink(join(repoDir, "shared-target"), join(repoDir, "linked-dir"));
 
+  // Symlinks targeting excluded secret/state paths inside root must also be excluded.
+  await symlink(join(repoDir, "secrets"), join(repoDir, "expose-secrets"));
+  await symlink(join(repoDir, ".pi"), join(repoDir, "expose-pi"));
+  await symlink(join(repoDir, ".env"), join(repoDir, "expose-env.txt"));
+
   await writeFile(join(outsideDir, "host-secret.txt"), "escape!\n");
 
   assert.equal(isExcludedRelativePath(".env"), true);
@@ -237,6 +288,9 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   assert.ok(!zstRes.includedPaths.includes(".artifacts/shot.png"));
   assert.ok(!zstRes.includedPaths.includes(".crabbox/token.json"));
   assert.ok(!zstRes.includedPaths.includes(".terraform/terraform.tfstate"));
+  assert.ok(!zstRes.includedPaths.includes("expose-secrets/token.txt"));
+  assert.ok(!zstRes.includedPaths.includes("expose-pi/oracle.json"));
+  assert.ok(!zstRes.includedPaths.includes("expose-env.txt"));
   assert.ok(!zstRes.includedPaths.includes("ignored-dir/junk.txt"));
   assert.ok(!zstRes.includedPaths.includes("debug.log"));
 

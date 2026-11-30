@@ -2,10 +2,10 @@ import { execFile } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
-
 const require = createRequire(import.meta.url);
-const execFileAsync = promisify(execFile);
+const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
+const SIGKILL_ESCALATION_MS = 2_000;
+const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
 
 export interface AgentBrowserCommand {
   command: string;
@@ -116,52 +116,94 @@ export function resetAgentBrowserCommandCache(): void {
   cachedCommand = undefined;
 }
 
-function buildExecSignal(options: ExecOptions): AbortSignal | undefined {
-  const signals: AbortSignal[] = [];
-  if (options.signal) signals.push(options.signal);
-  if (options.timeoutMs !== undefined) signals.push(AbortSignal.timeout(options.timeoutMs));
-  if (signals.length === 0) return undefined;
-  return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
-}
-
 export async function runAgentBrowser(args: string[], options: ExecOptions = {}): Promise<ExecResult> {
   const { command, prefixArgs } = resolveAgentBrowserCommand();
-  const signal = buildExecSignal(options);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
 
-  try {
-    const { stdout, stderr } = await execFileAsync(command, [...prefixArgs, ...args], {
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-      env: options.env ?? process.env,
-      signal,
-      killSignal: "SIGTERM",
-    });
-    return { code: 0, stdout, stderr };
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException & {
-      stdout?: string;
-      stderr?: string;
-      code?: number | string;
-      killed?: boolean;
-    };
-    const stdout = typeof err.stdout === "string" ? err.stdout : "";
-    const stderr = typeof err.stderr === "string" ? err.stderr : "";
-
+  return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
     if (options.signal?.aborted) {
-      throw new Error(`agent-browser aborted (${args[0] ?? "command"})`);
+      rejectPromise(new Error(`agent-browser aborted (${args[0] ?? "command"})`));
+      return;
     }
-    if (signal?.aborted) {
-      throw new Error(`agent-browser timed out after ${options.timeoutMs}ms (${args.slice(0, 3).join(" ")})`);
-    }
-    if (typeof err.code === "number") {
-      if (options.allowFailure) return { code: err.code, stdout, stderr };
-      const detail = (stderr || stdout).trim().slice(0, 500);
-      throw new Error(
-        `agent-browser exited ${err.code} (${args.slice(0, 3).join(" ")})${detail ? `: ${detail}` : ""}`,
-      );
-    }
-    throw new Error(`Failed to execute agent-browser (${command}): ${err.message}`);
-  }
+
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let killEscalation: NodeJS.Timeout | undefined;
+
+    const child = execFile(
+      command,
+      [...prefixArgs, ...args],
+      {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+        env: options.env ?? process.env,
+      },
+      (error, stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+
+        if (aborted) {
+          rejectPromise(new Error(`agent-browser aborted (${args[0] ?? "command"})`));
+          return;
+        }
+        if (timedOut) {
+          rejectPromise(new Error(`agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`));
+          return;
+        }
+        if (!error) {
+          resolvePromise({ code: 0, stdout, stderr });
+          return;
+        }
+        const err = error as NodeJS.ErrnoException & { code?: number | string };
+        if (typeof err.code === "number") {
+          if (options.allowFailure) {
+            resolvePromise({ code: err.code, stdout, stderr });
+            return;
+          }
+          const detail = (stderr || stdout).trim().slice(0, 500);
+          rejectPromise(
+            new Error(
+              `agent-browser exited ${err.code} (${args.slice(0, 3).join(" ")})${detail ? `: ${detail}` : ""}`,
+            ),
+          );
+          return;
+        }
+        rejectPromise(new Error(`Failed to execute agent-browser (${command}): ${err.message}`));
+      },
+    );
+
+    // Close stdin immediately so stdin-reading commands receive EOF instead of hanging.
+    child.stdin?.end();
+
+    const terminateChild = () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      killEscalation = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }, SIGKILL_ESCALATION_MS);
+      killEscalation.unref();
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateChild();
+    }, timeoutMs);
+    timer.unref();
+
+    const onAbort = () => {
+      aborted = true;
+      terminateChild();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+  });
 }
 
 export function parseEvalOutput<T = unknown>(rawStdout: string): T {
@@ -205,7 +247,7 @@ export async function ensureChromeInstalled(options: { autoInstall?: boolean; si
     throw new Error("No local Chrome/Chromium browser found. Run `agent-browser install` or set browser.executablePath.");
   }
 
-  await runAgentBrowser(["install"], { signal: options.signal });
+  await runAgentBrowser(["install"], { signal: options.signal, timeoutMs: INSTALL_COMMAND_TIMEOUT_MS });
 }
 
 export class BrowserSession {

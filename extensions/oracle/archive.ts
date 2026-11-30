@@ -215,6 +215,8 @@ async function walkDirectory(
         throw new Error(`Symlink escapes project root: ${rel}`);
       }
       const targetStat = await stat(targetReal);
+      const targetRel = toPosixPath(relative(rootReal, targetReal));
+      if (targetRel && isExcludedRelativePath(targetRel)) continue;
       if (targetStat.isDirectory()) {
         if (isExcludedRelativePath(rel)) continue;
         await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, signal);
@@ -304,6 +306,11 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
               throw new Error(`Symlink escapes project root: ${cleanRel}`);
             }
             const targetStat = await stat(targetReal);
+            const targetRel = toPosixPath(relative(rootReal, targetReal));
+            if (targetRel && isExcludedRelativePath(targetRel)) {
+              excludedCount += 1;
+              continue;
+            }
             if (targetStat.isDirectory()) {
               if (isExcludedRelativePath(cleanRel)) {
                 excludedCount += 1;
@@ -354,6 +361,11 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
       }
       const targetStat = await stat(targetReal);
       if (!targetStat.isFile()) continue;
+      const targetRel = toPosixPath(relative(rootReal, targetReal));
+      if (targetRel && isExcludedRelativePath(targetRel)) {
+        excludedCount += 1;
+        continue;
+      }
       resolvedFiles.push({ relPath, absPath: targetReal, size: targetStat.size });
       continue;
     }
