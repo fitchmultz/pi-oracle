@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { link, lstat, mkdir, rename, rm, watch, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { scrubBrowserSubprocessEnv } from "./browser.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   getOracleJobsDir,
@@ -451,7 +452,7 @@ export async function spawnDetachedWorker(
     detached: true,
     stdio: "ignore",
     env: {
-      ...process.env,
+      ...scrubBrowserSubprocessEnv(process.env),
       ...(options.agentDir ? { PI_CODING_AGENT_DIR: options.agentDir } : {}),
       ...options.env,
       PI_ORACLE_WORKER_NONCE: nonce,

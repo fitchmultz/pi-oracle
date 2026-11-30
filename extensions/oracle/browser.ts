@@ -7,6 +7,20 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
 
+const SCRUBBED_BROWSER_ENV_KEYS = [
+  "SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD",
+  "SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD",
+  "SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD",
+] as const;
+
+export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of SCRUBBED_BROWSER_ENV_KEYS) {
+    delete next[key];
+  }
+  return next;
+}
+
 export interface AgentBrowserCommand {
   command: string;
   prefixArgs: string[];
@@ -137,7 +151,7 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
-        env: options.env ?? process.env,
+        env: scrubBrowserSubprocessEnv(options.env ?? process.env),
       },
       (error, stdout, stderr) => {
         if (settled) return;

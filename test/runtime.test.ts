@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import {
   isTransientNavigationError,
   readProviderAuthMeta,
 } from "../extensions/oracle/auth.ts";
+import { scrubBrowserSubprocessEnv } from "../extensions/oracle/browser.ts";
 import { DEFAULT_ORACLE_CONFIG, getOracleStateMetaPath, getOracleStatePath } from "../extensions/oracle/config.ts";
 import {
   JobWatcher,
@@ -310,6 +312,70 @@ test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles err
   assert.equal(delivered.length, 2);
   assert.equal(watcher.activeCount, 0);
   assert.equal(watcher.isWatching, false);
+
+  // Liveness sweep reconciles a running job whose worker is SIGKILLed without touching jobDir.
+  const sigkillEvents: OracleJob[] = [];
+  const killWatcher = new JobWatcher({
+    sessionId: "sess-sigkill",
+    livenessIntervalMs: 40,
+    onJobTerminal: (j) => {
+      sigkillEvents.push(j);
+    },
+  });
+  t.after(() => killWatcher.dispose());
+
+  const dummyWorker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  assert.ok(dummyWorker.pid);
+  t.after(() => {
+    try {
+      if (dummyWorker.exitCode === null) process.kill(dummyWorker.pid!, "SIGKILL");
+    } catch {
+      // Already dead.
+    }
+  });
+  const dummyToken = getProcessStartToken(dummyWorker.pid);
+  const { job: killedJob, jobDir: killedDir } = await createJobRecord({
+    provider: "chatgpt",
+    tier: "instant",
+    cwd: root,
+    sessionId: "sess-sigkill",
+    prompt: "Silent SIGKILL death",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await writeJsonAtomic(getJobJsonPath(killedDir), {
+    ...killedJob,
+    status: "running",
+    phase: "awaiting_response",
+    workerPid: dummyWorker.pid,
+    workerStartToken: dummyToken,
+  } satisfies OracleJob);
+
+  killWatcher.track(killedJob.id);
+  assert.equal(killWatcher.isWatching, true);
+  // Kill the worker silently with SIGKILL without modifying any file in killedDir.
+  process.kill(dummyWorker.pid, "SIGKILL");
+  await new Promise<void>((resolveExit) => dummyWorker.once("exit", () => resolveExit()));
+
+  for (let i = 0; i < 40 && sigkillEvents.length === 0; i += 1) {
+    await sleep(25);
+  }
+  assert.equal(sigkillEvents.length, 1);
+  assert.equal(sigkillEvents[0]!.status, "failed");
+  assert.equal(killWatcher.isWatching, false);
+
+  // Browser subprocess env scrubbing strips Chromium safe-storage password overrides while keeping other vars.
+  const scrubbed = scrubBrowserSubprocessEnv({
+    PATH: "/usr/bin",
+    PI_ORACLE_DATA_DIR: "/tmp/oracle",
+    SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD: "secret-chrome",
+    SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD: "secret-brave",
+    SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD: "secret-edge",
+  });
+  assert.equal(scrubbed.PATH, "/usr/bin");
+  assert.equal(scrubbed.PI_ORACLE_DATA_DIR, "/tmp/oracle");
+  assert.equal(scrubbed.SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD, undefined);
+  assert.equal(scrubbed.SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD, undefined);
+  assert.equal(scrubbed.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD, undefined);
 });
 
 test("worker enforces single-writer lock, runs as detached Node 24 TS process, and supports verified cancel", async (t) => {

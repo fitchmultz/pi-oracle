@@ -247,7 +247,10 @@ export async function authenticateProvider(
       accountHint: verifiedProbe.accountHint,
     };
   } finally {
-    if (session) await session.close();
-    await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    try {
+      if (session) await session.close().catch(() => undefined);
+    } finally {
+      await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    }
   }
 }
