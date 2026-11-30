@@ -13,7 +13,8 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../extensions/oracle/config.ts";
-import { createJobRecord, readJob, spawnDetachedWorker } from "../extensions/oracle/jobs.ts";
+import { parseChatGptConversationTarget, resolveWorkerScriptPath } from "../extensions/oracle/index.ts";
+import { createJobRecord, listJobs, readJob, spawnDetachedWorker } from "../extensions/oracle/jobs.ts";
 
 test("extension registers all 5 tools & 5 commands and executes preflight, submit, status, read, and cancel via Pi SDK", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-ext-int-"));
@@ -115,6 +116,7 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     const preflight = findTool("oracle_preflight");
     const submit = findTool("oracle_submit");
     const readTool = findTool("oracle_read");
+    const cancelTool = findTool("oracle_cancel");
 
     // Unauthenticated preflight reports ready: false cleanly.
     const unauth = await preflight.execute("c1", { provider: "chatgpt" });
@@ -128,6 +130,36 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     await writeFile(getOracleStatePath("chatgpt"), JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }));
     const ready = await preflight.execute("c3", { provider: "chatgpt" });
     assert.equal((ready.structuredContent as { ready?: boolean }).ready, true);
+
+    // Fresh jobs without files are rejected cleanly.
+    const noFiles = await submit.execute("c3b", { prompt: "Review without files", provider: "chatgpt" });
+    assert.equal(noFiles.isError, true);
+    assert.equal((noFiles.structuredContent as { code?: string }).code, "files_required");
+
+    // Arbitrary-host lookalike ChatGPT conversation URLs are rejected on both preflight and submit.
+    const evilPreflight = await preflight.execute("c3c", {
+      chatGptConversationId: "https://chatgpt.com.evil.example/c/abc12345",
+    });
+    assert.equal(evilPreflight.isError, true);
+    const evilSubmit = await submit.execute("c3d", {
+      prompt: "Exfil attempt",
+      files: ["README.md"],
+      chatGptConversationId: "https://chatgpt.com.evil.example/c/abc12345",
+    });
+    assert.equal(evilSubmit.isError, true);
+    assert.equal((evilSubmit.structuredContent as { code?: string }).code, "invalid_conversation_id");
+
+    // Aborted submit creates zero jobs and spawns zero workers.
+    const abortedCtrl = new AbortController();
+    abortedCtrl.abort();
+    const abortedSubmit = await submit.execute(
+      "c3e",
+      { prompt: "Should abort", files: ["README.md"], provider: "chatgpt", preset: "instant" },
+      abortedCtrl.signal,
+    );
+    assert.equal(abortedSubmit.isError, true);
+    assert.equal((abortedSubmit.structuredContent as { code?: string }).code, "aborted");
+    assert.equal(listJobs({ includeAllProjects: true }).length, 0);
 
     const dispatched = await submit.execute(
       "c4",
@@ -147,10 +179,36 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     const readRes = await readTool.execute("c5", { jobId: jobId.slice(0, 8) });
     assert.notEqual(readRes.isError, true);
     assert.equal((readRes.structuredContent as { responseText?: string }).responseText, "Extension test oracle reply.");
+
+    // Cancelling an already-complete job reports not cancellable instead of claiming cancellation.
+    const cancelDone = await cancelTool.execute("c6", { jobId: jobId.slice(0, 8) });
+    assert.equal((cancelDone.structuredContent as { cancelled?: boolean }).cancelled, false);
+    assert.match(cancelDone.content[0]!.type === "text" ? cancelDone.content[0]!.text : "", /not cancellable/i);
   } finally {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();
   }
+});
+
+test("parseChatGptConversationTarget enforces allowlisted https origins and resolveWorkerScriptPath prefers source worker outside node_modules", () => {
+  assert.deepEqual(parseChatGptConversationTarget("69e6a8a5-f574-83e7-b58a-74ba1f8fc50d"), {
+    conversationId: "69e6a8a5-f574-83e7-b58a-74ba1f8fc50d",
+    chatUrl: "https://chatgpt.com/c/69e6a8a5-f574-83e7-b58a-74ba1f8fc50d",
+  });
+  assert.deepEqual(parseChatGptConversationTarget("https://chatgpt.com/c/abc12345"), {
+    conversationId: "abc12345",
+    chatUrl: "https://chatgpt.com/c/abc12345",
+  });
+  assert.deepEqual(parseChatGptConversationTarget("https://chat.openai.com/c/abc12345"), {
+    conversationId: "abc12345",
+    chatUrl: "https://chatgpt.com/c/abc12345",
+  });
+  assert.equal(parseChatGptConversationTarget("https://chatgpt.com.evil.example/c/abc12345"), undefined);
+  assert.equal(parseChatGptConversationTarget("http://chatgpt.com/c/abc12345"), undefined);
+  assert.equal(parseChatGptConversationTarget("https://chatgpt.com/g/not-a-conversation"), undefined);
+
+  // Source checkouts prefer live worker.ts even after worker.mjs is built; node_modules uses worker.mjs.
+  assert.match(resolveWorkerScriptPath(), /worker\.ts$/);
 });
 
 test("bundled worker.mjs executes cleanly under node_modules via plain Node without TS type-stripping errors", async (t) => {

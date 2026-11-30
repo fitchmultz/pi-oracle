@@ -6,7 +6,11 @@ import { isAbsolute, join, resolve } from "node:path";
 const CONFIG_DIR_NAME = ".pi";
 function getAgentDir(): string {
   const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (fromEnv) return resolve(fromEnv);
+  if (fromEnv) {
+    if (fromEnv === "~") return homedir();
+    if (fromEnv.startsWith("~/")) return resolve(join(homedir(), fromEnv.slice(2)));
+    return resolve(fromEnv);
+  }
   return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
 

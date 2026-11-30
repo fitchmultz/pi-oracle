@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
@@ -104,6 +104,7 @@ test("config merges global and trusted project overrides and falls back to legac
 test("config resolves data/jobs/state paths dynamically from env overrides", () => {
   const prevData = process.env.PI_ORACLE_DATA_DIR;
   const prevJobs = process.env.PI_ORACLE_JOBS_DIR;
+  const prevAgent = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_ORACLE_DATA_DIR = "/tmp/custom-oracle-data";
     delete process.env.PI_ORACLE_JOBS_DIR;
@@ -112,11 +113,18 @@ test("config resolves data/jobs/state paths dynamically from env overrides", () 
 
     process.env.PI_ORACLE_JOBS_DIR = "/tmp/custom-oracle-jobs";
     assert.equal(getOracleJobsDir(), "/tmp/custom-oracle-jobs");
+
+    delete process.env.PI_ORACLE_DATA_DIR;
+    delete process.env.PI_ORACLE_JOBS_DIR;
+    process.env.PI_CODING_AGENT_DIR = "~/custom-oracle-agent";
+    assert.equal(getOracleJobsDir(), join(homedir(), "custom-oracle-agent", "oracle", "jobs"));
   } finally {
     if (prevData === undefined) delete process.env.PI_ORACLE_DATA_DIR;
     else process.env.PI_ORACLE_DATA_DIR = prevData;
     if (prevJobs === undefined) delete process.env.PI_ORACLE_JOBS_DIR;
     else process.env.PI_ORACLE_JOBS_DIR = prevJobs;
+    if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgent;
   }
   assert.equal(DEFAULT_ORACLE_CONFIG.defaults.provider, "chatgpt");
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -38,19 +39,43 @@ import {
   spawnDetachedWorker,
   type OracleJob,
 } from "./jobs.ts";
-import { extractChatGptConversation } from "./providers/common.ts";
 
 const BUNDLED_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.mjs", import.meta.url));
 const SOURCE_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
+const CHATGPT_ALLOWED_HOSTS = new Set(["chatgpt.com", "chat.openai.com"]);
 
-function resolveWorkerScriptPath(): string {
-  if (existsSync(BUNDLED_WORKER_SCRIPT_PATH)) return BUNDLED_WORKER_SCRIPT_PATH;
-  if (/[/\\]node_modules[/\\]/.test(SOURCE_WORKER_SCRIPT_PATH)) {
+export function resolveWorkerScriptPath(
+  sourcePath = SOURCE_WORKER_SCRIPT_PATH,
+  bundledPath = BUNDLED_WORKER_SCRIPT_PATH,
+): string {
+  const inNodeModules = /[/\\]node_modules[/\\]/.test(sourcePath);
+  if (inNodeModules) {
+    if (existsSync(bundledPath)) return bundledPath;
     throw new Error(
-      `Missing bundled Oracle worker (${BUNDLED_WORKER_SCRIPT_PATH}). Reinstall pi-oracle or run "npm run build:worker".`,
+      `Missing bundled Oracle worker (${bundledPath}). Reinstall pi-oracle or run "npm run build:worker".`,
     );
   }
-  return SOURCE_WORKER_SCRIPT_PATH;
+  return existsSync(sourcePath) ? sourcePath : bundledPath;
+}
+
+export function parseChatGptConversationTarget(rawInput: string): { chatUrl: string; conversationId: string } | undefined {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return undefined;
+  if (/^[A-Za-z0-9_-]{4,128}$/.test(trimmed)) {
+    return { conversationId: trimmed, chatUrl: `https://chatgpt.com/c/${trimmed}` };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:") return undefined;
+  if (!CHATGPT_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
+  const match = parsed.pathname.match(/^\/c\/([A-Za-z0-9_-]{4,128})\/?$/);
+  if (!match) return undefined;
+  const conversationId = match[1]!;
+  return { conversationId, chatUrl: `https://chatgpt.com/c/${conversationId}` };
 }
 
 const AUTH_COMPLETIONS = [
@@ -333,6 +358,21 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         }
         provider = followUpJob.provider;
       } else if (params.chatGptConversationId) {
+        const parsedTarget = parseChatGptConversationTarget(params.chatGptConversationId);
+        if (!parsedTarget) {
+          const payload = {
+            ready: false,
+            provider: "chatgpt",
+            blocker: `Invalid ChatGPT conversation ID or URL: "${params.chatGptConversationId.trim()}". Must be a conversation ID or an https://chatgpt.com/c/<id> URL.`,
+            nextStep: "Pass a valid ChatGPT conversation ID or https://chatgpt.com/c/<id> URL.",
+          };
+          return {
+            content: [{ type: "text", text: `${payload.blocker} ${payload.nextStep}` }],
+            details: payload,
+            structuredContent: payload,
+            isError: true,
+          };
+        }
         provider = "chatgpt";
       } else {
         provider = normalizeProvider(params.provider, config.defaults.provider);
@@ -430,6 +470,12 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const abortedResponse = () => {
+        const err = { code: "aborted", message: "Oracle job submission aborted before dispatch." };
+        return { content: [{ type: "text" as const, text: err.message }], details: err, structuredContent: err, isError: true as const };
+      };
+      if (signal?.aborted) return abortedResponse();
+
       const config = getConfig(ctx);
       const prompt = params.prompt.trim();
       if (!prompt) {
@@ -469,12 +515,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       } else if (params.chatGptConversationId) {
         provider = "chatgpt";
         const raw = params.chatGptConversationId.trim();
-        const urlCandidate = /^https?:\/\//i.test(raw) ? raw : `https://chatgpt.com/c/${raw}`;
-        const parsed = extractChatGptConversation(urlCandidate);
-        if (!parsed.conversationId) {
+        const parsed = parseChatGptConversationTarget(raw);
+        if (!parsed) {
           const err = {
             code: "invalid_conversation_id",
-            message: `Invalid ChatGPT conversation ID or URL: "${raw}".`,
+            message: `Invalid ChatGPT conversation ID or URL: "${raw}". Must be a conversation ID or an https://chatgpt.com/c/<id> URL.`,
           };
           return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
         }
@@ -517,6 +562,16 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       let archiveFileCount: number | undefined;
 
       const requestedFiles = params.files?.filter((f) => f.trim().length > 0) ?? [];
+      const isFollowUp = Boolean(followUpToJobId || chatUrl);
+      if (!isFollowUp && requestedFiles.length === 0) {
+        const err = {
+          code: "files_required",
+          message:
+            'Fresh Oracle jobs require at least one path in `files` (for example `["."]` or specific project files). Only same-thread follow-ups may omit `files`.',
+        };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
+
       if (requestedFiles.length > 0) {
         onUpdate?.({
           content: [{ type: "text", text: `Building ${spec.archiveFormat} context archive...` }],
@@ -537,6 +592,10 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           archiveBytes = archive.bytes;
           archiveFileCount = archive.fileCount;
         } catch (error) {
+          if (signal?.aborted) {
+            await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+            return abortedResponse();
+          }
           if (error instanceof OracleArchiveTooLargeError) {
             const payload = toJsonObject({
               code: error.code,
@@ -559,6 +618,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         }
       }
 
+      if (signal?.aborted) {
+        await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+        return abortedResponse();
+      }
+
       const { job } = await createJobRecord({
         id: jobId,
         provider,
@@ -577,6 +641,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         conversationId,
         config,
       });
+
+      if (signal?.aborted) {
+        await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+        return abortedResponse();
+      }
 
       const spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir);
       watcher?.track(job.id);
@@ -792,8 +861,27 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
+      const current = await reconcileDeadWorker(found);
+      if (isTerminalStatus(current.status)) {
+        const payload = toJsonObject({
+          jobId: current.id,
+          status: current.status,
+          cancelled: false,
+          completedAt: current.completedAt,
+        });
+        return {
+          content: [{ type: "text", text: `Oracle job ${current.id} is not cancellable (already ${current.status}).` }],
+          details: payload,
+          structuredContent: payload,
+        };
+      }
       const cancelled = await cancelJob(found.id);
-      const payload = toJsonObject({ jobId: cancelled.id, status: cancelled.status, completedAt: cancelled.completedAt });
+      const payload = toJsonObject({
+        jobId: cancelled.id,
+        status: cancelled.status,
+        cancelled: true,
+        completedAt: cancelled.completedAt,
+      });
       return {
         content: [{ type: "text", text: `Cancelled Oracle job ${cancelled.id} (status: ${cancelled.status}).` }],
         details: payload,
@@ -915,6 +1003,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd, includeAllProjects: true });
       if (!found) {
         emitCommandOutput(`Oracle job not found: ${needle}`);
+        return;
+      }
+      const current = await reconcileDeadWorker(found);
+      if (isTerminalStatus(current.status)) {
+        emitCommandOutput(`Oracle job ${current.id} is not cancellable (already ${current.status}).`);
         return;
       }
       const cancelled = await cancelJob(found.id);
