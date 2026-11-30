@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 
 const require = createRequire(import.meta.url);
+const execFileAsync = promisify(execFile);
 
 export interface AgentBrowserCommand {
   command: string;
@@ -114,92 +116,52 @@ export function resetAgentBrowserCommandCache(): void {
   cachedCommand = undefined;
 }
 
+function buildExecSignal(options: ExecOptions): AbortSignal | undefined {
+  const signals: AbortSignal[] = [];
+  if (options.signal) signals.push(options.signal);
+  if (options.timeoutMs !== undefined) signals.push(AbortSignal.timeout(options.timeoutMs));
+  if (signals.length === 0) return undefined;
+  return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+}
+
 export async function runAgentBrowser(args: string[], options: ExecOptions = {}): Promise<ExecResult> {
   const { command, prefixArgs } = resolveAgentBrowserCommand();
-  const timeoutMs = options.timeoutMs ?? 45_000;
+  const signal = buildExecSignal(options);
 
-  return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
-    if (options.signal?.aborted) {
-      rejectPromise(new Error("agent-browser command aborted"));
-      return;
-    }
-
-    const child = spawn(command, [...prefixArgs, ...args], {
-      stdio: ["ignore", "pipe", "pipe"],
+  try {
+    const { stdout, stderr } = await execFileAsync(command, [...prefixArgs, ...args], {
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
       env: options.env ?? process.env,
+      signal,
+      killSignal: "SIGTERM",
     });
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-
-    const killChild = () => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      child.kill("SIGTERM");
-      setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      }, 2_000).unref();
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & {
+      stdout?: string;
+      stderr?: string;
+      code?: number | string;
+      killed?: boolean;
     };
+    const stdout = typeof err.stdout === "string" ? err.stdout : "";
+    const stderr = typeof err.stderr === "string" ? err.stderr : "";
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killChild();
-    }, timeoutMs);
-    timer.unref();
-
-    const onAbort = () => {
-      aborted = true;
-      killChild();
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-    };
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-
-    child.on("error", (error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      rejectPromise(new Error(`Failed to spawn agent-browser (${command}): ${error.message}`));
-    });
-
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-
-      const exitCode = code ?? 1;
-      if (aborted) {
-        rejectPromise(new Error(`agent-browser aborted (${args[0] ?? "command"})`));
-        return;
-      }
-      if (timedOut) {
-        rejectPromise(new Error(`agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`));
-        return;
-      }
-      if (exitCode !== 0 && !options.allowFailure) {
-        const detail = (stderr || stdout).trim().slice(0, 500);
-        rejectPromise(
-          new Error(`agent-browser exited ${exitCode} (${args.slice(0, 3).join(" ")})${detail ? `: ${detail}` : ""}`),
-        );
-        return;
-      }
-      resolvePromise({ code: exitCode, stdout, stderr });
-    });
-  });
+    if (options.signal?.aborted) {
+      throw new Error(`agent-browser aborted (${args[0] ?? "command"})`);
+    }
+    if (signal?.aborted) {
+      throw new Error(`agent-browser timed out after ${options.timeoutMs}ms (${args.slice(0, 3).join(" ")})`);
+    }
+    if (typeof err.code === "number") {
+      if (options.allowFailure) return { code: err.code, stdout, stderr };
+      const detail = (stderr || stdout).trim().slice(0, 500);
+      throw new Error(
+        `agent-browser exited ${err.code} (${args.slice(0, 3).join(" ")})${detail ? `: ${detail}` : ""}`,
+      );
+    }
+    throw new Error(`Failed to execute agent-browser (${command}): ${err.message}`);
+  }
 }
 
 export function parseEvalOutput<T = unknown>(rawStdout: string): T {
@@ -216,18 +178,34 @@ export function parseEvalOutput<T = unknown>(rawStdout: string): T {
   return parsed as T;
 }
 
+interface DoctorCheck {
+  id?: string;
+  status?: string;
+}
+
+interface DoctorReport {
+  checks?: DoctorCheck[];
+}
+
 export async function ensureChromeInstalled(options: { autoInstall?: boolean; signal?: AbortSignal } = {}): Promise<void> {
-  const doctor = await runAgentBrowser(["doctor"], { allowFailure: true, timeoutMs: 25_000, signal: options.signal });
-  const output = `${doctor.stdout}\n${doctor.stderr}`;
-  const hasBrowser = /pass\s+.*(?:Chrome|Chromium|Brave|Edge)/i.test(output)
-    || /pass\s+Headless launch/i.test(output);
-  if (hasBrowser) return;
+  const doctor = await runAgentBrowser(["doctor", "--json"], { allowFailure: true, signal: options.signal });
+  let hasChrome = false;
+  try {
+    const report = JSON.parse(doctor.stdout) as DoctorReport;
+    if (Array.isArray(report.checks)) {
+      hasChrome = report.checks.some((check) => check.id === "chrome.installed" && check.status === "pass");
+    }
+  } catch {
+    hasChrome = doctor.code === 0;
+  }
+
+  if (hasChrome) return;
 
   if (options.autoInstall === false) {
     throw new Error("No local Chrome/Chromium browser found. Run `agent-browser install` or set browser.executablePath.");
   }
 
-  await runAgentBrowser(["install"], { timeoutMs: 300_000, signal: options.signal });
+  await runAgentBrowser(["install"], { signal: options.signal });
 }
 
 export class BrowserSession {
@@ -252,22 +230,22 @@ export class BrowserSession {
   }
 
   async open(url: string, opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.launchArgs, "open", url], { timeoutMs: 60_000, ...opts });
+    const res = await runAgentBrowser([...this.launchArgs, "open", url], opts);
     return res.stdout;
   }
 
   async getUrl(opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.sessionArgs(), "get", "url"], { timeoutMs: 20_000, ...opts });
+    const res = await runAgentBrowser([...this.sessionArgs(), "get", "url"], opts);
     return res.stdout.trim();
   }
 
   async snapshot(opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.sessionArgs(), "snapshot", "-i"], { timeoutMs: 30_000, ...opts });
+    const res = await runAgentBrowser([...this.sessionArgs(), "snapshot", "-i"], opts);
     return res.stdout;
   }
 
   async evalRaw(js: string, opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.sessionArgs(), "eval", js], { timeoutMs: 30_000, ...opts });
+    const res = await runAgentBrowser([...this.sessionArgs(), "eval", js], opts);
     return res.stdout.trim();
   }
 
@@ -277,48 +255,42 @@ export class BrowserSession {
   }
 
   async click(selector: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "click", selector], { timeoutMs: 25_000, ...opts });
+    await runAgentBrowser([...this.sessionArgs(), "click", selector], opts);
   }
 
   async hover(selector: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "hover", selector], { timeoutMs: 25_000, ...opts });
+    await runAgentBrowser([...this.sessionArgs(), "hover", selector], opts);
   }
 
   async fill(selector: string, text: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "fill", selector, text], { timeoutMs: 30_000, ...opts });
+    await runAgentBrowser([...this.sessionArgs(), "fill", selector, text], opts);
   }
 
   async fillRole(role: string, name: string, text: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "fill", "--name", name, text], {
-      timeoutMs: 30_000,
-      ...opts,
-    });
+    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "fill", "--name", name, text], opts);
   }
 
   async clickRole(role: string, name: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "click", "--name", name], {
-      timeoutMs: 25_000,
-      ...opts,
-    });
+    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "click", "--name", name], opts);
   }
 
   async press(key: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "press", key], { timeoutMs: 15_000, ...opts });
+    await runAgentBrowser([...this.sessionArgs(), "press", key], opts);
   }
 
   async upload(selector: string, filePath: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "upload", selector, filePath], { timeoutMs: 60_000, ...opts });
+    await runAgentBrowser([...this.sessionArgs(), "upload", selector, filePath], opts);
   }
 
   async download(selector: string, destPath: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "download", selector, destPath], { timeoutMs: 120_000, ...opts });
+    await runAgentBrowser([...this.sessionArgs(), "download", selector, destPath], opts);
   }
 
   async stateSave(destPath: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "state", "save", destPath], { timeoutMs: 25_000, ...opts });
+    await runAgentBrowser([...this.sessionArgs(), "state", "save", destPath], opts);
   }
 
   async close(): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "close"], { allowFailure: true, timeoutMs: 15_000 });
+    await runAgentBrowser([...this.sessionArgs(), "close"], { allowFailure: true });
   }
 }

@@ -14,32 +14,67 @@ const execFileAsync = promisify(execFile);
 
 const ALWAYS_EXCLUDED_DIR_NAMES = new Set([
   ".git",
+  ".hg",
+  ".svn",
+  ".pi",
+  ".oracle-context",
+  ".cursor",
+  ".artifacts",
+  ".crabbox",
   "node_modules",
-  "secrets",
+  "target",
   ".venv",
   "venv",
   "__pycache__",
-  ".mypy_cache",
   ".pytest_cache",
-  ".turbo",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tox",
+  ".nox",
+  ".hypothesis",
   ".next",
   ".nuxt",
   ".svelte-kit",
-  ".cache",
+  ".turbo",
   ".parcel-cache",
+  ".cache",
+  ".gradle",
+  ".terraform",
+  "DerivedData",
+  ".build",
+  ".pnpm-store",
+  ".serverless",
+  ".aws-sam",
+  "secrets",
+  ".secrets",
+]);
+
+const ROOT_EXCLUDED_DIR_NAMES = new Set(["coverage", "htmlcov", "tmp", "temp", ".tmp", "dist", "build", "out"]);
+
+const ALWAYS_EXCLUDED_FILE_NAMES = new Set([
+  ".coverage",
+  ".DS_Store",
+  ".env",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".scratchpad.md",
+  "Thumbs.db",
+  "id_dsa",
+  "id_ecdsa",
+  "id_ed25519",
+  "id_rsa",
 ]);
 
 const ALWAYS_EXCLUDED_FILE_PATTERNS: readonly RegExp[] = [
-  /^\.DS_Store$/,
-  /^\.npmrc$/,
-  /^\.netrc$/,
   /^\.env(?:\..+)?$/i,
-  /\.(?:pem|key|p12|pfx|jks|keystore)$/i,
+  /\.(?:pem|key|p12|pfx|jks|keystore|pyc|pyd|pyo|tsbuildinfo|tfstate)$/i,
+  /\.tfstate\./i,
   /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/,
   /\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm|journal))?$/i,
 ];
 
-const ALLOWED_ENV_TEMPLATES = /^\.env\.(?:example|sample|template|defaults)$/i;
+const ALLOWED_ENV_TEMPLATES = new Set([".env.dist", ".env.example", ".env.sample", ".env.template", ".env.defaults"]);
 
 export interface ArchiveDirectorySummary {
   path: string;
@@ -110,12 +145,16 @@ function isInsideRoot(rootReal: string, candidateReal: string): boolean {
 export function isExcludedRelativePath(relPosixPath: string): boolean {
   const segments = relPosixPath.split("/").filter(Boolean);
   if (segments.length === 0) return false;
-  for (let i = 0; i < segments.length - 1; i += 1) {
+  if (ROOT_EXCLUDED_DIR_NAMES.has(segments[0]!)) return true;
+
+  for (let i = 0; i < segments.length; i += 1) {
     if (ALWAYS_EXCLUDED_DIR_NAMES.has(segments[i]!)) return true;
+    if (segments[i] === ".yarn" && segments[i + 1] === "cache") return true;
   }
+
   const leaf = segments[segments.length - 1]!;
-  if (ALWAYS_EXCLUDED_DIR_NAMES.has(leaf)) return true;
-  if (ALLOWED_ENV_TEMPLATES.test(leaf)) return false;
+  if (ALLOWED_ENV_TEMPLATES.has(leaf.toLowerCase())) return false;
+  if (ALWAYS_EXCLUDED_FILE_NAMES.has(leaf)) return true;
   return ALWAYS_EXCLUDED_FILE_PATTERNS.some((pattern) => pattern.test(leaf));
 }
 
@@ -140,21 +179,52 @@ async function walkDirectory(
   rootReal: string,
   dirAbs: string,
   relPrefix: string,
-  out: string[],
+  out: Set<string>,
+  ancestorRealDirs: ReadonlySet<string>,
   signal?: AbortSignal,
 ): Promise<void> {
   if (signal?.aborted) throw new Error("Archive collection aborted");
-  const entries = await readdir(dirAbs, { withFileTypes: true });
+  const dirReal = await realpath(dirAbs);
+  if (!isInsideRoot(rootReal, dirReal)) {
+    throw new Error(`Directory escapes project root: ${relPrefix || dirAbs}`);
+  }
+  if (ancestorRealDirs.has(dirReal)) return;
+  const nextAncestors = new Set(ancestorRealDirs);
+  nextAncestors.add(dirReal);
+
+  const entries = await readdir(dirReal, { withFileTypes: true });
   for (const entry of entries) {
     if (signal?.aborted) throw new Error("Archive collection aborted");
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      if (ALWAYS_EXCLUDED_DIR_NAMES.has(entry.name)) continue;
-      await walkDirectory(rootReal, join(dirAbs, entry.name), rel, out, signal);
+      if (ALWAYS_EXCLUDED_DIR_NAMES.has(entry.name) || (!relPrefix && ROOT_EXCLUDED_DIR_NAMES.has(entry.name))) {
+        continue;
+      }
+      await walkDirectory(rootReal, join(dirReal, entry.name), rel, out, nextAncestors, signal);
       continue;
     }
-    if (entry.isFile() || entry.isSymbolicLink()) {
-      out.push(rel);
+    if (entry.isSymbolicLink()) {
+      const linkAbs = join(dirReal, entry.name);
+      let targetReal: string;
+      try {
+        targetReal = await realpath(linkAbs);
+      } catch {
+        continue;
+      }
+      if (!isInsideRoot(rootReal, targetReal)) {
+        throw new Error(`Symlink escapes project root: ${rel}`);
+      }
+      const targetStat = await stat(targetReal);
+      if (targetStat.isDirectory()) {
+        if (isExcludedRelativePath(rel)) continue;
+        await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, signal);
+      } else if (targetStat.isFile()) {
+        out.add(rel);
+      }
+      continue;
+    }
+    if (entry.isFile()) {
+      out.add(rel);
     }
   }
 }
@@ -183,6 +253,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
 
   const rootReal = await realpath(options.cwd);
   const candidateRelPaths = new Set<string>();
+  const emptyAncestors = new Set<string>();
   let excludedCount = 0;
 
   for (const rawInput of options.files) {
@@ -202,14 +273,50 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
     }
 
     const relToRoot = toPosixPath(relative(rootReal, candidateReal));
-    if (candidateLstat.isDirectory() || (candidateLstat.isSymbolicLink() && (await stat(candidateReal)).isDirectory())) {
+    const isDir = candidateLstat.isDirectory() || (candidateLstat.isSymbolicLink() && (await stat(candidateReal)).isDirectory());
+    if (isDir) {
       const gitFiles = await listGitFiles(rootReal, relToRoot || ".", signal);
       if (gitFiles) {
-        for (const gitRel of gitFiles) candidateRelPaths.add(gitRel);
+        for (const gitRel of gitFiles) {
+          const cleanRel = gitRel.replace(/\/+$/, "");
+          if (!cleanRel) continue;
+          const entryAbs = resolve(rootReal, cleanRel);
+          const entryLstat = await lstat(entryAbs).catch(() => undefined);
+          if (!entryLstat) continue;
+          if (entryLstat.isDirectory()) {
+            // Nested git repositories and submodules are returned as directory entries by git ls-files.
+            if (isExcludedRelativePath(cleanRel)) {
+              excludedCount += 1;
+              continue;
+            }
+            await walkDirectory(rootReal, entryAbs, cleanRel, candidateRelPaths, emptyAncestors, signal);
+            continue;
+          }
+          if (entryLstat.isSymbolicLink()) {
+            let targetReal: string;
+            try {
+              targetReal = await realpath(entryAbs);
+            } catch {
+              excludedCount += 1;
+              continue;
+            }
+            if (!isInsideRoot(rootReal, targetReal)) {
+              throw new Error(`Symlink escapes project root: ${cleanRel}`);
+            }
+            const targetStat = await stat(targetReal);
+            if (targetStat.isDirectory()) {
+              if (isExcludedRelativePath(cleanRel)) {
+                excludedCount += 1;
+                continue;
+              }
+              await walkDirectory(rootReal, targetReal, cleanRel, candidateRelPaths, emptyAncestors, signal);
+              continue;
+            }
+          }
+          candidateRelPaths.add(cleanRel);
+        }
       } else {
-        const walked: string[] = [];
-        await walkDirectory(rootReal, candidateReal, relToRoot, walked, signal);
-        for (const fileRel of walked) candidateRelPaths.add(fileRel);
+        await walkDirectory(rootReal, candidateReal, relToRoot, candidateRelPaths, emptyAncestors, signal);
       }
     } else if (candidateLstat.isFile() || candidateLstat.isSymbolicLink()) {
       if (!relToRoot) throw new Error(`Archive input must be a file or directory inside project root: ${rawInput}`);

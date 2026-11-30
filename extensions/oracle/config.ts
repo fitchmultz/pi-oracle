@@ -29,14 +29,16 @@ export const PROVIDER_SPECS: Readonly<Record<OracleProvider, ProviderSpec>> = Ob
     label: "ChatGPT",
     url: "https://chatgpt.com/",
     archiveFormat: "tar.zst",
-    maxArchiveBytes: 250 * 1024 * 1024,
+    // OpenAI Help Center: https://help.openai.com/en/articles/8555545-uploading-files-and-audio-to-chatgpt (512 MB per file)
+    maxArchiveBytes: 512 * 1024 * 1024,
   },
   grok: {
     provider: "grok",
     label: "Grok",
     url: "https://grok.com/",
     archiveFormat: "tar.gz",
-    maxArchiveBytes: 200 * 1024 * 1024,
+    // xAI Grok Website FAQ: https://docs.x.ai/grok/faq ("Most files (documents, images, code, audio): up to 150 MB per file")
+    maxArchiveBytes: 150 * 1024 * 1024,
   },
 });
 

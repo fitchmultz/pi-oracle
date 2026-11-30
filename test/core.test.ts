@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import {
   isExcludedRelativePath,
 } from "../extensions/oracle/archive.ts";
 import {
+  ensureChromeInstalled,
   parseEvalOutput,
   resetAgentBrowserCommandCache,
   resolveAgentBrowserCommand,
@@ -136,6 +137,34 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.equal(parseEvalOutput("undefined"), undefined);
 });
 
+test("ensureChromeInstalled checks structured chrome.installed status rather than matching CDN pass lines", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-chrome-check-"));
+  const stubBin = join(root, "fake-agent-browser.sh");
+  const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+  t.after(async () => {
+    if (prevBin === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    resetAgentBrowserCommandCache();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await writeFile(
+    stubBin,
+    `#!/bin/sh
+echo '{"checks":[{"id":"chrome.installed","status":"fail","message":"No Chrome binary found"},{"id":"net.chrome_cdn","status":"pass","message":"Chrome for Testing CDN reachable"}],"success":false}'
+exit 1
+`,
+  );
+  await chmod(stubBin, 0o755);
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = stubBin;
+  resetAgentBrowserCommandCache();
+
+  await assert.rejects(
+    () => ensureChromeInstalled({ autoInstall: false }),
+    /No local Chrome\/Chromium browser found/,
+  );
+});
+
 test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, and rejects escaping symlinks", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-arc-test-"));
   const repoDir = join(root, "repo");
@@ -155,6 +184,28 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   await writeFile(join(repoDir, ".env"), "SECRET=123\n");
   await writeFile(join(repoDir, ".env.example"), "SECRET=\n");
   await writeFile(join(repoDir, "secrets", "token.txt"), "topsecret\n");
+  await writeFile(join(repoDir, ".pypirc"), "password=secret\n");
+  await writeFile(join(repoDir, ".scratchpad.md"), "private notes\n");
+  await writeFile(join(repoDir, "deploy.tfstate"), "{}\n");
+  await mkdir(join(repoDir, ".pi"), { recursive: true });
+  await writeFile(join(repoDir, ".pi", "oracle.json"), "{}\n");
+  await mkdir(join(repoDir, ".oracle-context"), { recursive: true });
+  await writeFile(join(repoDir, ".oracle-context", "old.tar.zst"), "old\n");
+  await mkdir(join(repoDir, ".artifacts"), { recursive: true });
+  await writeFile(join(repoDir, ".artifacts", "shot.png"), "png\n");
+  await mkdir(join(repoDir, ".crabbox"), { recursive: true });
+  await writeFile(join(repoDir, ".crabbox", "token.json"), "{}\n");
+  await mkdir(join(repoDir, ".terraform"), { recursive: true });
+  await writeFile(join(repoDir, ".terraform", "terraform.tfstate"), "{}\n");
+
+  // Nested git repo and in-root directory symlink must be expanded rather than silently dropped.
+  await mkdir(join(repoDir, "vendor", "lib"), { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: join(repoDir, "vendor", "lib") });
+  await writeFile(join(repoDir, "vendor", "lib", "index.js"), "export const vendored = true;\n");
+  await mkdir(join(repoDir, "shared-target"), { recursive: true });
+  await writeFile(join(repoDir, "shared-target", "util.ts"), "export const u = 1;\n");
+  await symlink(join(repoDir, "shared-target"), join(repoDir, "linked-dir"));
+
   await writeFile(join(outsideDir, "host-secret.txt"), "escape!\n");
 
   assert.equal(isExcludedRelativePath(".env"), true);
@@ -174,8 +225,18 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   assert.equal(zstRes.format, "tar.zst");
   assert.ok(zstRes.includedPaths.includes("src/app.ts"));
   assert.ok(zstRes.includedPaths.includes(".env.example"));
+  assert.ok(zstRes.includedPaths.includes("vendor/lib/index.js"));
+  assert.ok(zstRes.includedPaths.includes("linked-dir/util.ts"));
   assert.ok(!zstRes.includedPaths.includes(".env"));
   assert.ok(!zstRes.includedPaths.includes("secrets/token.txt"));
+  assert.ok(!zstRes.includedPaths.includes(".pypirc"));
+  assert.ok(!zstRes.includedPaths.includes(".scratchpad.md"));
+  assert.ok(!zstRes.includedPaths.includes("deploy.tfstate"));
+  assert.ok(!zstRes.includedPaths.includes(".pi/oracle.json"));
+  assert.ok(!zstRes.includedPaths.includes(".oracle-context/old.tar.zst"));
+  assert.ok(!zstRes.includedPaths.includes(".artifacts/shot.png"));
+  assert.ok(!zstRes.includedPaths.includes(".crabbox/token.json"));
+  assert.ok(!zstRes.includedPaths.includes(".terraform/terraform.tfstate"));
   assert.ok(!zstRes.includedPaths.includes("ignored-dir/junk.txt"));
   assert.ok(!zstRes.includedPaths.includes("debug.log"));
 
@@ -184,6 +245,16 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   const appEntry = zstEntries.find((entry) => entry.header.name === "src/app.ts");
   assert.ok(appEntry?.data);
   assert.equal(new TextDecoder().decode(appEntry.data), "export const answer = 42;\n");
+
+  // Explicitly targeting a nested git repository also succeeds cleanly.
+  const nestedRes = await createContextArchive({
+    cwd: repoDir,
+    files: ["vendor/lib"],
+    format: "tar.gz",
+    maxBytes: 10 * 1024 * 1024,
+    outputPath: join(outDir, "nested.tar.gz"),
+  });
+  assert.deepEqual(nestedRes.includedPaths, ["vendor/lib/index.js"]);
 
   // Grok .tar.gz
   const gzOut = join(outDir, "context.tar.gz");
