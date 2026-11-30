@@ -1,0 +1,295 @@
+import { existsSync } from "node:fs";
+import { appendFile, readFile, rm, watch } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
+import { BrowserSession } from "./browser.ts";
+import { getOracleJobsDir, getOracleStatePath, getProviderSpec } from "./config.ts";
+import {
+  acquireExclusiveProcessLock,
+  getJobJsonPath,
+  getProcessStartToken,
+  getWorkerLockPath,
+  isJobCancelRequested,
+  isJobWorkerAlive,
+  isTerminalStatus,
+  listJobs,
+  normalizeConversationKey,
+  readJobFromDir,
+  releaseExclusiveProcessLock,
+  writeJsonAtomic,
+  writeTextAtomic,
+  type OracleJob,
+  type OracleJobPhase,
+} from "./jobs.ts";
+import type { ProviderDriver } from "./providers/types.ts";
+
+async function appendLog(logPath: string, line: string): Promise<void> {
+  const stamp = new Date().toISOString();
+  await appendFile(logPath, `[${stamp}] ${line}\n`, { mode: 0o600 }).catch(() => undefined);
+}
+
+function isEarlierJob(a: OracleJob, b: OracleJob): boolean {
+  const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+  if (timeDiff !== 0) return timeDiff < 0;
+  return a.id.localeCompare(b.id) < 0;
+}
+
+function activeCompetitors(currentJob: OracleJob): { runningCount: number; sameConversationBusy: boolean } {
+  const all = listJobs({ includeAllProjects: true });
+  const currentConvKey = normalizeConversationKey(currentJob.chatUrl, currentJob.conversationId);
+  let occupiedSlots = 0;
+  let sameConversationBusy = false;
+
+  for (const other of all) {
+    if (other.id === currentJob.id) continue;
+    if (isTerminalStatus(other.status)) continue;
+    if (!isJobWorkerAlive(other)) continue;
+
+    const blocksCurrent = other.status === "running" || isEarlierJob(other, currentJob);
+    if (!blocksCurrent) continue;
+
+    occupiedSlots += 1;
+    const otherConvKey = normalizeConversationKey(other.chatUrl, other.conversationId);
+    if (currentConvKey && otherConvKey && other.provider === currentJob.provider && otherConvKey === currentConvKey) {
+      sameConversationBusy = true;
+    }
+  }
+
+  return { runningCount: occupiedSlots, sameConversationBusy };
+}
+
+async function waitForCapacitySlot(job: OracleJob, signal: AbortSignal): Promise<void> {
+  const hasSlot = () => {
+    const { runningCount, sameConversationBusy } = activeCompetitors(job);
+    return runningCount < job.browserConfig.maxConcurrentJobs && !sameConversationBusy;
+  };
+  if (hasSlot()) return;
+
+  const jobsRoot = getOracleJobsDir();
+  while (!signal.aborted && !hasSlot()) {
+    // Re-check periodically in case a competing worker dies via SIGKILL without touching jobsRoot.
+    const cycleSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    try {
+      const watcher = watch(jobsRoot, { recursive: true, signal: cycleSignal });
+      if (hasSlot()) return;
+      for await (const _event of watcher) {
+        if (signal.aborted || hasSlot()) return;
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if ((error as NodeJS.ErrnoException)?.name !== "AbortError" && (error as NodeJS.ErrnoException)?.name !== "TimeoutError") {
+        throw error;
+      }
+    }
+  }
+}
+
+async function loadProviderDriver(provider: OracleJob["provider"], overrideModulePath?: string): Promise<ProviderDriver> {
+  const moduleUrl = overrideModulePath
+    ? new URL(`file://${resolve(overrideModulePath)}`).href
+    : new URL(`./providers/${provider}.ts`, import.meta.url).href;
+  const loaded = (await import(moduleUrl)) as { default?: ProviderDriver; run?: ProviderDriver["run"] };
+  if (loaded.default && typeof loaded.default.run === "function") return loaded.default;
+  if (typeof loaded.run === "function") return { run: loaded.run };
+  throw new Error(`Provider module ${moduleUrl} does not export a valid ProviderDriver.`);
+}
+
+export interface RunWorkerOptions {
+  driver?: ProviderDriver;
+  skipAuthStateCheck?: boolean;
+}
+
+export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {}): Promise<OracleJob> {
+  const initial = readJobFromDir(jobDir);
+  if (!initial) throw new Error(`No valid job.json found in ${jobDir}`);
+  if (isTerminalStatus(initial.status)) return initial;
+
+  const lockPath = getWorkerLockPath(jobDir);
+  const lock = await acquireExclusiveProcessLock(lockPath);
+  if (!lock) {
+    // Another live worker already owns this job; exit without mutating job.json.
+    return readJobFromDir(jobDir) ?? initial;
+  }
+
+  const latestBeforeClaim = readJobFromDir(jobDir) ?? initial;
+  if (isTerminalStatus(latestBeforeClaim.status)) {
+    await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    return latestBeforeClaim;
+  }
+
+  const startToken = lock.startToken ?? getProcessStartToken(process.pid);
+  const nonce = process.env.PI_ORACLE_WORKER_NONCE?.trim() || lock.nonce;
+
+  let job: OracleJob = {
+    ...latestBeforeClaim,
+    workerPid: process.pid,
+    workerStartToken: startToken,
+    workerNonce: nonce,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const controller = new AbortController();
+  let cancelledBySignal = false;
+  const onSignal = () => {
+    cancelledBySignal = true;
+    controller.abort();
+  };
+  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSignal);
+
+  const persist = async (patch: Partial<OracleJob>): Promise<void> => {
+    job = { ...job, ...patch, updatedAt: new Date().toISOString() };
+    await writeJsonAtomic(getJobJsonPath(jobDir), job);
+  };
+
+  const log = (line: string) => appendLog(job.workerLogPath, line);
+  const warnings: string[] = [];
+
+  let session: BrowserSession | undefined;
+  try {
+    await persist({
+      workerPid: process.pid,
+      workerStartToken: startToken,
+      workerNonce: nonce,
+    });
+    await log(`Worker started (pid=${process.pid}, provider=${job.provider}, job=${job.id})`);
+
+    if (controller.signal.aborted || isJobCancelRequested(jobDir)) {
+      throw new Error("Cancelled before start.");
+    }
+
+    await waitForCapacitySlot(job, controller.signal);
+
+    if (controller.signal.aborted || isJobCancelRequested(jobDir)) {
+      throw new Error("Cancelled before start.");
+    }
+
+    await persist({
+      status: "running",
+      phase: "starting",
+      startedAt: new Date().toISOString(),
+    });
+
+    const prompt = await readFile(job.promptPath, "utf8");
+    const driver = options.driver ?? (await loadProviderDriver(job.provider, process.env.PI_ORACLE_DRIVER_MODULE));
+
+    const spec = getProviderSpec(job.provider);
+    if (!options.skipAuthStateCheck && !hasProviderAuthState(job.provider)) {
+      throw new Error(`No saved ${spec.label} authentication found. Run /oracle-auth ${job.provider} first.`);
+    }
+
+    const statePath = getOracleStatePath(job.provider);
+    const meta = readProviderAuthMeta(job.provider);
+    const userAgent = job.browserConfig.userAgent ?? meta?.userAgent;
+
+    session = new BrowserSession(`oracle-${job.id.slice(0, 12)}`, {
+      statePath: existsSync(statePath) ? statePath : undefined,
+      headed: job.browserConfig.runMode === "headed",
+      userAgent,
+      executablePath: job.browserConfig.executablePath,
+      args: job.browserConfig.args,
+      idleTimeout: job.browserConfig.idleTimeout,
+    });
+
+    const result = await driver.run({
+      job,
+      session,
+      prompt,
+      archivePath: job.archivePath,
+      artifactsDir: job.artifactsDir,
+      signal: controller.signal,
+      onPhase: async (phase: OracleJobPhase) => {
+        await persist({ phase });
+        await log(`Phase -> ${phase}`);
+      },
+      onConversation: async (info) => {
+        const derivedId = normalizeConversationKey(info.chatUrl, info.conversationId) ?? job.conversationId;
+        await persist({
+          chatUrl: info.chatUrl,
+          conversationId: derivedId,
+        });
+        await log(`Conversation -> ${info.chatUrl}`);
+      },
+      onArchiveUploaded: async () => {
+        if (!job.archivePath) return;
+        try {
+          await rm(job.archivePath, { force: true });
+          if (existsSync(job.archivePath)) {
+            throw new Error(`Archive still exists after unlink: ${job.archivePath}`);
+          }
+          await persist({ archiveDeletedAfterUpload: true });
+          await log("Uploaded archive deleted from local disk.");
+        } catch (error) {
+          const msg = `Failed to delete uploaded archive ${job.archivePath}: ${error instanceof Error ? error.message : String(error)}`;
+          warnings.push(msg);
+          await persist({ archiveDeletedAfterUpload: false });
+          await log(`Warning: ${msg}`);
+        }
+      },
+      log,
+    });
+
+    await writeTextAtomic(job.responsePath, `${result.responseText.trim()}\n`);
+    const mergedWarnings = [...warnings, ...(result.artifactWarnings ?? [])];
+    const finalChatUrl = result.chatUrl ?? job.chatUrl;
+    const finalConvId = normalizeConversationKey(finalChatUrl, result.conversationId ?? job.conversationId);
+    const now = new Date().toISOString();
+    await persist({
+      status: "complete",
+      phase: "complete",
+      completedAt: now,
+      chatUrl: finalChatUrl,
+      conversationId: finalConvId,
+      artifacts: result.artifacts,
+      artifactWarnings: mergedWarnings.length ? mergedWarnings : undefined,
+      error: undefined,
+    });
+    await log(`Completed cleanly (${result.responseText.length} chars, ${result.artifacts.length} artifacts).`);
+    return job;
+  } catch (error) {
+    const cancelled = cancelledBySignal || controller.signal.aborted || isJobCancelRequested(jobDir);
+    const message = cancelled
+      ? "Cancelled by user."
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    const now = new Date().toISOString();
+    await log(cancelled ? "Cancelled." : `Failed: ${error instanceof Error ? (error.stack ?? error.message) : message}`);
+    await persist({
+      status: cancelled ? "cancelled" : "failed",
+      phase: cancelled ? "cancelled" : "failed",
+      completedAt: now,
+      error: message,
+    });
+    return job;
+  } finally {
+    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSignal);
+    if (session) {
+      await session.close().catch(() => undefined);
+    }
+    await releaseExclusiveProcessLock(lockPath, lock.nonce);
+  }
+}
+
+const isDirectEntry =
+  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  const targetJobDir = process.argv[2];
+  if (!targetJobDir) {
+    console.error("Usage: node worker.ts <job-dir>");
+    process.exit(2);
+  }
+  runWorkerJob(resolve(targetJobDir))
+    .then((finalJob) => {
+      process.exit(finalJob.status === "complete" ? 0 : 1);
+    })
+    .catch((error) => {
+      appendFile(
+        join(resolve(targetJobDir), "logs", "worker.log"),
+        `[${new Date().toISOString()}] Fatal worker error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+      ).finally(() => process.exit(1));
+    });
+}

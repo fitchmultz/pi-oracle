@@ -1,0 +1,817 @@
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { link, lstat, mkdir, rename, rm, watch, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { scrubBrowserSubprocessEnv } from "./browser.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  getOracleJobsDir,
+  type ChatGptTier,
+  type GrokMode,
+  type OracleConfig,
+  type OracleProvider,
+} from "./config.ts";
+import type { DownloadedArtifact } from "./providers/types.ts";
+
+export type OracleJobStatus = "queued" | "running" | "complete" | "failed" | "cancelled";
+
+export type OracleJobPhase =
+  | "queued"
+  | "starting"
+  | "verifying_auth"
+  | "selecting_model"
+  | "uploading"
+  | "awaiting_response"
+  | "downloading_artifacts"
+  | "complete"
+  | "failed"
+  | "cancelled";
+
+export interface OracleJob {
+  id: string;
+  provider: OracleProvider;
+  tier?: ChatGptTier;
+  mode?: GrokMode;
+  status: OracleJobStatus;
+  phase: OracleJobPhase;
+  createdAt: string;
+  startedAt?: string;
+  updatedAt: string;
+  completedAt?: string;
+  cwd: string;
+  sessionId?: string;
+  sessionFile?: string;
+  promptPath: string;
+  archivePath?: string;
+  archiveSha256?: string;
+  archiveBytes?: number;
+  archiveFileCount?: number;
+  archiveDeletedAfterUpload?: boolean;
+  responsePath: string;
+  artifactsDir: string;
+  artifacts: DownloadedArtifact[];
+  artifactWarnings?: string[];
+  workerLogPath: string;
+  workerPid?: number;
+  workerStartToken?: string;
+  workerNonce?: string;
+  followUpToJobId?: string;
+  chatUrl?: string;
+  conversationId?: string;
+  error?: string;
+  artifactsCapture: boolean;
+  browserConfig: {
+    runMode: "headless" | "headed";
+    maxConcurrentJobs: number;
+    idleTimeout: string;
+    executablePath?: string;
+    userAgent?: string;
+    args: string[];
+  };
+  workerConfig: {
+    pollMs: number;
+    completionTimeoutMs: number;
+  };
+}
+
+export interface ProcessLockInfo {
+  pid: number;
+  startToken?: string;
+  nonce: string;
+  acquiredAt: string;
+}
+
+export const TERMINAL_JOB_STATUSES = new Set<OracleJobStatus>(["complete", "failed", "cancelled"]);
+const TERM_ESCALATION_MS = 5_000;
+
+export function isTerminalStatus(status: OracleJobStatus): boolean {
+  return TERMINAL_JOB_STATUSES.has(status);
+}
+
+export function getJobDir(jobId: string, agentDir?: string): string {
+  return join(getOracleJobsDir(agentDir), `oracle-${jobId}`);
+}
+
+export function getJobJsonPath(jobDir: string): string {
+  return join(jobDir, "job.json");
+}
+
+export function getCancelMarkerPath(jobDir: string): string {
+  return join(jobDir, "cancel");
+}
+
+export function getNotifiedMarkerPath(jobDir: string): string {
+  return join(jobDir, "notified");
+}
+
+export function getWorkerLockPath(jobDir: string): string {
+  return join(jobDir, "worker.lock");
+}
+
+export async function writeTextAtomic(filePath: string, text: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+  await writeFile(tempPath, text, { mode: 0o600 });
+  await rename(tempPath, filePath);
+}
+
+export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+  await writeTextAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+export function normalizeConversationKey(chatUrl?: string, conversationId?: string): string | undefined {
+  if (chatUrl?.trim()) {
+    try {
+      const parsed = new URL(chatUrl.trim());
+      const match = parsed.pathname.match(/\/(?:c|chat)\/([A-Za-z0-9_-]+)\/?$/i);
+      if (match?.[1]) return match[1];
+      if (conversationId?.trim()) return conversationId.trim();
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+    } catch {
+      if (conversationId?.trim()) return conversationId.trim();
+      return chatUrl.trim();
+    }
+  }
+  return conversationId?.trim() || undefined;
+}
+
+export function readJobFromDir(jobDir: string): OracleJob | undefined {
+  const jsonPath = getJobJsonPath(jobDir);
+  if (!existsSync(jsonPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(jsonPath, "utf8")) as Partial<OracleJob>;
+    if (typeof parsed.id !== "string" || typeof parsed.status !== "string" || typeof parsed.provider !== "string") {
+      return undefined;
+    }
+    return parsed as OracleJob;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readJob(jobId: string, agentDir?: string): OracleJob | undefined {
+  return readJobFromDir(getJobDir(jobId, agentDir));
+}
+
+export function isJobNotified(jobDir: string): boolean {
+  return existsSync(getNotifiedMarkerPath(jobDir));
+}
+
+export function isJobCancelRequested(jobDir: string): boolean {
+  return existsSync(getCancelMarkerPath(jobDir));
+}
+
+/** Atomically claim one-time notification delivery using O_EXCL (`flag: "wx"`). */
+export async function claimJobNotification(jobDir: string): Promise<boolean> {
+  try {
+    await writeFile(getNotifiedMarkerPath(jobDir), `${new Date().toISOString()}\n`, {
+      flag: "wx",
+      mode: 0o600,
+    });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+export async function releaseJobNotificationClaim(jobDir: string): Promise<void> {
+  await rm(getNotifiedMarkerPath(jobDir), { force: true }).catch(() => undefined);
+}
+
+/**
+ * Returns an OS-derived start-time token for `pid` so stale/reused PIDs are never
+ * mistaken for an Oracle worker. Uses /proc/<pid>/stat on Linux (no subprocess)
+ * and `ps -p <pid> -o lstart=` on macOS.
+ */
+export function getProcessStartToken(pid: number): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  if (process.platform === "linux") {
+    try {
+      const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = statText.lastIndexOf(")");
+      if (closeParen === -1) return undefined;
+      const fields = statText.slice(closeParen + 2).trim().split(/\s+/);
+      // Field 22 (starttime) is index 19 after the comm field.
+      const startTicks = fields[19];
+      return startTicks ? `linux:${startTicks}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  try {
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out ? `ps:${out.replace(/\s+/g, " ")}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isProcessAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+/**
+ * Checks whether the tracked process is still alive AND still the exact same OS process
+ * (rejecting recycled PIDs whose start token changed or cannot be verified).
+ */
+export function isTrackedProcessAlive(pid: number | undefined, expectedStartToken: string | undefined): boolean {
+  if (!pid || !expectedStartToken) return false;
+  if (!isProcessAlive(pid)) return false;
+  const actual = getProcessStartToken(pid);
+  return actual !== undefined && actual === expectedStartToken;
+}
+
+export async function acquireExclusiveProcessLock(lockPath: string): Promise<ProcessLockInfo | undefined> {
+  await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const info: ProcessLockInfo = {
+    pid: process.pid,
+    startToken: getProcessStartToken(process.pid),
+    nonce: randomUUID(),
+    acquiredAt: new Date().toISOString(),
+  };
+
+  const readLock = (path: string): Partial<ProcessLockInfo> | undefined => {
+    try {
+      return JSON.parse(readFileSync(path, "utf8")) as Partial<ProcessLockInfo>;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const tempPath = `${lockPath}.tmp-${process.pid}-${info.nonce.slice(0, 8)}`;
+  const reclaimPath = `${lockPath}.reclaim`;
+  await writeFile(tempPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        // POSIX link() atomically publishes a complete lock file without an empty-file window.
+        await link(tempPath, lockPath);
+        return info;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+        const existing = readLock(lockPath);
+        if (existing && isTrackedProcessAlive(existing.pid, existing.startToken)) {
+          return undefined;
+        }
+
+        // Serialize stale-lock reclaim via an atomic reclaim mutex so two reclaimers
+        // can never unlink a newly-acquired lock.
+        let holdsReclaim = false;
+        try {
+          await link(tempPath, reclaimPath);
+          holdsReclaim = true;
+        } catch (reclaimErr) {
+          if ((reclaimErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw reclaimErr;
+          const reclaimer = readLock(reclaimPath);
+          if (!reclaimer || !isTrackedProcessAlive(reclaimer.pid, reclaimer.startToken)) {
+            await rm(reclaimPath, { force: true }).catch(() => undefined);
+          }
+          continue;
+        }
+
+        try {
+          const recheck = readLock(lockPath);
+          if (recheck && isTrackedProcessAlive(recheck.pid, recheck.startToken)) {
+            return undefined;
+          }
+          await rm(lockPath, { force: true });
+        } finally {
+          if (holdsReclaim) await rm(reclaimPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+    return undefined;
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+  }
+}
+
+export async function releaseExclusiveProcessLock(lockPath: string, nonce: string): Promise<void> {
+  try {
+    const existing = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<ProcessLockInfo>;
+    if (existing.nonce === nonce) {
+      await rm(lockPath, { force: true });
+    }
+  } catch {
+    // Already removed or unreadable.
+  }
+}
+
+export interface ListJobsOptions {
+  agentDir?: string;
+  cwd?: string;
+  sessionId?: string;
+  includeAllProjects?: boolean;
+}
+
+export function listJobs(options: ListJobsOptions = {}): OracleJob[] {
+  const jobsRoot = getOracleJobsDir(options.agentDir);
+  if (!existsSync(jobsRoot)) return [];
+
+  let entries: string[];
+  try {
+    entries = readdirSync(jobsRoot);
+  } catch {
+    return [];
+  }
+
+  const targetCwd = options.cwd ? resolve(options.cwd) : undefined;
+  const jobs: OracleJob[] = [];
+  for (const name of entries) {
+    if (!name.startsWith("oracle-")) continue;
+    const job = readJobFromDir(join(jobsRoot, name));
+    if (!job) continue;
+    if (!options.includeAllProjects && targetCwd && resolve(job.cwd) !== targetCwd) continue;
+    if (options.sessionId && job.sessionId !== options.sessionId) continue;
+    jobs.push(job);
+  }
+
+  jobs.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id));
+  return jobs;
+}
+
+export function resolveJobByIdOrPrefix(idOrPrefix: string, options: ListJobsOptions = {}): OracleJob | undefined {
+  const needle = idOrPrefix.trim();
+  if (!needle) return undefined;
+
+  const exact = readJob(needle, options.agentDir);
+  if (exact) {
+    if (!options.includeAllProjects && options.cwd && resolve(exact.cwd) !== resolve(options.cwd)) {
+      return undefined;
+    }
+    return exact;
+  }
+
+  const matches = listJobs(options).filter((job) => job.id.startsWith(needle));
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) {
+    throw new Error(
+      `Ambiguous job prefix "${needle}" matches ${matches.length} jobs: ${matches.slice(0, 5).map((j) => j.id.slice(0, 8)).join(", ")}`,
+    );
+  }
+  return undefined;
+}
+
+export interface CreateJobInput {
+  id?: string;
+  provider: OracleProvider;
+  tier?: ChatGptTier;
+  mode?: GrokMode;
+  cwd: string;
+  sessionId?: string;
+  sessionFile?: string;
+  prompt: string;
+  archivePath?: string;
+  archiveSha256?: string;
+  archiveBytes?: number;
+  archiveFileCount?: number;
+  followUpToJobId?: string;
+  chatUrl?: string;
+  conversationId?: string;
+  config: OracleConfig;
+  agentDir?: string;
+}
+
+export async function createJobRecord(input: CreateJobInput): Promise<{ job: OracleJob; jobDir: string }> {
+  const id = input.id ?? randomUUID();
+  const jobDir = getJobDir(id, input.agentDir);
+  const logsDir = join(jobDir, "logs");
+  const artifactsDir = join(jobDir, "artifacts");
+  await mkdir(logsDir, { recursive: true, mode: 0o700 });
+  await mkdir(artifactsDir, { recursive: true, mode: 0o700 });
+
+  const promptPath = join(jobDir, "prompt.md");
+  await writeFile(promptPath, input.prompt, { mode: 0o600 });
+
+  const now = new Date().toISOString();
+  const derivedConversationId = normalizeConversationKey(input.chatUrl, input.conversationId);
+  const job: OracleJob = {
+    id,
+    provider: input.provider,
+    tier: input.tier,
+    mode: input.mode,
+    status: "queued",
+    phase: "queued",
+    createdAt: now,
+    updatedAt: now,
+    cwd: resolve(input.cwd),
+    sessionId: input.sessionId,
+    sessionFile: input.sessionFile,
+    promptPath,
+    archivePath: input.archivePath,
+    archiveSha256: input.archiveSha256,
+    archiveBytes: input.archiveBytes,
+    archiveFileCount: input.archiveFileCount,
+    responsePath: join(jobDir, "response.md"),
+    artifactsDir,
+    artifacts: [],
+    workerLogPath: join(logsDir, "worker.log"),
+    followUpToJobId: input.followUpToJobId,
+    chatUrl: input.chatUrl,
+    conversationId: derivedConversationId,
+    artifactsCapture: input.config.artifacts.capture,
+    browserConfig: {
+      runMode: input.config.browser.runMode,
+      maxConcurrentJobs: input.config.browser.maxConcurrentJobs,
+      idleTimeout: input.config.browser.idleTimeout,
+      executablePath: input.config.browser.executablePath,
+      userAgent: input.config.browser.userAgent,
+      args: [...input.config.browser.args],
+    },
+    workerConfig: {
+      pollMs: input.config.worker.pollMs,
+      completionTimeoutMs: input.config.worker.completionTimeoutMs,
+    },
+  };
+
+  await writeJsonAtomic(getJobJsonPath(jobDir), job);
+  return { job, jobDir };
+}
+
+/**
+ * Spawns a detached worker process and records its verified `(pid, startToken, nonce)`
+ * into `job.json` before returning so cancel and reconciliation always have verified process identity.
+ */
+export async function spawnDetachedWorker(
+  workerScriptPath: string,
+  jobDir: string,
+  options: { agentDir?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ pid: number; startToken?: string; nonce: string }> {
+  const nonce = randomUUID();
+  const child = spawn(process.execPath, [workerScriptPath, jobDir], {
+    detached: true,
+    stdio: "ignore",
+    env: {
+      ...scrubBrowserSubprocessEnv(process.env),
+      ...(options.agentDir ? { PI_CODING_AGENT_DIR: options.agentDir } : {}),
+      ...options.env,
+      PI_ORACLE_WORKER_NONCE: nonce,
+    },
+  });
+  child.unref();
+  if (!child.pid) {
+    throw new Error(`Failed to spawn detached Oracle worker for ${jobDir}`);
+  }
+
+  const pid = child.pid;
+  const startToken = getProcessStartToken(pid);
+  const current = readJobFromDir(jobDir);
+  if (current && !isTerminalStatus(current.status) && !current.workerPid) {
+    await writeJsonAtomic(getJobJsonPath(jobDir), {
+      ...current,
+      workerPid: pid,
+      workerStartToken: startToken,
+      workerNonce: nonce,
+      updatedAt: new Date().toISOString(),
+    } satisfies OracleJob);
+  }
+  return { pid, startToken, nonce };
+}
+
+export function isJobWorkerAlive(job: OracleJob): boolean {
+  return isTrackedProcessAlive(job.workerPid, job.workerStartToken);
+}
+
+export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Promise<OracleJob> {
+  if (isTerminalStatus(job.status)) return job;
+  const jobDir = getJobDir(job.id, agentDir);
+
+  if (job.workerPid && isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
+    return job;
+  }
+
+  // Re-read once in case the worker atomically wrote its terminal status right before exiting.
+  const latest = readJobFromDir(jobDir);
+  if (!latest) return job;
+  if (isTerminalStatus(latest.status)) return latest;
+  if (latest.workerPid && isTrackedProcessAlive(latest.workerPid, latest.workerStartToken)) {
+    return latest;
+  }
+
+  // Also check if another live worker currently holds worker.lock.
+  const lockPath = getWorkerLockPath(jobDir);
+  if (existsSync(lockPath)) {
+    try {
+      const lock = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<ProcessLockInfo>;
+      if (isTrackedProcessAlive(lock.pid, lock.startToken)) return latest;
+    } catch {
+      // Stale/corrupt lock.
+    }
+  }
+
+  const cancelled = isJobCancelRequested(jobDir);
+  const now = new Date().toISOString();
+  const next: OracleJob = {
+    ...latest,
+    status: cancelled ? "cancelled" : "failed",
+    phase: cancelled ? "cancelled" : "failed",
+    updatedAt: now,
+    completedAt: now,
+    error: cancelled
+      ? "Cancelled by user."
+      : latest.workerPid
+        ? "Worker process exited unexpectedly. Inspect logs/worker.log."
+        : "Job never started a live worker process.",
+  };
+  await writeJsonAtomic(getJobJsonPath(jobDir), next);
+  return next;
+}
+
+async function waitForWorkerExit(
+  jobDir: string,
+  pid: number,
+  startToken: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const latest = readJobFromDir(jobDir);
+    if (latest && isTerminalStatus(latest.status)) return true;
+    if (!isTrackedProcessAlive(pid, startToken)) return true;
+    await sleep(100);
+  }
+  return !isTrackedProcessAlive(pid, startToken);
+}
+
+export async function cancelJob(jobId: string, agentDir?: string): Promise<OracleJob> {
+  const job = readJob(jobId, agentDir);
+  if (!job) throw new Error(`Oracle job not found: ${jobId}`);
+  if (isTerminalStatus(job.status)) return job;
+
+  const jobDir = getJobDir(job.id, agentDir);
+  // Write sentinel so a worker that hasn't installed its SIGTERM handler yet cancels on startup.
+  await writeFile(getCancelMarkerPath(jobDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
+
+  if (job.workerPid && job.workerStartToken && isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
+    try {
+      process.kill(job.workerPid, "SIGTERM");
+    } catch {
+      // Process may have exited between check and signal.
+    }
+
+    const exited = await waitForWorkerExit(jobDir, job.workerPid, job.workerStartToken, TERM_ESCALATION_MS);
+    if (!exited && isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
+      try {
+        process.kill(job.workerPid, "SIGKILL");
+      } catch {
+        // Ignore race.
+      }
+      await waitForWorkerExit(jobDir, job.workerPid, job.workerStartToken, 2_000);
+    }
+
+    const latest = readJobFromDir(jobDir);
+    if (latest && isTerminalStatus(latest.status)) return latest;
+    if (latest && isTrackedProcessAlive(latest.workerPid, latest.workerStartToken)) {
+      throw new Error(`Worker process ${latest.workerPid} for job ${job.id.slice(0, 8)} did not exit after cancellation.`);
+    }
+  }
+
+  const latest = readJobFromDir(jobDir) ?? job;
+  if (isTerminalStatus(latest.status)) return latest;
+
+  const now = new Date().toISOString();
+  const next: OracleJob = {
+    ...latest,
+    status: "cancelled",
+    phase: "cancelled",
+    updatedAt: now,
+    completedAt: now,
+    error: "Cancelled by user.",
+  };
+  await writeJsonAtomic(getJobJsonPath(jobDir), next);
+  return next;
+}
+
+async function removeRetainedArchive(job: OracleJob): Promise<void> {
+  if (!job.archivePath || job.archiveDeletedAfterUpload) return;
+  try {
+    const info = await lstat(job.archivePath);
+    if (info.isFile()) {
+      await rm(job.archivePath, { force: true });
+    }
+  } catch {
+    // Missing or inaccessible archive path; ignore during cleanup.
+  }
+}
+
+export async function cleanJobDir(jobId: string, agentDir?: string): Promise<{ removed: boolean; reason?: string }> {
+  const job = readJob(jobId, agentDir);
+  if (!job) throw new Error(`Oracle job not found: ${jobId}`);
+  const reconciled = await reconcileDeadWorker(job, agentDir);
+  if (!isTerminalStatus(reconciled.status)) {
+    return { removed: false, reason: `Job ${job.id.slice(0, 8)} is still ${reconciled.status}; cancel it first.` };
+  }
+  await removeRetainedArchive(reconciled);
+  const jobDir = getJobDir(job.id, agentDir);
+  await rm(jobDir, { recursive: true, force: true });
+  return { removed: true };
+}
+
+export async function pruneExpiredJobs(config: OracleConfig, agentDir?: string): Promise<number> {
+  const jobs = listJobs({ agentDir, includeAllProjects: true });
+  const now = Date.now();
+  let removed = 0;
+
+  for (const job of jobs) {
+    if (!isTerminalStatus(job.status)) continue;
+    const jobDir = getJobDir(job.id, agentDir);
+
+    const retentionMs =
+      job.status === "failed" ? config.cleanup.failedJobRetentionMs : config.cleanup.completeJobRetentionMs;
+    const referenceMs = Date.parse(job.completedAt ?? job.createdAt);
+    if (!Number.isFinite(referenceMs)) continue;
+    if (now - referenceMs >= retentionMs) {
+      await removeRetainedArchive(job);
+      await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+      removed += 1;
+    }
+  }
+
+  return removed;
+}
+
+export interface JobWatcherOptions {
+  agentDir?: string;
+  sessionId?: string;
+  cwd?: string;
+  /** Fallback interval (ms) to reconcile SIGKILL'd workers while active jobs exist (default 15s). */
+  livenessIntervalMs?: number;
+  onJobTerminal: (job: OracleJob) => void | Promise<void>;
+  onActiveCountChange?: (activeCount: number) => void;
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * Watches only active jobs belonging to the current session using native `fs.promises.watch`.
+ * Runs ZERO timers and ZERO subprocesses when idle; while jobs are active, keeps a single
+ * low-frequency liveness sweep to catch SIGKILL/OOM exits that never write `job.json`.
+ */
+export class JobWatcher {
+  private readonly watchers = new Map<string, AbortController>();
+  private readonly options: JobWatcherOptions;
+  private livenessTimer: NodeJS.Timeout | undefined;
+  private livenessRunning = false;
+  private disposed = false;
+
+  constructor(options: JobWatcherOptions) {
+    this.options = options;
+  }
+
+  get activeCount(): number {
+    return this.watchers.size;
+  }
+
+  get isWatching(): boolean {
+    return this.watchers.size > 0;
+  }
+
+  track(jobId: string): void {
+    if (this.disposed || this.watchers.has(jobId)) return;
+    const controller = new AbortController();
+    this.watchers.set(jobId, controller);
+    this.notifyCount();
+    this.ensureLivenessTimer();
+
+    const jobDir = getJobDir(jobId, this.options.agentDir);
+    void this.watchJobDir(jobId, jobDir, controller);
+  }
+
+  /** One-time scan at session start to pick up running jobs and deliver restart completions. */
+  async syncSessionJobs(): Promise<void> {
+    if (this.disposed || !this.options.sessionId) return;
+    const jobs = listJobs({
+      agentDir: this.options.agentDir,
+      sessionId: this.options.sessionId,
+      includeAllProjects: true,
+    });
+
+    for (const job of jobs) {
+      const current = await reconcileDeadWorker(job, this.options.agentDir);
+      if (isTerminalStatus(current.status)) {
+        await this.deliverIfUnnotified(current);
+      } else {
+        this.track(current.id);
+      }
+    }
+  }
+
+  async checkJob(jobId: string): Promise<boolean> {
+    const job = readJob(jobId, this.options.agentDir);
+    if (!job) {
+      this.untrack(jobId);
+      return true;
+    }
+    const current = await reconcileDeadWorker(job, this.options.agentDir);
+    if (!isTerminalStatus(current.status)) return false;
+
+    this.untrack(jobId);
+    await this.deliverIfUnnotified(current);
+    return true;
+  }
+
+  private async watchJobDir(jobId: string, jobDir: string, controller: AbortController): Promise<void> {
+    try {
+      if (controller.signal.aborted || !existsSync(jobDir)) {
+        this.untrack(jobId);
+        return;
+      }
+
+      // Attach watcher before initial check so a terminal write landing during setup cannot be missed.
+      const watcher = watch(jobDir, { signal: controller.signal, persistent: false });
+      if (await this.checkJob(jobId)) return;
+
+      for await (const _event of watcher) {
+        if (controller.signal.aborted) break;
+        if (await this.checkJob(jobId)) break;
+      }
+    } catch (error) {
+      if (!controller.signal.aborted && (error as NodeJS.ErrnoException)?.name !== "AbortError") {
+        this.options.onError?.(error);
+      }
+    } finally {
+      this.untrack(jobId);
+    }
+  }
+
+  private async deliverIfUnnotified(job: OracleJob): Promise<void> {
+    const jobDir = getJobDir(job.id, this.options.agentDir);
+    if (isJobNotified(jobDir)) return;
+    const claimed = await claimJobNotification(jobDir);
+    if (!claimed) return;
+    try {
+      await this.options.onJobTerminal(job);
+    } catch (error) {
+      await releaseJobNotificationClaim(jobDir);
+      this.options.onError?.(error);
+    }
+  }
+
+  private untrack(jobId: string): void {
+    const controller = this.watchers.get(jobId);
+    if (!controller) return;
+    this.watchers.delete(jobId);
+    controller.abort();
+    this.notifyCount();
+    if (this.watchers.size === 0) this.stopLivenessTimer();
+  }
+
+  private ensureLivenessTimer(): void {
+    if (this.livenessTimer || this.disposed) return;
+    const intervalMs = this.options.livenessIntervalMs ?? 15_000;
+    this.livenessTimer = setInterval(() => {
+      void this.runLivenessSweep();
+    }, intervalMs);
+    this.livenessTimer.unref();
+  }
+
+  private stopLivenessTimer(): void {
+    if (!this.livenessTimer) return;
+    clearInterval(this.livenessTimer);
+    this.livenessTimer = undefined;
+  }
+
+  private async runLivenessSweep(): Promise<void> {
+    if (this.livenessRunning || this.disposed || this.watchers.size === 0) return;
+    this.livenessRunning = true;
+    try {
+      for (const jobId of Array.from(this.watchers.keys())) {
+        if (this.disposed) break;
+        await this.checkJob(jobId);
+      }
+    } catch (error) {
+      this.options.onError?.(error);
+    } finally {
+      this.livenessRunning = false;
+    }
+  }
+
+  private notifyCount(): void {
+    try {
+      this.options.onActiveCountChange?.(this.watchers.size);
+    } catch (error) {
+      this.options.onError?.(error);
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stopLivenessTimer();
+    for (const controller of this.watchers.values()) {
+      controller.abort();
+    }
+    this.watchers.clear();
+  }
+}
