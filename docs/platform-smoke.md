@@ -28,8 +28,8 @@ crabbox providers
 
 Target setup:
 
-- macOS: Remote Login enabled; noninteractive `ssh $USER@localhost` works; `node`, `npm`, `git`, `tar`, `rsync`, `zstd`, and `agent-browser` are on the SSH PATH. Use `PI_ORACLE_SMOKE_MAC_PORT` or `PLATFORM_SMOKE_MAC_PORT` for a non-default SSH port.
-- Ubuntu: Docker is running and the configured image (`PI_ORACLE_SMOKE_UBUNTU_IMAGE`, default `pi-oracle-platform-smoke:node24.22.3`) has `node`, `npm`, `git`, `tar`, `rsync`, `zstd`, and `agent-browser` on PATH. The Dockerfile preserves the Ubuntu base and replaces its Node executable with the checksum-pinned official Node 24.22.3 executable. Build the local image when needed with `docker build -t pi-oracle-platform-smoke:node24.22.3 -f scripts/platform-smoke/Dockerfile.ubuntu .`.
+- macOS: Remote Login enabled; noninteractive `ssh $USER@localhost` works; `node`, `npm`, `git`, and `rsync` are on the SSH PATH (`agent-browser` and `modern-tar` install as npm dependencies, and zstd compression uses Node 24's built-in `node:zlib`). Use `PI_ORACLE_SMOKE_MAC_PORT` or `PLATFORM_SMOKE_MAC_PORT` for a non-default SSH port.
+- Ubuntu: Docker is running and the configured image (`PI_ORACLE_SMOKE_UBUNTU_IMAGE`, default `pi-oracle-platform-smoke:node24.22.3`) has `node`, `npm`, `git`, and `rsync` on PATH. The Dockerfile preserves the Ubuntu base and replaces its Node executable with the checksum-pinned official Node 24.22.3 executable. Build the local image when needed with `docker build -t pi-oracle-platform-smoke:node24.22.3 -f scripts/platform-smoke/Dockerfile.ubuntu .`.
 
 Real runtime suite auth:
 
@@ -44,11 +44,10 @@ Use the narrowest workflow that proves the change. Do not run the full platform 
 
 | Situation | Canonical command(s) | What it proves |
 | --- | --- | --- |
-| Everyday local iteration | `npm run verify:oracle` | Syntax, bundle, platform-smoke invariants, type checks, oracle sanity, and package dry-run pass locally. |
+| Everyday local iteration | `npm run verify:oracle` | Worker build, extension bundle, platform-smoke invariants, type checks, `test:core`/`test:runtime`/`test:providers`/`test:extension`/`test:native`, and package dry-run pass locally. |
 | Platform-sensitive change | `node scripts/platform-smoke.mjs doctor --target <target>`, then `node scripts/platform-smoke.mjs run --target <target> --suite <suite>` | Target setup is ready and the affected platform/suite works without paying for unrelated targets. |
 | Platform matrix proof | `npm run smoke:platform:all` | Doctor-first packed-install proof passes on every required target and suite. |
-| ChatGPT preset release proof | `npm run release:proof:chatgpt-presets` | Fresh loaded-extension proof exists for every canonical ChatGPT preset. |
-| Publish/release gate | `npm run release:check` | Local verification (`verify:oracle`) passes, fresh ChatGPT preset proof exists, then the doctor-first platform matrix passes. |
+| Publish/release gate | `npm run release:check` | Local verification (`verify:oracle`) passes, then the doctor-first platform matrix (`smoke:platform:all`) passes. |
 
 Platform-sensitive changes include archive behavior, process cleanup, runtime/browser profile handling, package metadata, Crabbox harness code, or anything that may differ across Apple Silicon macOS/Linux.
 
@@ -79,11 +78,11 @@ Full release gate:
 npm run release:check
 ```
 
-`release:check` runs `verify:oracle`, then `release:proof:chatgpt-presets`, then `smoke:platform:all`, matching the release order: cheap harness checks, fresh live ChatGPT preset proof, doctor, full matrix, then artifact review. `prepublishOnly` runs `npm run release:check`.
+`release:check` runs `verify:oracle` followed by `smoke:platform:all`, matching the release order: cheap local harness/test checks, doctor, full matrix, then artifact review. `prepublishOnly` runs `npm run release:check`.
 
 For an already prepared release candidate, set `PI_ORACLE_RELEASE_TARBALL` to its local tarball before running the matrix. Set `PI_ORACLE_RELEASE_SHA256` to the prepared candidate's SHA-256 when one is available; the runner checks it before transfer. Each suite still checks that the source packs, but installs the retained candidate. Crabbox transfers a temporary copy and each target verifies its SHA-256 before use; the suite evidence records the verified hash.
 
-The reusable [hosted platform qualification](../.github/workflows/release-platform.yml) runs each target on its native GitHub-hosted OS. It verifies the shared candidate receipt and source before and after both suites, and retains the per-target evidence. This is the platform portion of release qualification; the live ChatGPT preset proof is a separate required gate.
+The reusable [hosted platform qualification](../.github/workflows/release-platform.yml) runs each target on its native GitHub-hosted OS. It verifies the shared candidate receipt and source before and after both suites, and retains the per-target evidence.
 
 ## What `platform-build` proves
 
@@ -91,8 +90,8 @@ On each required target, `platform-build`:
 
 1. checks Node major version against `nodeValidationMajor`;
 2. runs `npm ci`;
-3. requires target tools (`zstd`, `agent-browser`) to already be available from target setup;
-4. runs `npm run verify:oracle:platform`, the platform-focused gate for syntax, platform-smoke invariants, real-smoke script syntax, platform-sensitive oracle sanity coverage, and package dry-run;
+3. resolves bundled `agent-browser` from `node_modules/.bin` after `npm ci`;
+4. runs `npm run verify:oracle:platform`, the platform-focused gate for worker bundle, extension syntax, platform-smoke invariants, real-smoke script syntax, unit/integration tests, and package dry-run;
 5. runs `npm pack`;
 6. creates a fresh target-local pi project;
 7. runs `npm install --no-save <packed tarball>`;
@@ -111,7 +110,7 @@ On each required target, `platform-build`:
 5. executes the deterministic `/oracle-status` command through the installed extension's Pi loader;
 6. asserts the command output came from the loaded packed extension and that the safe default path created no oracle job.
 
-The default runtime suite executes a deterministic command through the installed extension's Pi loader so platform proof is bounded instead of waiting on a model turn. Set `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` only when you specifically need to debug the slower model-agent path. Symlink escape rejection and other negative archive cases are covered by `npm run sanity:oracle`; the optional second-agent negative check is available with `PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK=1` when debugging that path.
+The default runtime suite executes a deterministic command through the installed extension's Pi loader so platform proof is bounded instead of waiting on a model turn. Set `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` only when you specifically need to debug the slower model-agent path. Symlink escape rejection and other negative archive cases are covered by `npm run test:core`; the optional second-agent negative check is available with `PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK=1` when debugging that path.
 
 For inner-loop/debug only, use:
 

@@ -28,6 +28,7 @@
   },
   "files": [
     "extensions",
+    "extensions/oracle/worker.mjs",
     "prompts",
     "docs",
     "README.md",
@@ -49,6 +50,8 @@
   },
   "scripts": {
     "check:oracle-extension": "esbuild extensions/oracle/index.ts --bundle --platform=node --format=esm --packages=external --outfile=/tmp/pi-oracle-extension-check.js",
+    "build:worker": "esbuild extensions/oracle/worker.ts --bundle --platform=node --format=esm --packages=external --outfile=extensions/oracle/worker.mjs",
+    "prepack": "npm run build:worker",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test:core": "node --test test/core.test.ts",
     "test:runtime": "node --test test/runtime.test.ts",
@@ -58,8 +61,8 @@
     "pack:check": "npm pack --dry-run",
     "check:platform-smoke": "node --check scripts/platform-smoke.mjs && node --check scripts/platform-smoke/assertions.mjs && node --check scripts/platform-smoke/artifacts.mjs && node --check scripts/platform-smoke/crabbox-runner.mjs && node --check scripts/platform-smoke/doctor.mjs && node --check scripts/platform-smoke/targets.mjs && node scripts/platform-smoke/invariants.mjs",
     "check:oracle-real-smoke": "node --check scripts/oracle-real-smoke.mjs",
-    "verify:oracle": "npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run typecheck && npm run test:core && npm run test:runtime && npm run test:providers && npm run test:extension && npm run test:native && npm run pack:check",
-    "verify:oracle:platform": "npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run test:core && npm run test:runtime && npm run test:providers && npm run test:extension && npm run test:native && npm run pack:check",
+    "verify:oracle": "npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run typecheck && npm run test:core && npm run test:runtime && npm run test:providers && npm run test:extension && npm run test:native && npm run pack:check",
+    "verify:oracle:platform": "npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run test:core && npm run test:runtime && npm run test:providers && npm run test:extension && npm run test:native && npm run pack:check",
     "test": "npm run verify:oracle",
     "check:compat": "npm run verify:oracle",
     "prepublishOnly": "npm run release:check",
@@ -79,9 +82,9 @@
     "modern-tar": "^0.8.7"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-ai": ">=1.7.0",
+    "@earendil-works/pi-coding-agent": ">=1.7.0",
+    "@earendil-works/pi-tui": ">=1.7.0",
     "typebox": "*"
   },
   "devDependencies": {

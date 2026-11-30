@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,8 +12,8 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { getOracleStatePath } from "../extensions/oracle/config.ts";
-import { readJob } from "../extensions/oracle/jobs.ts";
+import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../extensions/oracle/config.ts";
+import { createJobRecord, readJob, spawnDetachedWorker } from "../extensions/oracle/jobs.ts";
 
 test("extension registers all 5 tools & 5 commands and executes preflight, submit, status, read, and cancel via Pi SDK", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-ext-int-"));
@@ -151,4 +151,77 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();
   }
+});
+
+test("bundled worker.mjs executes cleanly under node_modules via plain Node without TS type-stripping errors", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-nm-worker-"));
+  const pkgWorkerDir = join(root, "node_modules", "pi-oracle", "extensions", "oracle");
+  const jobsDir = join(root, "jobs");
+  const dataDir = join(root, "data");
+  await mkdir(pkgWorkerDir, { recursive: true });
+  await mkdir(jobsDir, { recursive: true });
+  await mkdir(join(dataDir, "state"), { recursive: true });
+
+  const builtWorkerSrc = fileURLToPath(new URL("../extensions/oracle/worker.mjs", import.meta.url));
+  const nmWorkerPath = join(pkgWorkerDir, "worker.mjs");
+  await copyFile(builtWorkerSrc, nmWorkerPath);
+
+  const mockDriverMjs = join(root, "mock-driver.mjs");
+  await writeFile(
+    mockDriverMjs,
+    `export async function run(ctx) {
+      await ctx.onConversation({ chatUrl: "https://grok.com/c/nm-test-1" });
+      return { responseText: "Ran from node_modules worker.mjs!", chatUrl: "https://grok.com/c/nm-test-1", artifacts: [] };
+    }\n`,
+  );
+
+  const oldEnv = { ...process.env };
+  Object.assign(process.env, {
+    PI_ORACLE_DATA_DIR: dataDir,
+    PI_ORACLE_JOBS_DIR: jobsDir,
+  });
+  t.after(async () => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in oldEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, oldEnv);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // 1. Without auth state or override, bundled worker runs under node_modules and writes clean auth failure (not ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING).
+  const { job: unauthJob, jobDir: unauthDir } = await createJobRecord({
+    provider: "chatgpt",
+    tier: "instant",
+    cwd: root,
+    prompt: "No auth check",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await spawnDetachedWorker(nmWorkerPath, unauthDir);
+  for (let i = 0; i < 60; i += 1) {
+    const cur = readJob(unauthJob.id);
+    if (cur?.status === "failed" || cur?.status === "complete") break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const unauthDone = readJob(unauthJob.id);
+  assert.equal(unauthDone?.status, "failed");
+  assert.match(unauthDone?.error ?? "", /no saved chatgpt authentication/i);
+
+  // 2. With seeded auth + JS driver, bundled worker completes end-to-end from inside node_modules.
+  await writeFile(getOracleStatePath("grok"), JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }));
+  const { job: okJob, jobDir: okDir } = await createJobRecord({
+    provider: "grok",
+    mode: "fast",
+    cwd: root,
+    prompt: "Node modules worker check",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await spawnDetachedWorker(nmWorkerPath, okDir, { env: { PI_ORACLE_DRIVER_MODULE: mockDriverMjs } });
+  for (let i = 0; i < 60; i += 1) {
+    const cur = readJob(okJob.id);
+    if (cur?.status === "complete" || cur?.status === "failed") break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const okDone = readJob(okJob.id);
+  assert.equal(okDone?.status, "complete");
+  assert.equal((await readFile(okDone!.responsePath, "utf8")).trim(), "Ran from node_modules worker.mjs!");
 });

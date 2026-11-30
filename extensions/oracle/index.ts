@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { fuzzyFilter, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { archiveFilenameForJob, createContextArchive, OracleArchiveTooLargeError } from "./archive.ts";
 import { authenticateProvider, hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
@@ -25,6 +25,7 @@ import {
 } from "./config.ts";
 import {
   cancelJob,
+  claimJobNotification,
   cleanJobDir,
   createJobRecord,
   getJobDir,
@@ -39,7 +40,18 @@ import {
 } from "./jobs.ts";
 import { extractChatGptConversation } from "./providers/common.ts";
 
-const WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
+const BUNDLED_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.mjs", import.meta.url));
+const SOURCE_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
+
+function resolveWorkerScriptPath(): string {
+  if (existsSync(BUNDLED_WORKER_SCRIPT_PATH)) return BUNDLED_WORKER_SCRIPT_PATH;
+  if (/[/\\]node_modules[/\\]/.test(SOURCE_WORKER_SCRIPT_PATH)) {
+    throw new Error(
+      `Missing bundled Oracle worker (${BUNDLED_WORKER_SCRIPT_PATH}). Reinstall pi-oracle or run "npm run build:worker".`,
+    );
+  }
+  return SOURCE_WORKER_SCRIPT_PATH;
+}
 
 const AUTH_COMPLETIONS = [
   { value: "chatgpt", label: "chatgpt", description: "Sign in to ChatGPT (chatgpt.com) in an isolated browser" },
@@ -63,46 +75,9 @@ function fuzzyMatchOptions(prefix: string, options: readonly CompletionOption[])
   }
   if (/\s/.test(leadingTrimmed)) return null;
 
-  const needle = leadingTrimmed.toLowerCase();
-  const scored: Array<{ score: number; index: number; opt: CompletionOption }> = [];
-
-  for (let i = 0; i < options.length; i += 1) {
-    const opt = options[i]!;
-    const hay = opt.value.toLowerCase();
-    if (hay === needle) {
-      scored.push({ score: 0, index: i, opt });
-      continue;
-    }
-    if (hay.startsWith(needle)) {
-      scored.push({ score: 1, index: i, opt });
-      continue;
-    }
-    if (hay.includes(needle)) {
-      scored.push({ score: 2, index: i, opt });
-      continue;
-    }
-    // Subsequence match (e.g. "CGT" -> "chatgpt").
-    let pos = 0;
-    let matched = true;
-    for (const ch of needle) {
-      const idx = hay.indexOf(ch, pos);
-      if (idx === -1) {
-        matched = false;
-        break;
-      }
-      pos = idx + 1;
-    }
-    if (matched) scored.push({ score: 3, index: i, opt });
-  }
-
-  if (scored.length === 0) return null;
-  scored.sort((a, b) => a.score - b.score || a.index - b.index);
-  return scored.map(({ opt }) => ({ value: opt.value, label: opt.label, description: opt.description }));
-}
-
-function isProjectTrustedSafe(ctx: ExtensionContext): boolean {
-  const maybeTrusted = (ctx as { isProjectTrusted?: () => boolean }).isProjectTrusted;
-  return typeof maybeTrusted === "function" ? maybeTrusted.call(ctx) === true : false;
+  const matches = fuzzyFilter([...options], leadingTrimmed, (opt) => opt.value);
+  if (matches.length === 0) return null;
+  return matches.map((opt) => ({ value: opt.value, label: opt.label, description: opt.description }));
 }
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -117,7 +92,7 @@ function toJsonObject(input: Record<string, unknown>): JsonObject {
 }
 
 function getConfig(ctx: ExtensionContext): OracleConfig {
-  return loadOracleConfig(ctx.cwd, { projectTrusted: isProjectTrustedSafe(ctx) });
+  return loadOracleConfig(ctx.cwd, { projectTrusted: ctx.isProjectTrusted() });
 }
 
 function formatBytes(bytes: number): string {
@@ -603,7 +578,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         config,
       });
 
-      const spawned = await spawnDetachedWorker(WORKER_SCRIPT_PATH, jobDir);
+      const spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir);
       watcher?.track(job.id);
 
       const payload = toJsonObject({
@@ -765,6 +740,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           details: payload,
           structuredContent: payload,
         };
+      }
+      // Suppress duplicate automatic wake turns once this session has explicitly read the terminal result.
+      const readerSessionId = ctx.sessionManager.getSessionId();
+      if (job.sessionId && readerSessionId && job.sessionId === readerSessionId) {
+        await claimJobNotification(getJobDir(job.id)).catch(() => undefined);
       }
       if (job.status !== "complete") {
         const tail = readLogTail(job.workerLogPath);

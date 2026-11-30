@@ -1,6 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+
+/** Matches Pi's CONFIG_DIR_NAME and getAgentDir() without pulling host peer deps into the standalone worker bundle. */
+const CONFIG_DIR_NAME = ".pi";
+function getAgentDir(): string {
+  const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  return join(homedir(), CONFIG_DIR_NAME, "agent");
+}
 
 export const ORACLE_PROVIDERS = ["chatgpt", "grok"] as const;
 export type OracleProvider = (typeof ORACLE_PROVIDERS)[number];
