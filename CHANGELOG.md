@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.41 - 2026-11-30
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(release): add build script so npm-release-prepare bundles extensions/oracle/worker.mjs before npm pack --ignore-scripts (#112) ([a0ad9c6](https://github.com/fitchmultz/pi-oracle/commit/a0ad9c63d91e7a6ab0f6083cebbfc3c1d8910673))
+
+### What's Changed
+* fix(release): add build script so published npm tarball includes worker.mjs by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/112
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.40...v0.7.41
+
 ## 0.7.40 - 2026-11-30
 
 <!-- npm-release:unreleased:start -->
