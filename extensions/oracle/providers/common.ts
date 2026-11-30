@@ -1,0 +1,108 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
+import { basename, extname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { isTransientNavigationError } from "../auth.ts";
+
+export interface WaitUntilOptions {
+  timeoutMs: number;
+  pollMs: number;
+  signal?: AbortSignal;
+  description: string;
+}
+
+export async function waitUntil<T>(
+  check: () => Promise<T | undefined>,
+  options: WaitUntilOptions,
+): Promise<T> {
+  const deadline = Date.now() + options.timeoutMs;
+  let lastError: unknown;
+
+  while (Date.now() < deadline) {
+    if (options.signal?.aborted) {
+      throw new Error(`Aborted while waiting for ${options.description}`);
+    }
+    try {
+      const value = await check();
+      if (value !== undefined) return value;
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw new Error(`Aborted while waiting for ${options.description}`);
+      }
+      if (!isTransientNavigationError(error)) {
+        lastError = error;
+      }
+    }
+    await sleep(options.pollMs, undefined, { signal: options.signal });
+  }
+
+  const suffix = lastError instanceof Error ? ` (last error: ${lastError.message})` : "";
+  throw new Error(`Timed out waiting for ${options.description} after ${Math.round(options.timeoutMs / 1000)}s${suffix}`);
+}
+
+export async function sha256File(filePath: string): Promise<{ bytes: number; sha256: string }> {
+  const info = await stat(filePath);
+  const hash = createHash("sha256");
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", resolve);
+  });
+  return { bytes: info.size, sha256: hash.digest("hex") };
+}
+
+export function sanitizeArtifactName(rawName: string, index: number, usedNames: Set<string>): string {
+  const segments = rawName.trim().split(/[\\/]+/).filter(Boolean);
+  const lastSegment = segments[segments.length - 1] ?? "";
+  const base = basename(lastSegment)
+    .replace(/[^A-Za-z0-9._ -]/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  const initial = base || `artifact-${index + 1}.bin`;
+  if (!usedNames.has(initial)) {
+    usedNames.add(initial);
+    return initial;
+  }
+  const ext = extname(initial);
+  const stem = ext ? initial.slice(0, -ext.length) : initial;
+  let suffix = 2;
+  while (usedNames.has(`${stem}-${suffix}${ext}`)) suffix += 1;
+  const unique = `${stem}-${suffix}${ext}`;
+  usedNames.add(unique);
+  return unique;
+}
+
+export function extractChatGptConversation(rawUrl: string): { chatUrl: string; conversationId?: string } {
+  try {
+    const parsed = new URL(rawUrl);
+    const match = parsed.pathname.match(/\/c\/([A-Za-z0-9_-]+)/);
+    if (!match) return { chatUrl: parsed.href };
+    const conversationId = match[1]!;
+    return {
+      chatUrl: `${parsed.origin}/c/${conversationId}`,
+      conversationId,
+    };
+  } catch {
+    return { chatUrl: rawUrl };
+  }
+}
+
+export function canonicalizeGrokUrl(rawUrl: string): { chatUrl: string; conversationId?: string } {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.delete("rid");
+    const match = parsed.pathname.match(/\/c\/([A-Za-z0-9_-]+)/);
+    const conversationId = match?.[1];
+    if (conversationId) {
+      return {
+        chatUrl: `${parsed.origin}/c/${conversationId}`,
+        conversationId,
+      };
+    }
+    return { chatUrl: parsed.href };
+  } catch {
+    return { chatUrl: rawUrl };
+  }
+}

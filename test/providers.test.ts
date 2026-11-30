@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { CHATGPT_TIER_STEP } from "../extensions/oracle/providers/chatgpt.ts";
+import {
+  canonicalizeGrokUrl,
+  extractChatGptConversation,
+  sanitizeArtifactName,
+} from "../extensions/oracle/providers/common.ts";
+import { GROK_MODE_LABEL } from "../extensions/oracle/providers/grok.ts";
+
+test("provider conversation URL helpers parse ChatGPT and strip Grok ?rid= query noise", () => {
+  assert.deepEqual(extractChatGptConversation("https://chatgpt.com/c/69e6a8a5-f574-83e7-b58a-74ba1f8fc50d?ref=home"), {
+    chatUrl: "https://chatgpt.com/c/69e6a8a5-f574-83e7-b58a-74ba1f8fc50d",
+    conversationId: "69e6a8a5-f574-83e7-b58a-74ba1f8fc50d",
+  });
+  assert.deepEqual(extractChatGptConversation("https://chatgpt.com/"), {
+    chatUrl: "https://chatgpt.com/",
+  });
+
+  assert.deepEqual(
+    canonicalizeGrokUrl("https://grok.com/c/75605147-b547-4a47-98b0-0b557ff83bc7?rid=8e7ff1ea-7f33-4a94-90ea-8c28a5b3eb66"),
+    {
+      chatUrl: "https://grok.com/c/75605147-b547-4a47-98b0-0b557ff83bc7",
+      conversationId: "75605147-b547-4a47-98b0-0b557ff83bc7",
+    },
+  );
+  assert.deepEqual(canonicalizeGrokUrl("https://grok.com/?rid=abc"), {
+    chatUrl: "https://grok.com/",
+  });
+});
+
+test("sanitizeArtifactName prevents path traversal and deduplicates repeated names", () => {
+  const used = new Set<string>();
+  assert.equal(sanitizeArtifactName("../../etc/passwd", 0, used), "passwd");
+  assert.equal(sanitizeArtifactName("report.md", 1, used), "report.md");
+  assert.equal(sanitizeArtifactName("report.md", 2, used), "report-2.md");
+  assert.equal(sanitizeArtifactName("report.md", 3, used), "report-3.md");
+  assert.equal(sanitizeArtifactName("...", 4, used), "artifact-5.bin");
+});
+
+test("ChatGPT slider step table and Grok mode labels cover all supported options", () => {
+  assert.deepEqual(CHATGPT_TIER_STEP, {
+    instant: 0,
+    medium: 1,
+    high: 2,
+    extra_high: 3,
+    pro: 4,
+  });
+  assert.deepEqual(GROK_MODE_LABEL, {
+    auto: "Auto",
+    fast: "Fast",
+    expert: "Expert",
+    build: "Build",
+    heavy: "Heavy",
+  });
+});

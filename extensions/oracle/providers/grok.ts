@@ -1,0 +1,473 @@
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { probeProviderAuthInPage } from "../auth.ts";
+import type { BrowserSession } from "../browser.ts";
+import type { GrokMode } from "../config.ts";
+import { canonicalizeGrokUrl, sanitizeArtifactName, sha256File, waitUntil } from "./common.ts";
+import type { DownloadedArtifact, ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
+
+export const GROK_MODE_LABEL: Readonly<Record<GrokMode, string>> = Object.freeze({
+  auto: "Auto",
+  fast: "Fast",
+  expert: "Expert",
+  build: "Build",
+  heavy: "Heavy",
+});
+
+interface GrokBaseline {
+  responseCount: number;
+  downloadCount: number;
+}
+
+interface GrokTurnSnapshot {
+  url: string;
+  responseCount: number;
+  latestCopyReady: boolean;
+  isGenerating: boolean;
+  latestText: string;
+  errorBanner?: string;
+}
+
+async function readBaseline(session: BrowserSession, signal: AbortSignal): Promise<GrokBaseline> {
+  return session.evalJson<GrokBaseline>(
+    `(() => {
+      const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
+        Boolean(el.querySelector('[data-testid="assistant-message"]'))
+      );
+      const downloads = document.querySelectorAll('a[download], button[aria-label*="Download"]');
+      return JSON.stringify({
+        responseCount: responses.length,
+        downloadCount: downloads.length,
+      });
+    })()`,
+    { signal },
+  );
+}
+
+async function selectGrokMode(
+  session: BrowserSession,
+  mode: GrokMode,
+  signal: AbortSignal,
+  log: (line: string) => Promise<void>,
+): Promise<void> {
+  const targetLabel = GROK_MODE_LABEL[mode];
+  const { label: currentLabel } = await session.evalJson<{ label: string }>(
+    `(() => {
+      const btn = document.querySelector('button[aria-label^="Model:"]');
+      return JSON.stringify({ label: btn?.getAttribute("aria-label") || "" });
+    })()`,
+    { signal },
+  );
+
+  if (!currentLabel) {
+    throw new Error("Could not find Grok model selector button on page.");
+  }
+
+  if (new RegExp(`^Model:\\s*${targetLabel}\\b`, "i").test(currentLabel)) {
+    await log(`Grok mode already set to ${targetLabel}.`);
+    return;
+  }
+
+  await session.click('button[aria-label^="Model:"]', { signal });
+  await waitUntil<boolean>(
+    async () => {
+      const count = await session.evalJson<number>(
+        `document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"]').length`,
+        { signal },
+      );
+      return count > 0 ? true : undefined;
+    },
+    { timeoutMs: 10_000, pollMs: 250, signal, description: "Grok model menu" },
+  );
+
+  const clicked = await session.evalJson<{ found: boolean; available: string[] }>(
+    `((target) => {
+      const items = Array.from(document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"]'));
+      const available = [];
+      for (const item of items) {
+        const text = (item.textContent || "").trim();
+        const firstLine = text.split(/\\n/)[0]?.trim() || text;
+        available.push(firstLine);
+        if (firstLine.toLowerCase() === target.toLowerCase() || text.toLowerCase().startsWith(target.toLowerCase())) {
+          if (item instanceof HTMLElement) item.click();
+          return JSON.stringify({ found: true, available });
+        }
+      }
+      return JSON.stringify({ found: false, available });
+    })(${JSON.stringify(targetLabel)})`,
+    { signal },
+  );
+
+  if (!clicked.found) {
+    await session.press("Escape", { signal }).catch(() => undefined);
+    throw new Error(
+      `Grok mode "${mode}" (${targetLabel}) not found in model menu (available: ${clicked.available.join(", ") || "none"}).`,
+    );
+  }
+
+  await sleep(400, undefined, { signal });
+
+  // Detect subscription/paywall redirect (e.g. Heavy on non-SuperGrok-Heavy accounts redirects to #subscribe).
+  const postState = await session.evalJson<{ url: string; modelLabel: string; paywall: boolean }>(
+    `(() => {
+      const btn = document.querySelector('button[aria-label^="Model:"]');
+      const dialogText = Array.from(document.querySelectorAll('[role="dialog"]'))
+        .map((el) => (el.textContent || "").trim())
+        .join(" ");
+      const paywall =
+        location.hash.includes("subscribe") ||
+        /upgrade to supergrok|supergrok heavy|subscribe to/i.test(dialogText);
+      return JSON.stringify({
+        url: location.href,
+        modelLabel: btn?.getAttribute("aria-label") || "",
+        paywall,
+      });
+    })()`,
+    { signal },
+  );
+
+  if (postState.paywall) {
+    throw new Error(
+      `Grok mode "${mode}" (${targetLabel}) requires a higher subscription plan on this account. Try mode "expert" or "auto".`,
+    );
+  }
+
+  if (!new RegExp(`^Model:\\s*${targetLabel}\\b`, "i").test(postState.modelLabel)) {
+    throw new Error(
+      `Grok mode selection did not stick: requested "${targetLabel}", button reports "${postState.modelLabel || "unknown"}".`,
+    );
+  }
+
+  await log(`Selected Grok mode=${mode} (${postState.modelLabel}).`);
+}
+
+async function uploadArchive(
+  session: BrowserSession,
+  archivePath: string,
+  signal: AbortSignal,
+  log: (line: string) => Promise<void>,
+): Promise<void> {
+  const filename = basename(archivePath);
+  await log(`Uploading archive ${filename} to Grok`);
+  await session.upload('input[type="file"]', archivePath, { signal, timeoutMs: 120_000 });
+
+  await waitUntil<boolean>(
+    async () => {
+      const ready = await session.evalJson<{ attached: boolean; uploading: boolean; error?: string }>(
+        `((name) => {
+          const removeBtn = Array.from(document.querySelectorAll('button[aria-label^="Remove "]')).find((btn) =>
+            (btn.getAttribute("aria-label") || "").includes(name)
+          );
+          const form = document.querySelector("form") || document.body;
+          const textHasFile = (form.textContent || "").includes(name);
+          const uploading = Boolean(form.querySelector('[role="progressbar"], [aria-busy="true"]'));
+          const errText = Array.from(document.querySelectorAll('[role="alert"]'))
+            .map((el) => (el.textContent || "").trim())
+            .find((t) => /unable to upload|too large|unsupported|failed/i.test(t));
+          return JSON.stringify({
+            attached: Boolean(removeBtn || textHasFile),
+            uploading,
+            error: errText || undefined,
+          });
+        })(${JSON.stringify(filename)})`,
+        { signal },
+      );
+      if (ready.error) throw new Error(`Grok rejected archive upload: ${ready.error}`);
+      return ready.attached && !ready.uploading ? true : undefined;
+    },
+    { timeoutMs: 120_000, pollMs: 1_000, signal, description: `Grok archive attachment (${filename})` },
+  );
+  await log(`Confirmed Grok archive attached: ${filename}`);
+}
+
+async function fillAndSendPrompt(session: BrowserSession, prompt: string, signal: AbortSignal): Promise<void> {
+  const injected = await session.evalJson<{ ok: boolean }>(
+    `((text) => {
+      const el =
+        document.querySelector('[aria-label="Message Grok"]') ||
+        document.querySelector('[aria-label="Ask Grok anything"]') ||
+        document.querySelector('form [contenteditable="true"]') ||
+        document.querySelector("form textarea");
+      if (!(el instanceof HTMLElement)) return JSON.stringify({ ok: false });
+      el.focus();
+      if (el instanceof HTMLTextAreaElement) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+        if (setter) setter.call(el, text);
+        else el.value = text;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        return JSON.stringify({ ok: el.value.trim().length > 0 });
+      }
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      const inserted = document.execCommand("insertText", false, text);
+      if (!inserted) {
+        el.textContent = text;
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      }
+      return JSON.stringify({ ok: (el.innerText || el.textContent || "").trim().length > 0 });
+    })(${JSON.stringify(prompt)})`,
+    { signal },
+  );
+
+  if (!injected.ok) {
+    await session.fill('[aria-label="Message Grok"]', prompt, { signal });
+  }
+
+  const submitSelector = await waitUntil<string>(
+    async () => {
+      const { selector: sel } = await session.evalJson<{ selector: string }>(
+        `(() => {
+          const candidates = [
+            'form button[type="submit"]',
+            'button[aria-label="Submit"]',
+            'button[aria-label="Send"]',
+          ];
+          for (const candidate of candidates) {
+            const btn = document.querySelector(candidate);
+            if (btn instanceof HTMLButtonElement && !btn.disabled && btn.offsetParent !== null) {
+              return JSON.stringify({ selector: candidate });
+            }
+          }
+          return JSON.stringify({ selector: "" });
+        })()`,
+        { signal },
+      );
+      return sel || undefined;
+    },
+    { timeoutMs: 30_000, pollMs: 500, signal, description: "enabled Grok Submit button" },
+  );
+
+  await session.click(submitSelector, { signal });
+}
+
+async function readTurnSnapshot(
+  session: BrowserSession,
+  baselineResponses: number,
+  signal: AbortSignal,
+): Promise<GrokTurnSnapshot> {
+  return session.evalJson<GrokTurnSnapshot>(
+    `((baseCount) => {
+      const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
+        Boolean(el.querySelector('[data-testid="assistant-message"]'))
+      );
+      const stopBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
+        if (btn.offsetParent === null) return false;
+        const label = (btn.getAttribute("aria-label") || btn.textContent || "").trim();
+        return /^stop$/i.test(label) || /stop generating|stop response/i.test(label);
+      });
+
+      let latestText = "";
+      let latestCopyReady = false;
+      if (responses.length > baseCount) {
+        const latest = responses[responses.length - 1];
+        const msg = latest.querySelector('[data-testid="assistant-message"]');
+        const md = msg?.querySelector(".response-content-markdown, .markdown, .prose") || msg;
+        if (md instanceof HTMLElement) {
+          latestText = (md.innerText || md.textContent || "").trim();
+        }
+        latestCopyReady = Boolean(
+          latest.querySelector('[data-testid="response-footer-actions"] button[aria-label="Copy response"]')
+            || latest.querySelector('button[aria-label="Copy response"]')
+        );
+      }
+
+      const errorEl = Array.from(document.querySelectorAll('[role="alert"]'))
+        .map((el) => (el.textContent || "").trim())
+        .find((t) => /something went wrong|rate limit|try again|error/i.test(t));
+
+      return JSON.stringify({
+        url: location.href,
+        responseCount: responses.length,
+        latestCopyReady,
+        isGenerating: Boolean(stopBtn),
+        latestText,
+        errorBanner: errorEl || undefined,
+      });
+    })(${baselineResponses})`,
+    { signal },
+  );
+}
+
+async function downloadArtifacts(
+  session: BrowserSession,
+  baselineDownloads: number,
+  artifactsDir: string,
+  signal: AbortSignal,
+  log: (line: string) => Promise<void>,
+): Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }> {
+  const candidates = await session.evalJson<Array<{ index: number; rawName: string }>>(
+    `((baseCount) => {
+      const els = Array.from(document.querySelectorAll('div[id^="response-"] a[download], div[id^="response-"] button[aria-label*="Download"]'));
+      return JSON.stringify(
+        els.slice(baseCount).map((el, i) => {
+          const idx = baseCount + i;
+          el.setAttribute("data-oracle-grok-dl", String(idx));
+          const rawName =
+            el.getAttribute("download") ||
+            (el.getAttribute("aria-label") || "").replace(/^Download\\s*/i, "").trim() ||
+            (el.textContent || "").trim();
+          return { index: idx, rawName };
+        })
+      );
+    })(${baselineDownloads})`,
+    { signal },
+  );
+
+  if (candidates.length === 0) return { artifacts: [], warnings: [] };
+
+  await mkdir(artifactsDir, { recursive: true, mode: 0o700 });
+  const usedNames = new Set<string>();
+  const artifacts: DownloadedArtifact[] = [];
+  const warnings: string[] = [];
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i]!;
+    const safeName = sanitizeArtifactName(candidate.rawName, i, usedNames);
+    const destPath = join(artifactsDir, safeName);
+    try {
+      await session.download(`[data-oracle-grok-dl="${candidate.index}"]`, destPath, {
+        signal,
+        timeoutMs: 120_000,
+      });
+      if (!existsSync(destPath)) {
+        warnings.push(`Download command completed without writing "${safeName}".`);
+        continue;
+      }
+      const { bytes, sha256 } = await sha256File(destPath);
+      artifacts.push({ name: safeName, path: destPath, bytes, sha256 });
+      await log(`Downloaded Grok artifact ${safeName} (${bytes} bytes).`);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      warnings.push(`Failed to download Grok artifact "${safeName}": ${msg}`);
+    }
+  }
+
+  return { artifacts, warnings };
+}
+
+export const grokDriver: ProviderDriver = {
+  async run(ctx: ProviderRunContext): Promise<ProviderRunResult> {
+    const { job, session, prompt, archivePath, artifactsDir, signal, onPhase, onConversation, onArchiveUploaded, log } =
+      ctx;
+    const targetUrl = job.chatUrl ?? "https://grok.com/";
+    const mode: GrokMode = job.mode ?? "expert";
+
+    await onPhase("verifying_auth");
+    await log(`Opening ${targetUrl}`);
+    await session.open(targetUrl, { signal });
+
+    const auth = await waitUntil(
+      async () => {
+        const probe = await probeProviderAuthInPage(session, "grok", signal);
+        if (probe.authenticated) return probe;
+        if (probe.reason === "login_required") return probe;
+        return undefined;
+      },
+      { timeoutMs: 30_000, pollMs: 1_000, signal, description: "Grok session readiness" },
+    );
+
+    if (!auth.authenticated) {
+      throw new Error("Grok session is not signed in. Run /oracle-auth grok and retry.");
+    }
+    await log(`Verified Grok auth (${auth.accountHint ?? "signed in"}).`);
+
+    const baseline = await readBaseline(session, signal);
+
+    await onPhase("selecting_model");
+    await selectGrokMode(session, mode, signal, log);
+
+    if (archivePath) {
+      await onPhase("uploading");
+      await uploadArchive(session, archivePath, signal, log);
+    }
+
+    await onPhase("awaiting_response");
+    await fillAndSendPrompt(session, prompt, signal);
+    await log("Prompt submitted to Grok.");
+
+    await waitUntil<boolean>(
+      async () => {
+        const snap = await readTurnSnapshot(session, baseline.responseCount, signal);
+        if (snap.isGenerating || snap.responseCount > baseline.responseCount || /\/c\//.test(snap.url)) {
+          return true;
+        }
+        return undefined;
+      },
+      { timeoutMs: 30_000, pollMs: 500, signal, description: "Grok prompt submission acknowledgement" },
+    );
+    await onArchiveUploaded();
+
+    let recordedUrl = job.chatUrl;
+    let lastText = "";
+    let stablePolls = 0;
+
+    const finalSnap = await waitUntil<GrokTurnSnapshot>(
+      async () => {
+        const snap = await readTurnSnapshot(session, baseline.responseCount, signal);
+        const conv = canonicalizeGrokUrl(snap.url);
+        if (conv.conversationId && conv.chatUrl !== recordedUrl) {
+          recordedUrl = conv.chatUrl;
+          await onConversation(conv);
+        }
+
+        if (snap.errorBanner && !snap.latestText && !snap.isGenerating) {
+          throw new Error(`Grok error: ${snap.errorBanner}`);
+        }
+
+        const ready =
+          !snap.isGenerating &&
+          snap.responseCount > baseline.responseCount &&
+          snap.latestCopyReady &&
+          snap.latestText.length > 0;
+
+        if (ready) {
+          if (snap.latestText === lastText) {
+            stablePolls += 1;
+            if (stablePolls >= 2) return snap;
+          } else {
+            lastText = snap.latestText;
+            stablePolls = 1;
+          }
+        } else {
+          lastText = snap.latestText;
+          stablePolls = 0;
+        }
+        return undefined;
+      },
+      {
+        timeoutMs: job.workerConfig.completionTimeoutMs,
+        pollMs: job.workerConfig.pollMs,
+        signal,
+        description: "Grok response completion",
+      },
+    );
+
+    const finalConv = canonicalizeGrokUrl(finalSnap.url);
+    let artifacts: DownloadedArtifact[] = [];
+    let artifactWarnings: string[] = [];
+
+    if (job.artifactsCapture) {
+      await onPhase("downloading_artifacts");
+      const dl = await downloadArtifacts(session, baseline.downloadCount, artifactsDir, signal, log);
+      artifacts = dl.artifacts;
+      artifactWarnings = dl.warnings;
+    }
+
+    return {
+      responseText: finalSnap.latestText,
+      chatUrl: finalConv.chatUrl,
+      conversationId: finalConv.conversationId,
+      artifacts,
+      artifactWarnings,
+    };
+  },
+};
+
+export default grokDriver;
