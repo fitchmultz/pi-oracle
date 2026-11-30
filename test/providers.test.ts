@@ -4,6 +4,9 @@ import { CHATGPT_TIER_STEP } from "../extensions/oracle/providers/chatgpt.ts";
 import {
   canonicalizeGrokUrl,
   extractChatGptConversation,
+  isGrokStopLabel,
+  isSendAccepted,
+  isTurnComplete,
   sanitizeArtifactName,
   waitUntil,
 } from "../extensions/oracle/providers/common.ts";
@@ -86,4 +89,76 @@ test("waitUntil retries transient navigation errors and fails fast on non-transi
   );
   assert.equal(fatalCalls, 1);
   assert.ok(Date.now() - started < 1_000, "non-transient error must fail fast without waiting for timeout");
+});
+
+test("follow-up send acceptance, artifact-only completion, and Grok stop label matching", () => {
+  // Follow-up job already on /c/<id> must NOT accept a no-op send click just because URL matches /c/.
+  assert.equal(
+    isSendAccepted({
+      isFollowUp: true,
+      preSendUrl: "https://chatgpt.com/c/abc123",
+      currentUrl: "https://chatgpt.com/c/abc123",
+      isGenerating: false,
+      hasNewTurn: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isSendAccepted({
+      isFollowUp: true,
+      preSendUrl: "https://chatgpt.com/c/abc123",
+      currentUrl: "https://chatgpt.com/c/abc123",
+      isGenerating: true,
+      hasNewTurn: false,
+    }),
+    true,
+  );
+  assert.equal(
+    isSendAccepted({
+      isFollowUp: false,
+      preSendUrl: "https://chatgpt.com/",
+      currentUrl: "https://chatgpt.com/c/new999",
+      isGenerating: false,
+      hasNewTurn: false,
+    }),
+    true,
+  );
+
+  // Artifact-only responses (empty markdown text + assistant artifact) complete cleanly.
+  assert.equal(
+    isTurnComplete({
+      isGenerating: false,
+      hasNewTurn: true,
+      copyReady: true,
+      latestText: "",
+      latestArtifactCount: 1,
+    }),
+    true,
+  );
+  assert.equal(
+    isTurnComplete({
+      isGenerating: false,
+      hasNewTurn: true,
+      copyReady: true,
+      latestText: "",
+      latestArtifactCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    isTurnComplete({
+      isGenerating: true,
+      hasNewTurn: true,
+      copyReady: true,
+      latestText: "partial",
+      latestArtifactCount: 1,
+    }),
+    false,
+  );
+
+  // Grok stop-button matcher covers current "Stop model response" label as well as "Stop" / "Stop generating".
+  assert.equal(isGrokStopLabel("Stop model response"), true);
+  assert.equal(isGrokStopLabel("Stop generating"), true);
+  assert.equal(isGrokStopLabel("Stop"), true);
+  assert.equal(isGrokStopLabel("Copy response"), false);
 });

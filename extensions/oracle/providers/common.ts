@@ -62,6 +62,38 @@ export async function waitUntil<T>(
   throw new Error(`Timed out waiting for ${options.description} after ${Math.round(options.timeoutMs / 1000)}s`);
 }
 
+export function isSendAccepted(args: {
+  isFollowUp: boolean;
+  preSendUrl: string;
+  currentUrl: string;
+  isGenerating: boolean;
+  hasNewTurn: boolean;
+}): boolean {
+  if (args.isGenerating || args.hasNewTurn) return true;
+  if (args.isFollowUp) return false;
+  return args.currentUrl !== args.preSendUrl && /\/c\//.test(args.currentUrl);
+}
+
+export function isTurnComplete(args: {
+  isGenerating: boolean;
+  hasNewTurn: boolean;
+  copyReady: boolean;
+  latestText: string;
+  latestArtifactCount: number;
+}): boolean {
+  return (
+    !args.isGenerating &&
+    args.hasNewTurn &&
+    args.copyReady &&
+    (args.latestText.length > 0 || args.latestArtifactCount > 0)
+  );
+}
+
+export function isGrokStopLabel(label: string): boolean {
+  const trimmed = label.trim();
+  return /^stop$/i.test(trimmed) || /\bstop\s+(?:model\s+response|generating|response|streaming)\b/i.test(trimmed);
+}
+
 export async function sha256File(filePath: string): Promise<{ bytes: number; sha256: string }> {
   const info = await stat(filePath);
   const hash = createHash("sha256");

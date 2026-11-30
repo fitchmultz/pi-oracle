@@ -8,6 +8,8 @@ import {
   DEFAULT_UI_WAIT_MS,
   UPLOAD_TIMEOUT_MS,
   canonicalizeGrokUrl,
+  isSendAccepted,
+  isTurnComplete,
   sanitizeArtifactName,
   sha256File,
   waitForPageFn,
@@ -25,7 +27,6 @@ export const GROK_MODE_LABEL: Readonly<Record<GrokMode, string>> = Object.freeze
 
 interface GrokBaseline {
   responseCount: number;
-  downloadCount: number;
 }
 
 interface GrokTurnSnapshot {
@@ -34,6 +35,7 @@ interface GrokTurnSnapshot {
   latestCopyReady: boolean;
   isGenerating: boolean;
   latestText: string;
+  latestArtifactCount: number;
   errorBanner?: string;
 }
 
@@ -43,10 +45,8 @@ async function readBaseline(session: BrowserSession, signal: AbortSignal): Promi
       const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
         Boolean(el.querySelector('[data-testid="assistant-message"]'))
       );
-      const downloads = document.querySelectorAll('a[download], button[aria-label*="Download"]');
       return JSON.stringify({
         responseCount: responses.length,
-        downloadCount: downloads.length,
       });
     })()`,
     { signal },
@@ -268,11 +268,12 @@ async function readTurnSnapshot(
       const stopBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
         if (btn.offsetParent === null) return false;
         const label = (btn.getAttribute("aria-label") || btn.textContent || "").trim();
-        return /^stop$/i.test(label) || /stop generating|stop response/i.test(label);
+        return /^stop$/i.test(label) || /\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b/i.test(label);
       });
 
       let latestText = "";
       let latestCopyReady = false;
+      let latestArtifactCount = 0;
       if (responses.length > baseCount) {
         const latest = responses[responses.length - 1];
         const msg = latest.querySelector('[data-testid="assistant-message"]');
@@ -284,6 +285,7 @@ async function readTurnSnapshot(
           latest.querySelector('[data-testid="response-footer-actions"] button[aria-label="Copy response"]')
             || latest.querySelector('button[aria-label="Copy response"]')
         );
+        latestArtifactCount = latest.querySelectorAll('a[download], button[aria-label*="Download"]').length;
       }
 
       const errorEl = Array.from(document.querySelectorAll('[role="alert"]'))
@@ -296,6 +298,7 @@ async function readTurnSnapshot(
         latestCopyReady,
         isGenerating: Boolean(stopBtn),
         latestText,
+        latestArtifactCount,
         errorBanner: errorEl || undefined,
       });
     })(${baselineResponses})`,
@@ -305,26 +308,31 @@ async function readTurnSnapshot(
 
 async function downloadArtifacts(
   session: BrowserSession,
-  baselineDownloads: number,
+  baselineResponses: number,
   artifactsDir: string,
   signal: AbortSignal,
   log: (line: string) => Promise<void>,
 ): Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }> {
+  // Scope artifact candidates strictly to the latest assistant response div (excluding user turns and global controls).
   const candidates = await session.evalJson<Array<{ index: number; rawName: string }>>(
     `((baseCount) => {
-      const els = Array.from(document.querySelectorAll('div[id^="response-"] a[download], div[id^="response-"] button[aria-label*="Download"]'));
+      const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
+        Boolean(el.querySelector('[data-testid="assistant-message"]'))
+      );
+      if (responses.length <= baseCount) return JSON.stringify([]);
+      const latest = responses[responses.length - 1];
+      const els = Array.from(latest.querySelectorAll('a[download], button[aria-label*="Download"]'));
       return JSON.stringify(
-        els.slice(baseCount).map((el, i) => {
-          const idx = baseCount + i;
-          el.setAttribute("data-oracle-grok-dl", String(idx));
+        els.map((el, i) => {
+          el.setAttribute("data-oracle-grok-dl", String(i));
           const rawName =
             el.getAttribute("download") ||
             (el.getAttribute("aria-label") || "").replace(/^Download\\s*/i, "").trim() ||
             (el.textContent || "").trim();
-          return { index: idx, rawName };
+          return { index: i, rawName };
         })
       );
-    })(${baselineDownloads})`,
+    })(${baselineResponses})`,
     { signal },
   );
 
@@ -400,13 +408,23 @@ export const grokDriver: ProviderDriver = {
     }
 
     await onPhase("awaiting_response");
+    const preSendUrl = await session.getUrl({ signal }).catch(() => targetUrl);
     await fillAndSendPrompt(session, prompt, signal);
     await log("Prompt submitted to Grok.");
 
+    const isFollowUp = Boolean(job.chatUrl);
     await waitUntil<boolean>(
       async () => {
         const snap = await readTurnSnapshot(session, baseline.responseCount, signal);
-        if (snap.isGenerating || snap.responseCount > baseline.responseCount || /\/c\//.test(snap.url)) {
+        if (
+          isSendAccepted({
+            isFollowUp,
+            preSendUrl,
+            currentUrl: snap.url,
+            isGenerating: snap.isGenerating,
+            hasNewTurn: snap.responseCount > baseline.responseCount,
+          })
+        ) {
           return true;
         }
         return undefined;
@@ -416,7 +434,7 @@ export const grokDriver: ProviderDriver = {
     await onArchiveUploaded();
 
     let recordedUrl = job.chatUrl;
-    let lastText = "";
+    let lastSignature = "";
     let stablePolls = 0;
 
     const finalSnap = await waitUntil<GrokTurnSnapshot>(
@@ -428,26 +446,29 @@ export const grokDriver: ProviderDriver = {
           await onConversation(conv);
         }
 
-        if (snap.errorBanner && !snap.latestText && !snap.isGenerating) {
+        if (snap.errorBanner && !snap.latestText && snap.latestArtifactCount === 0 && !snap.isGenerating) {
           throw new Error(`Grok error: ${snap.errorBanner}`);
         }
 
-        const ready =
-          !snap.isGenerating &&
-          snap.responseCount > baseline.responseCount &&
-          snap.latestCopyReady &&
-          snap.latestText.length > 0;
+        const ready = isTurnComplete({
+          isGenerating: snap.isGenerating,
+          hasNewTurn: snap.responseCount > baseline.responseCount,
+          copyReady: snap.latestCopyReady,
+          latestText: snap.latestText,
+          latestArtifactCount: snap.latestArtifactCount,
+        });
+        const signature = `${snap.latestText}\0${snap.latestArtifactCount}`;
 
         if (ready) {
-          if (snap.latestText === lastText) {
+          if (signature === lastSignature) {
             stablePolls += 1;
             if (stablePolls >= 2) return snap;
           } else {
-            lastText = snap.latestText;
+            lastSignature = signature;
             stablePolls = 1;
           }
         } else {
-          lastText = snap.latestText;
+          lastSignature = signature;
           stablePolls = 0;
         }
         return undefined;
@@ -466,7 +487,7 @@ export const grokDriver: ProviderDriver = {
 
     if (job.artifactsCapture) {
       await onPhase("downloading_artifacts");
-      const dl = await downloadArtifacts(session, baseline.downloadCount, artifactsDir, signal, log);
+      const dl = await downloadArtifacts(session, baseline.responseCount, artifactsDir, signal, log);
       artifacts = dl.artifacts;
       artifactWarnings = dl.warnings;
     }

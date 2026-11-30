@@ -8,6 +8,8 @@ import {
   DEFAULT_UI_WAIT_MS,
   UPLOAD_TIMEOUT_MS,
   extractChatGptConversation,
+  isSendAccepted,
+  isTurnComplete,
   sanitizeArtifactName,
   sha256File,
   waitForPageFn,
@@ -26,7 +28,6 @@ export const CHATGPT_TIER_STEP: Readonly<Record<ChatGptTier, number>> = Object.f
 interface ChatGptBaseline {
   headingCount: number;
   copyCount: number;
-  artifactCount: number;
 }
 
 interface ChatGptSliderState {
@@ -43,6 +44,7 @@ interface ChatGptTurnSnapshot {
   copyCount: number;
   isGenerating: boolean;
   latestText: string;
+  latestArtifactCount: number;
   errorBanner?: string;
 }
 
@@ -53,11 +55,9 @@ async function readBaseline(session: BrowserSession, signal: AbortSignal): Promi
         /^ChatGPT said:/i.test((el.textContent || "").trim())
       );
       const copies = document.querySelectorAll('button[aria-label="Copy"]');
-      const previews = document.querySelectorAll('button[aria-label^="Open preview of "]');
       return JSON.stringify({
         headingCount: headings.length,
         copyCount: copies.length,
-        artifactCount: previews.length,
       });
     })()`,
     { signal },
@@ -300,8 +300,10 @@ async function readTurnSnapshot(
       });
 
       let latestText = "";
+      let latestArtifactCount = 0;
       if (headings.length > baseHeadings) {
         const lastHeading = headings[headings.length - 1];
+        const turnRoot = lastHeading.closest("article") || lastHeading.parentElement;
         const container =
           lastHeading.nextElementSibling ||
           lastHeading.closest("article")?.querySelector('[data-message-author-role="assistant"]') ||
@@ -309,6 +311,9 @@ async function readTurnSnapshot(
         if (container instanceof HTMLElement) {
           const md = container.querySelector(".markdown, .prose") || container;
           latestText = (md instanceof HTMLElement ? md.innerText : md.textContent || "").trim();
+        }
+        if (turnRoot) {
+          latestArtifactCount = turnRoot.querySelectorAll('button[aria-label^="Open preview of "]').length;
         }
       }
 
@@ -322,6 +327,7 @@ async function readTurnSnapshot(
         copyCount: copies.length,
         isGenerating: Boolean(stopBtn),
         latestText,
+        latestArtifactCount,
         errorBanner: errorEl || undefined,
       });
     })(${baselineHeadings})`,
@@ -331,21 +337,32 @@ async function readTurnSnapshot(
 
 async function downloadArtifacts(
   session: BrowserSession,
-  baselineArtifacts: number,
+  baselineHeadings: number,
   artifactsDir: string,
   signal: AbortSignal,
   log: (line: string) => Promise<void>,
 ): Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }> {
+  // Scope artifact discovery strictly to the latest assistant turn so user-turn upload cards are excluded.
   const candidates = await session.evalJson<Array<{ index: number; rawName: string }>>(
-    `((baseCount) => {
-      const btns = Array.from(document.querySelectorAll('button[aria-label^="Open preview of "]'));
-      return JSON.stringify(
-        btns.slice(baseCount).map((btn, idx) => ({
-          index: baseCount + idx,
-          rawName: (btn.getAttribute("aria-label") || "").replace(/^Open preview of\\s+/i, "").trim(),
-        }))
+    `((baseHeadings) => {
+      const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')).filter((el) =>
+        /^ChatGPT said:/i.test((el.textContent || "").trim())
       );
-    })(${baselineArtifacts})`,
+      if (headings.length <= baseHeadings) return JSON.stringify([]);
+      const lastHeading = headings[headings.length - 1];
+      const turnRoot = lastHeading.closest("article") || lastHeading.parentElement;
+      if (!turnRoot) return JSON.stringify([]);
+      const btns = Array.from(turnRoot.querySelectorAll('button[aria-label^="Open preview of "]'));
+      return JSON.stringify(
+        btns.map((btn, idx) => {
+          btn.setAttribute("data-oracle-preview-idx", String(idx));
+          return {
+            index: idx,
+            rawName: (btn.getAttribute("aria-label") || "").replace(/^Open preview of\\s+/i, "").trim(),
+          };
+        })
+      );
+    })(${baselineHeadings})`,
     { signal },
   );
 
@@ -366,10 +383,8 @@ async function downloadArtifacts(
       // Tag the target preview button & reveal its sibling Download button so native agent-browser download clicks it cleanly.
       const { selector: dlSelector } = await session.evalJson<{ selector: string }>(
         `((idx) => {
-          const btns = Array.from(document.querySelectorAll('button[aria-label^="Open preview of "]'));
-          const preview = btns[idx];
+          const preview = document.querySelector('[data-oracle-preview-idx="' + idx + '"]');
           if (!preview) return JSON.stringify({ selector: "" });
-          preview.setAttribute("data-oracle-preview-idx", String(idx));
           const wrapper = preview.closest("div") || preview.parentElement;
           const dl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
           if (dl) {
@@ -465,14 +480,24 @@ export const chatgptDriver: ProviderDriver = {
     }
 
     await onPhase("awaiting_response");
+    const preSendUrl = await session.getUrl({ signal }).catch(() => targetUrl);
     await fillAndSendPrompt(session, prompt, signal);
     await log("Prompt submitted to ChatGPT.");
 
     // Delete local archive only after submission has actually taken effect.
+    const isFollowUp = Boolean(job.chatUrl);
     await waitUntil<boolean>(
       async () => {
         const snap = await readTurnSnapshot(session, baseline.headingCount, signal);
-        if (snap.isGenerating || snap.headingCount > baseline.headingCount || /\/c\//.test(snap.url)) {
+        if (
+          isSendAccepted({
+            isFollowUp,
+            preSendUrl,
+            currentUrl: snap.url,
+            isGenerating: snap.isGenerating,
+            hasNewTurn: snap.headingCount > baseline.headingCount,
+          })
+        ) {
           return true;
         }
         return undefined;
@@ -482,7 +507,7 @@ export const chatgptDriver: ProviderDriver = {
     await onArchiveUploaded();
 
     let recordedUrl = job.chatUrl;
-    let lastText = "";
+    let lastSignature = "";
     let stablePolls = 0;
 
     const finalSnap = await waitUntil<ChatGptTurnSnapshot>(
@@ -494,26 +519,29 @@ export const chatgptDriver: ProviderDriver = {
           await onConversation(conv);
         }
 
-        if (snap.errorBanner && !snap.latestText && !snap.isGenerating) {
+        if (snap.errorBanner && !snap.latestText && snap.latestArtifactCount === 0 && !snap.isGenerating) {
           throw new Error(`ChatGPT error: ${snap.errorBanner}`);
         }
 
-        const ready =
-          !snap.isGenerating &&
-          snap.headingCount > baseline.headingCount &&
-          snap.copyCount > baseline.copyCount &&
-          snap.latestText.length > 0;
+        const ready = isTurnComplete({
+          isGenerating: snap.isGenerating,
+          hasNewTurn: snap.headingCount > baseline.headingCount,
+          copyReady: snap.copyCount > baseline.copyCount,
+          latestText: snap.latestText,
+          latestArtifactCount: snap.latestArtifactCount,
+        });
+        const signature = `${snap.latestText}\0${snap.latestArtifactCount}`;
 
         if (ready) {
-          if (snap.latestText === lastText) {
+          if (signature === lastSignature) {
             stablePolls += 1;
             if (stablePolls >= 2) return snap;
           } else {
-            lastText = snap.latestText;
+            lastSignature = signature;
             stablePolls = 1;
           }
         } else {
-          lastText = snap.latestText;
+          lastSignature = signature;
           stablePolls = 0;
         }
         return undefined;
@@ -532,7 +560,7 @@ export const chatgptDriver: ProviderDriver = {
 
     if (job.artifactsCapture) {
       await onPhase("downloading_artifacts");
-      const dl = await downloadArtifacts(session, baseline.artifactCount, artifactsDir, signal, log);
+      const dl = await downloadArtifacts(session, baseline.headingCount, artifactsDir, signal, log);
       artifacts = dl.artifacts;
       artifactWarnings = dl.warnings;
     }
