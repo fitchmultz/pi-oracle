@@ -201,6 +201,13 @@ function createGitIgnoreChecker(rootReal: string, signal?: AbortSignal): GitIgno
   };
 }
 
+interface WalkGitIgnoreOptions {
+  /** Applied to regular files/dirs encountered directly in the walked tree. */
+  checkEntryGitIgnore?: GitIgnoreChecker;
+  /** Applied to followed symlink targets (and upgraded to entry checks inside symlinked dirs). */
+  checkSymlinkGitIgnore?: GitIgnoreChecker;
+}
+
 async function walkDirectory(
   rootReal: string,
   dirAbs: string,
@@ -208,7 +215,7 @@ async function walkDirectory(
   out: Set<string>,
   ancestorRealDirs: ReadonlySet<string>,
   signal?: AbortSignal,
-  isGitIgnored?: GitIgnoreChecker,
+  gitIgnore?: WalkGitIgnoreOptions,
 ): Promise<void> {
   if (signal?.aborted) throw new Error("Archive collection aborted");
   const dirReal = await realpath(dirAbs);
@@ -219,6 +226,8 @@ async function walkDirectory(
   const nextAncestors = new Set(ancestorRealDirs);
   nextAncestors.add(dirReal);
 
+  const entryIgnore = gitIgnore?.checkEntryGitIgnore;
+  const symlinkIgnore = gitIgnore?.checkSymlinkGitIgnore ?? entryIgnore;
   const entries = await readdir(dirReal, { withFileTypes: true });
   for (const entry of entries) {
     if (signal?.aborted) throw new Error("Archive collection aborted");
@@ -228,8 +237,8 @@ async function walkDirectory(
       if (ALWAYS_EXCLUDED_DIR_NAMES.has(entry.name) || (!relPrefix && ROOT_EXCLUDED_DIR_NAMES.has(entry.name))) {
         continue;
       }
-      if (isGitIgnored && entryRealRel && (await isGitIgnored(entryRealRel))) continue;
-      await walkDirectory(rootReal, join(dirReal, entry.name), rel, out, nextAncestors, signal, isGitIgnored);
+      if (entryIgnore && entryRealRel && (await entryIgnore(entryRealRel))) continue;
+      await walkDirectory(rootReal, join(dirReal, entry.name), rel, out, nextAncestors, signal, gitIgnore);
       continue;
     }
     if (entry.isSymbolicLink()) {
@@ -246,17 +255,20 @@ async function walkDirectory(
       const targetStat = await stat(targetReal);
       const targetRel = toPosixPath(relative(rootReal, targetReal));
       if (targetRel && isExcludedRelativePath(targetRel)) continue;
-      if (isGitIgnored && targetRel && (await isGitIgnored(targetRel))) continue;
+      if (symlinkIgnore && targetRel && (await symlinkIgnore(targetRel))) continue;
       if (targetStat.isDirectory()) {
         if (isExcludedRelativePath(rel)) continue;
-        await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, signal, isGitIgnored);
+        const targetIgnore: WalkGitIgnoreOptions | undefined = symlinkIgnore
+          ? { checkEntryGitIgnore: symlinkIgnore, checkSymlinkGitIgnore: symlinkIgnore }
+          : undefined;
+        await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, signal, targetIgnore);
       } else if (targetStat.isFile()) {
         out.add(rel);
       }
       continue;
     }
     if (entry.isFile()) {
-      if (isGitIgnored && entryRealRel && (await isGitIgnored(entryRealRel))) continue;
+      if (entryIgnore && entryRealRel && (await entryIgnore(entryRealRel))) continue;
       out.add(rel);
     }
   }
@@ -320,11 +332,14 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
           if (!entryLstat) continue;
           if (entryLstat.isDirectory()) {
             // Nested git repositories and submodules are returned as directory entries by git ls-files.
+            // Keep regular nested-repo files governed by their own tree while blocking symlinks into outer gitignored paths.
             if (isExcludedRelativePath(cleanRel)) {
               excludedCount += 1;
               continue;
             }
-            await walkDirectory(rootReal, entryAbs, cleanRel, candidateRelPaths, emptyAncestors, signal);
+            await walkDirectory(rootReal, entryAbs, cleanRel, candidateRelPaths, emptyAncestors, signal, {
+              checkSymlinkGitIgnore: isGitIgnored,
+            });
             continue;
           }
           if (entryLstat.isSymbolicLink()) {
@@ -349,7 +364,10 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
                 excludedCount += 1;
                 continue;
               }
-              await walkDirectory(rootReal, targetReal, cleanRel, candidateRelPaths, emptyAncestors, signal, isGitIgnored);
+              await walkDirectory(rootReal, targetReal, cleanRel, candidateRelPaths, emptyAncestors, signal, {
+                checkEntryGitIgnore: isGitIgnored,
+                checkSymlinkGitIgnore: isGitIgnored,
+              });
               continue;
             }
           }

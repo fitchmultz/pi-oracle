@@ -248,6 +248,8 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   await mkdir(join(repoDir, "vendor", "lib"), { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: join(repoDir, "vendor", "lib") });
   await writeFile(join(repoDir, "vendor", "lib", "index.js"), "export const vendored = true;\n");
+  await symlink(join(repoDir, "ignored-dir"), join(repoDir, "vendor", "lib", "data"));
+  await symlink(join(repoDir, "ignored-dir", "junk.txt"), join(repoDir, "vendor", "lib", "leak.txt"));
   await mkdir(join(repoDir, "shared-target"), { recursive: true });
   await writeFile(join(repoDir, "shared-target", "util.ts"), "export const u = 1;\n");
   await writeFile(join(repoDir, "shared-target", "nested.log"), "ignored inside symlinked dir\n");
@@ -301,6 +303,8 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   assert.ok(!zstRes.includedPaths.includes("link-ignored.txt"));
   assert.ok(!zstRes.includedPaths.includes("link-debug.txt"));
   assert.ok(!zstRes.includedPaths.includes("linked-dir/nested.log"));
+  assert.ok(!zstRes.includedPaths.includes("vendor/lib/data/junk.txt"));
+  assert.ok(!zstRes.includedPaths.includes("vendor/lib/leak.txt"));
   assert.ok(!zstRes.includedPaths.includes("ignored-dir/junk.txt"));
   assert.ok(!zstRes.includedPaths.includes("debug.log"));
 
