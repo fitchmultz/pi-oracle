@@ -51,6 +51,7 @@
   "scripts": {
     "check:oracle-extension": "esbuild extensions/oracle/index.ts --bundle --platform=node --format=esm --packages=external --outfile=/tmp/pi-oracle-extension-check.js",
     "build:worker": "esbuild extensions/oracle/worker.ts --bundle --platform=node --format=esm --packages=external --outfile=extensions/oracle/worker.mjs",
+    "build": "npm run build:worker",
     "prepack": "npm run build:worker",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test:core": "node --test test/core.test.ts",
@@ -58,7 +59,7 @@
     "test:providers": "node --test test/providers.test.ts",
     "test:extension": "node --test test/extension.test.ts",
     "test:native": "node --test scripts/oracle-native.test.mjs",
-    "pack:check": "npm pack --dry-run",
+    "pack:check": "node -e \"const fs=require('node:fs'),cp=require('node:child_process');fs.rmSync('extensions/oracle/worker.mjs',{force:true});cp.execFileSync('npm',['run','build'],{stdio:'inherit'});const out=cp.execFileSync('npm',['pack','--dry-run','--json','--ignore-scripts'],{encoding:'utf8'});const [p]=Object.values(JSON.parse(out));if(!p.files.some((f)=>f.path==='extensions/oracle/worker.mjs')){console.error('Missing extensions/oracle/worker.mjs in npm pack output');process.exit(1);}\"",
     "check:platform-smoke": "node --check scripts/platform-smoke.mjs && node --check scripts/platform-smoke/assertions.mjs && node --check scripts/platform-smoke/artifacts.mjs && node --check scripts/platform-smoke/crabbox-runner.mjs && node --check scripts/platform-smoke/doctor.mjs && node --check scripts/platform-smoke/targets.mjs && node scripts/platform-smoke/invariants.mjs",
     "check:oracle-real-smoke": "node --check scripts/oracle-real-smoke.mjs",
     "verify:oracle": "npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run typecheck && npm run test:core && npm run test:runtime && npm run test:providers && npm run test:extension && npm run test:native && npm run pack:check",
