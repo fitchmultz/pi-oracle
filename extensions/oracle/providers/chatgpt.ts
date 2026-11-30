@@ -5,8 +5,8 @@ import { probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { ChatGptTier } from "../config.ts";
 import {
+  CHATGPT_UPLOAD_TIMEOUT_MS,
   DEFAULT_UI_WAIT_MS,
-  UPLOAD_TIMEOUT_MS,
   extractChatGptConversation,
   isSendAccepted,
   isTurnComplete,
@@ -25,17 +25,54 @@ export const CHATGPT_TIER_STEP: Readonly<Record<ChatGptTier, number>> = Object.f
   pro: 4,
 });
 
+const CHATGPT_TIER_ANNOUNCEMENT_RE: Readonly<Record<ChatGptTier, RegExp>> = Object.freeze({
+  instant: /\binstant\b/i,
+  medium: /\b(medium|standard|thinking)\b/i,
+  high: /\bhigh\b/i,
+  extra_high: /\b(extra\s*high|extended|heavy)\b/i,
+  pro: /\bpro\b/i,
+});
+
 interface ChatGptBaseline {
   headingCount: number;
   copyCount: number;
 }
 
-interface ChatGptSliderState {
+export interface ChatGptSliderState {
   found: boolean;
-  min: number;
-  max: number;
-  now: number;
-  valueText?: string;
+  min: number | null;
+  max: number | null;
+  now: number | null;
+  announcement?: string;
+}
+
+export function verifyChatGptSliderBounds(state: ChatGptSliderState, tier: ChatGptTier): { min: number; max: number; now: number } {
+  if (!state.found) {
+    throw new Error(`ChatGPT model power slider not found while selecting tier "${tier}".`);
+  }
+  if (state.min === null || state.max === null || state.now === null || !Number.isFinite(state.min) || !Number.isFinite(state.max) || !Number.isFinite(state.now)) {
+    throw new Error(`ChatGPT model power slider reported missing ARIA numeric bounds while selecting tier "${tier}".`);
+  }
+  const targetStep = CHATGPT_TIER_STEP[tier];
+  if (targetStep < state.min || targetStep > state.max) {
+    throw new Error(
+      `ChatGPT tier "${tier}" (step ${targetStep}) is unavailable on this account (slider range ${state.min}..${state.max}).`,
+    );
+  }
+  return { min: state.min, max: state.max, now: state.now };
+}
+
+export function verifyChatGptSliderSelected(state: ChatGptSliderState, tier: ChatGptTier): void {
+  const bounds = verifyChatGptSliderBounds(state, tier);
+  const targetStep = CHATGPT_TIER_STEP[tier];
+  if (bounds.now !== targetStep) {
+    throw new Error(`Failed to select ChatGPT tier "${tier}": slider stayed at step ${bounds.now} (expected ${targetStep}).`);
+  }
+  if (state.announcement && !CHATGPT_TIER_ANNOUNCEMENT_RE[tier].test(state.announcement)) {
+    throw new Error(
+      `ChatGPT tier "${tier}" announcement mismatch at step ${targetStep}: got "${state.announcement}".`,
+    );
+  }
 }
 
 interface ChatGptTurnSnapshot {
@@ -64,6 +101,34 @@ async function readBaseline(session: BrowserSession, signal: AbortSignal): Promi
   );
 }
 
+const SLIDER_SELECTOR = '[data-radix-popper-content-wrapper] [role="slider"]';
+
+const READ_SLIDER_STATE_JS = `(() => {
+  const slider = document.querySelector('${SLIDER_SELECTOR}');
+  if (!slider) return JSON.stringify({ found: false, min: null, max: null, now: null });
+  const parseAttr = (name) => {
+    const raw = slider.getAttribute(name);
+    if (raw === null || raw.trim() === "") return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  };
+  const valueText = (slider.getAttribute("aria-valuetext") || "").trim();
+  const describedBy = (slider.getAttribute("aria-describedby") || "")
+    .split(/\\s+/)
+    .filter(Boolean)
+    .map((id) => (document.getElementById(id)?.textContent || "").trim())
+    .filter(Boolean)
+    .join(" ");
+  const announcement = [valueText, describedBy].filter(Boolean).join(" ").trim() || undefined;
+  return JSON.stringify({
+    found: true,
+    min: parseAttr("aria-valuemin"),
+    max: parseAttr("aria-valuemax"),
+    now: parseAttr("aria-valuenow"),
+    announcement,
+  });
+})()`;
+
 async function selectChatGptTier(
   session: BrowserSession,
   tier: ChatGptTier,
@@ -82,37 +147,25 @@ async function selectChatGptTier(
   await session.click(modelBtnSelector, { signal });
   await waitForPageFn(
     session,
-    `Boolean(document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]'))`,
+    `Boolean(document.querySelector('${SLIDER_SELECTOR}'))`,
     { signal },
   );
-  const sliderState = await session.evalJson<ChatGptSliderState>(
-    `(() => {
-      const slider = document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]');
-      if (!slider) return JSON.stringify({ found: false, min: 0, max: 0, now: 0 });
-      return JSON.stringify({
-        found: true,
-        min: Number(slider.getAttribute("aria-valuemin") ?? "0"),
-        max: Number(slider.getAttribute("aria-valuemax") ?? "4"),
-        now: Number(slider.getAttribute("aria-valuenow") ?? "0"),
-        valueText: slider.getAttribute("aria-valuetext") || undefined,
-      });
-    })()`,
-    { signal },
-  );
+  let sliderState = await session.evalJson<ChatGptSliderState>(READ_SLIDER_STATE_JS, { signal });
 
-  if (targetStep < sliderState.min || targetStep > sliderState.max) {
+  let bounds: { min: number; max: number; now: number };
+  try {
+    bounds = verifyChatGptSliderBounds(sliderState, tier);
+  } catch (error) {
     await session.press("Escape", { signal }).catch(() => undefined);
-    throw new Error(
-      `ChatGPT tier "${tier}" (step ${targetStep}) is unavailable on this account (slider range ${sliderState.min}..${sliderState.max}).`,
-    );
+    throw error;
   }
 
-  let current = sliderState.now;
+  const current = bounds.now;
   if (current !== targetStep) {
     // Focus the Radix slider thumb and step with native Arrow keys so React state updates reliably.
     await session.evalRaw(
       `(() => {
-        const slider = document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]');
+        const slider = document.querySelector('${SLIDER_SELECTOR}');
         if (slider instanceof HTMLElement) slider.focus();
       })()`,
       { signal },
@@ -126,39 +179,25 @@ async function selectChatGptTier(
       await session.press(key, { signal });
       await waitForPageFn(
         session,
-        `Number(document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]')?.getAttribute("aria-valuenow")) === ${expected}`,
+        `Number(document.querySelector('${SLIDER_SELECTOR}')?.getAttribute("aria-valuenow")) === ${expected}`,
         { signal },
       ).catch(() => undefined);
     }
 
-    const updated = await session.evalJson<ChatGptSliderState>(
-      `(() => {
-        const slider = document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]');
-        if (!slider) return JSON.stringify({ found: false, min: 0, max: 0, now: 0 });
-        return JSON.stringify({
-          found: true,
-          min: Number(slider.getAttribute("aria-valuemin") ?? "0"),
-          max: Number(slider.getAttribute("aria-valuemax") ?? "4"),
-          now: Number(slider.getAttribute("aria-valuenow") ?? "0"),
-          valueText: slider.getAttribute("aria-valuetext") || undefined,
-        });
-      })()`,
+    sliderState = await session.evalJson<ChatGptSliderState>(READ_SLIDER_STATE_JS, { signal });
+  }
+
+  try {
+    verifyChatGptSliderSelected(sliderState, tier);
+  } finally {
+    await session.press("Escape", { signal }).catch(() => undefined);
+    await waitForPageFn(
+      session,
+      `!document.querySelector('${SLIDER_SELECTOR}')`,
       { signal },
-    );
-    current = updated.now;
+    ).catch(() => undefined);
   }
-
-  await session.press("Escape", { signal }).catch(() => undefined);
-  await waitForPageFn(
-    session,
-    `!document.querySelector('[data-radix-popper-content-wrapper] [role="slider"]')`,
-    { signal },
-  ).catch(() => undefined);
-
-  if (current !== targetStep) {
-    throw new Error(`Failed to select ChatGPT tier "${tier}": slider stayed at step ${current} (expected ${targetStep}).`);
-  }
-  await log(`Selected ChatGPT tier=${tier} (power slider step ${current}).`);
+  await log(`Selected ChatGPT tier=${tier} (power slider step ${targetStep}${sliderState.announcement ? `, "${sliderState.announcement}"` : ""}).`);
 }
 
 async function uploadArchive(
@@ -189,7 +228,7 @@ async function uploadArchive(
   }
 
   await log(`Uploading archive ${filename} via ${inputSelector}`);
-  await session.upload(inputSelector, archivePath, { signal, timeoutMs: UPLOAD_TIMEOUT_MS });
+  await session.upload(inputSelector, archivePath, { signal, timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS });
 
   await waitUntil<boolean>(
     async () => {
@@ -215,7 +254,7 @@ async function uploadArchive(
       if (ready.error) throw new Error(`ChatGPT rejected archive upload: ${ready.error}`);
       return ready.attached && !ready.uploading ? true : undefined;
     },
-    { timeoutMs: UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `ChatGPT archive attachment (${filename})` },
+    { timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `ChatGPT archive attachment (${filename})` },
   );
   await log(`Confirmed archive attached: ${filename}`);
 }
@@ -424,7 +463,7 @@ async function downloadArtifacts(
         continue;
       }
 
-      await session.download(finalSelector, destPath, { signal, timeoutMs: UPLOAD_TIMEOUT_MS });
+      await session.download(finalSelector, destPath, { signal, timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS });
       if (!existsSync(destPath)) {
         warnings.push(`Download command completed without writing "${safeName}".`);
         continue;

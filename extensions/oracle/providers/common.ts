@@ -8,8 +8,9 @@ import { runAgentBrowser, type BrowserSession } from "../browser.ts";
 
 /** Matches agent-browser's documented AGENT_BROWSER_DEFAULT_TIMEOUT (25s). */
 export const DEFAULT_UI_WAIT_MS = 25_000;
-/** Upload/download ceiling for archives up to 100 MB. */
-export const UPLOAD_TIMEOUT_MS = 120_000;
+/** Provider upload/download ceilings aligned with PROVIDER_SPECS.maxArchiveBytes (ChatGPT 512 MiB -> 10m; Grok 150 MiB -> 5m). */
+export const CHATGPT_UPLOAD_TIMEOUT_MS = 600_000;
+export const GROK_UPLOAD_TIMEOUT_MS = 300_000;
 
 export interface WaitUntilOptions {
   timeoutMs: number;

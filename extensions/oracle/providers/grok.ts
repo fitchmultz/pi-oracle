@@ -6,7 +6,7 @@ import type { BrowserSession } from "../browser.ts";
 import type { GrokMode } from "../config.ts";
 import {
   DEFAULT_UI_WAIT_MS,
-  UPLOAD_TIMEOUT_MS,
+  GROK_UPLOAD_TIMEOUT_MS,
   canonicalizeGrokUrl,
   isSendAccepted,
   isTurnComplete,
@@ -163,7 +163,7 @@ async function uploadArchive(
 ): Promise<void> {
   const filename = basename(archivePath);
   await log(`Uploading archive ${filename} to Grok`);
-  await session.upload('input[type="file"]', archivePath, { signal, timeoutMs: UPLOAD_TIMEOUT_MS });
+  await session.upload('input[type="file"]', archivePath, { signal, timeoutMs: GROK_UPLOAD_TIMEOUT_MS });
 
   await waitUntil<boolean>(
     async () => {
@@ -189,7 +189,7 @@ async function uploadArchive(
       if (ready.error) throw new Error(`Grok rejected archive upload: ${ready.error}`);
       return ready.attached && !ready.uploading ? true : undefined;
     },
-    { timeoutMs: UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `Grok archive attachment (${filename})` },
+    { timeoutMs: GROK_UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `Grok archive attachment (${filename})` },
   );
   await log(`Confirmed Grok archive attached: ${filename}`);
 }
@@ -351,7 +351,7 @@ async function downloadArtifacts(
     try {
       await session.download(`[data-oracle-grok-dl="${candidate.index}"]`, destPath, {
         signal,
-        timeoutMs: UPLOAD_TIMEOUT_MS,
+        timeoutMs: GROK_UPLOAD_TIMEOUT_MS,
       });
       if (!existsSync(destPath)) {
         warnings.push(`Download command completed without writing "${safeName}".`);

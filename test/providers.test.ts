@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CHATGPT_TIER_STEP } from "../extensions/oracle/providers/chatgpt.ts";
+import {
+  CHATGPT_TIER_STEP,
+  verifyChatGptSliderBounds,
+  verifyChatGptSliderSelected,
+} from "../extensions/oracle/providers/chatgpt.ts";
 import {
   canonicalizeGrokUrl,
   extractChatGptConversation,
@@ -161,4 +165,22 @@ test("follow-up send acceptance, artifact-only completion, and Grok stop label m
   assert.equal(isGrokStopLabel("Stop generating"), true);
   assert.equal(isGrokStopLabel("Stop"), true);
   assert.equal(isGrokStopLabel("Copy response"), false);
+});
+
+test("ChatGPT slider verification rejects missing slider, missing ARIA bounds, and mismatched tier announcements", () => {
+  assert.throws(
+    () => verifyChatGptSliderBounds({ found: false, min: null, max: null, now: null }, "instant"),
+    /not found/i,
+  );
+  assert.throws(
+    () => verifyChatGptSliderBounds({ found: true, min: null, max: 4, now: 0 }, "instant"),
+    /missing ARIA numeric bounds/i,
+  );
+  assert.throws(
+    () => verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 4, announcement: "Instant, 1 of 5" }, "pro"),
+    /announcement mismatch/i,
+  );
+  assert.doesNotThrow(() =>
+    verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 4, announcement: "Pro, 5 of 5" }, "pro"),
+  );
 });
