@@ -137,7 +137,7 @@ export function buildPlatformBuildCommand(targetName = "ubuntu", packageName = "
   lines.push('if [ -n "$AGENT_BROWSER_BIN" ]; then echo "$AGENT_BROWSER_BIN"; fi');
   lines.push("");
   lines.push('echo "=== platform verification ==="');
-  lines.push('AGENT_BROWSER_PATH="$AGENT_BROWSER_BIN" npm run verify:oracle:platform 2>&1');
+  lines.push('env -u AGENT_BROWSER_PATH -u PI_ORACLE_AGENT_BROWSER_BIN npm run verify:oracle:platform 2>&1');
   lines.push('TEST_EXIT=$?');
   lines.push('echo "PLATFORM_NPM_TEST_EXIT=$TEST_EXIT"');
   lines.push("");
