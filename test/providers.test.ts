@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resetAgentBrowserCommandCache, type BrowserSession } from "../extensions/oracle/browser.ts";
+import { DEFAULT_ORACLE_CONFIG } from "../extensions/oracle/config.ts";
+import type { OracleJob } from "../extensions/oracle/jobs.ts";
 import {
   CHATGPT_TIER_STEP,
+  chatgptDriver,
   verifyChatGptSliderBounds,
   verifyChatGptSliderSelected,
 } from "../extensions/oracle/providers/chatgpt.ts";
@@ -15,7 +19,7 @@ import {
   sanitizeArtifactName,
   waitUntil,
 } from "../extensions/oracle/providers/common.ts";
-import { GROK_MODE_LABEL } from "../extensions/oracle/providers/grok.ts";
+import { GROK_MODE_LABEL, grokDriver } from "../extensions/oracle/providers/grok.ts";
 
 test("provider conversation URL helpers parse ChatGPT and strip Grok ?rid= query noise", () => {
   assert.deepEqual(extractChatGptConversation("https://chatgpt.com/c/69e6a8a5-f574-83e7-b58a-74ba1f8fc50d?ref=home"), {
@@ -241,4 +245,156 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     classifyPageReadiness({ authenticated: true, bodyText: "Loading workspace...", hasComposer: false, hasModelButton: false }),
     "loading",
   );
+});
+
+test("ChatGPT and Grok drivers preserve completed response with warnings when artifact capture throws", async (t) => {
+  const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = "/usr/bin/true";
+  resetAgentBrowserCommandCache();
+  t.after(() => {
+    if (prevBin === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    resetAgentBrowserCommandCache();
+  });
+
+  const baseJob = (provider: "chatgpt" | "grok", chatUrl: string): OracleJob => ({
+    id: "job-artifact-fallback",
+    provider,
+    tier: provider === "chatgpt" ? "instant" : undefined,
+    mode: provider === "grok" ? "auto" : undefined,
+    status: "running",
+    phase: "awaiting_response",
+    cwd: "/tmp",
+    promptPath: "/tmp/prompt.md",
+    chatUrl,
+    artifactsCapture: true,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    responsePath: "/tmp/response.md",
+    workerLogPath: "/tmp/worker.log",
+    artifactsDir: "/tmp/artifacts",
+    artifacts: [],
+    workerConfig: { ...DEFAULT_ORACLE_CONFIG.worker, pollMs: 10 },
+    browserConfig: DEFAULT_ORACLE_CONFIG.browser,
+  });
+
+  // Stub ChatGPT session where artifact candidate enumeration throws after turn completion.
+  let chatGptSent = false;
+  const chatGptSession = {
+    sessionName: "test-chatgpt",
+    open: async () => undefined,
+    click: async (selector: string) => {
+      if (selector.includes("send-button")) chatGptSent = true;
+    },
+    press: async () => undefined,
+    evalRaw: async () => "",
+    getUrl: async () => "https://chatgpt.com/c/conv-1",
+    run: async () => ({ stdout: "", stderr: "", code: 0 }),
+    evalJson: async (js: string) => {
+      if (js.includes("waiting_for_session")) {
+        return { authenticated: true, accountHint: "test@example.com" };
+      }
+      if (js.includes("hasModelButton")) {
+        return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true };
+      }
+      if (js.includes("role=\"slider\"")) {
+        return { found: true, min: 0, max: 4, now: 0, announcement: "Instant, 1 of 5" };
+      }
+      if (js.includes("send-button")) {
+        return { selector: 'button[data-testid="send-button"]' };
+      }
+      if (js.includes("latestArtifactCount")) {
+        return {
+          url: "https://chatgpt.com/c/conv-1",
+          isGenerating: false,
+          headingCount: chatGptSent ? 1 : 0,
+          copyCount: chatGptSent ? 1 : 0,
+          latestText: chatGptSent ? "Completed ChatGPT answer" : "",
+          latestArtifactCount: 0,
+        };
+      }
+      if (js.includes("headingCount")) {
+        return { headingCount: 0, copyCount: 0, alertCount: 0 };
+      }
+      if (js.includes("a[download]") || js.includes("candidate")) {
+        throw new Error("Execution context was destroyed");
+      }
+      return { ok: true };
+    },
+  } as unknown as BrowserSession;
+
+  const chatResult = await chatgptDriver.run({
+    job: baseJob("chatgpt", "https://chatgpt.com/c/conv-1"),
+    prompt: "Give a concise answer",
+    session: chatGptSession,
+    artifactsDir: "/tmp/artifacts",
+    signal: new AbortController().signal,
+    log: async () => undefined,
+    onPhase: async () => undefined,
+    onArchiveUploaded: async () => undefined,
+    onConversation: async () => undefined,
+  });
+  assert.equal(chatResult.responseText, "Completed ChatGPT answer");
+  assert.deepEqual(chatResult.artifacts, []);
+  assert.ok(chatResult.artifactWarnings?.some((w) => /Execution context was destroyed/.test(w)));
+
+  // Stub Grok session where artifact enumeration throws after turn completion.
+  let grokSent = false;
+  const grokSession = {
+    sessionName: "test-grok",
+    open: async () => undefined,
+    click: async (selector: string) => {
+      if (selector.includes("Submit")) grokSent = true;
+    },
+    press: async () => undefined,
+    evalRaw: async () => "",
+    getUrl: async () => "https://grok.com/c/grok-1",
+    run: async () => ({ stdout: "", stderr: "", code: 0 }),
+    evalJson: async (js: string) => {
+      if (js.includes("waiting_for_session")) {
+        return { authenticated: true, accountHint: "Account menu" };
+      }
+      if (js.includes("hasModelButton")) {
+        return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true };
+      }
+      if (js.includes('button[aria-label^="Model:"]')) {
+        return { label: "Model: Auto" };
+      }
+      if (js.includes('aria-label="Submit"')) {
+        return { selector: 'button[aria-label="Submit"]' };
+      }
+      if (js.includes("latestCopyReady")) {
+        return {
+          url: "https://grok.com/c/grok-1",
+          isGenerating: false,
+          responseCount: grokSent ? 1 : 0,
+          latestCopyReady: grokSent,
+          latestText: grokSent ? "Completed Grok answer" : "",
+          latestArtifactCount: 0,
+        };
+      }
+      if (js.includes("responseCount")) {
+        return { responseCount: 0, alertCount: 0 };
+      }
+      if (js.includes("a[download]") || js.includes("candidate")) {
+        throw new Error("Target page closed");
+      }
+      return { ok: true };
+    },
+  } as unknown as BrowserSession;
+
+  const grokResult = await grokDriver.run({
+    job: baseJob("grok", "https://grok.com/c/grok-1"),
+    prompt: "Give a concise answer",
+    session: grokSession,
+    artifactsDir: "/tmp/artifacts",
+    signal: new AbortController().signal,
+    log: async () => undefined,
+    onPhase: async () => undefined,
+    onArchiveUploaded: async () => undefined,
+    onConversation: async () => undefined,
+  });
+  assert.equal(grokResult.responseText, "Completed Grok answer");
+  assert.deepEqual(grokResult.artifacts, []);
+  assert.ok(grokResult.artifactWarnings?.some((w) => /Target page closed/.test(w)));
 });

@@ -5,6 +5,7 @@ import { basename, extname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isTransientNavigationError } from "../auth.ts";
 import { runAgentBrowser, type BrowserSession } from "../browser.ts";
+import type { DownloadedArtifact } from "./types.ts";
 
 /** Matches agent-browser's documented AGENT_BROWSER_DEFAULT_TIMEOUT (25s). */
 export const DEFAULT_UI_WAIT_MS = 25_000;
@@ -174,16 +175,33 @@ export function canonicalizeGrokUrl(rawUrl: string): { chatUrl: string; conversa
   try {
     const parsed = new URL(rawUrl);
     parsed.searchParams.delete("rid");
-    const match = parsed.pathname.match(/\/c\/([A-Za-z0-9_-]+)/);
-    const conversationId = match?.[1];
-    if (conversationId) {
+    const match = parsed.pathname.match(/\/(c|chat)\/([A-Za-z0-9_-]+)/i);
+    const prefix = match?.[1]?.toLowerCase();
+    const conversationId = match?.[2];
+    if (prefix && conversationId) {
       return {
-        chatUrl: `${parsed.origin}/c/${conversationId}`,
+        chatUrl: `${parsed.origin}/${prefix}/${conversationId}`,
         conversationId,
       };
     }
     return { chatUrl: parsed.href };
   } catch {
     return { chatUrl: rawUrl };
+  }
+}
+
+export async function captureArtifactsOrWarn(
+  runCapture: () => Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }>,
+  signal: AbortSignal,
+  log: (line: string) => Promise<void>,
+): Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }> {
+  try {
+    return await runCapture();
+  } catch (error) {
+    if (signal.aborted) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    const warning = `Artifact capture failed (response preserved): ${message}`;
+    await log(warning);
+    return { artifacts: [], warnings: [warning] };
   }
 }

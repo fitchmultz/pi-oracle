@@ -9,6 +9,7 @@ import {
   GROK_STOP_LABEL_PATTERN,
   GROK_UPLOAD_TIMEOUT_MS,
   canonicalizeGrokUrl,
+  captureArtifactsOrWarn,
   classifyPageReadiness,
   isSendAccepted,
   isTurnComplete,
@@ -537,7 +538,11 @@ export const grokDriver: ProviderDriver = {
 
     if (job.artifactsCapture) {
       await onPhase("downloading_artifacts");
-      const dl = await downloadArtifacts(session, baseline.responseCount, artifactsDir, signal, log);
+      const dl = await captureArtifactsOrWarn(
+        () => downloadArtifacts(session, baseline.responseCount, artifactsDir, signal, log),
+        signal,
+        log,
+      );
       artifacts = dl.artifacts;
       artifactWarnings = dl.warnings;
     }

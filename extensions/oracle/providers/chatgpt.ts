@@ -7,6 +7,7 @@ import type { ChatGptTier } from "../config.ts";
 import {
   CHATGPT_UPLOAD_TIMEOUT_MS,
   DEFAULT_UI_WAIT_MS,
+  captureArtifactsOrWarn,
   classifyPageReadiness,
   extractChatGptConversation,
   isSendAccepted,
@@ -690,7 +691,11 @@ export const chatgptDriver: ProviderDriver = {
 
     if (job.artifactsCapture) {
       await onPhase("downloading_artifacts");
-      const dl = await downloadArtifacts(session, baseline.headingCount, artifactsDir, signal, log);
+      const dl = await captureArtifactsOrWarn(
+        () => downloadArtifacts(session, baseline.headingCount, artifactsDir, signal, log),
+        signal,
+        log,
+      );
       artifacts = dl.artifacts;
       artifactWarnings = dl.warnings;
     }
