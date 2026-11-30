@@ -114,9 +114,10 @@ export function classifyPageReadiness(info: {
   hasComposer: boolean;
   hasModelButton: boolean;
 }): PageReadinessState {
+  // Authenticated pages with rendered composer + model controls are live app views, never interstitials.
+  if (info.authenticated && info.hasComposer && info.hasModelButton) return "ready";
   if (CHALLENGE_RE.test(info.bodyText)) return "challenge";
   if (info.authReason === "login_required") return "login_required";
-  if (info.authenticated && info.hasComposer && info.hasModelButton) return "ready";
   if (OUTAGE_RE.test(info.bodyText)) return "outage";
   return "loading";
 }

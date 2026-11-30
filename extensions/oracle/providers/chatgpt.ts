@@ -37,6 +37,7 @@ const CHATGPT_TIER_ANNOUNCEMENT_RE: Readonly<Record<ChatGptTier, RegExp>> = Obje
 interface ChatGptBaseline {
   headingCount: number;
   copyCount: number;
+  alertCount: number;
 }
 
 export interface ChatGptSliderState {
@@ -103,9 +104,13 @@ async function readBaseline(session: BrowserSession, signal: AbortSignal): Promi
         /^ChatGPT said:/i.test((el.textContent || "").trim())
       );
       const copies = document.querySelectorAll('button[aria-label="Copy"]');
+      const alerts = Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
+        .map((el) => (el.textContent || "").trim())
+        .filter((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t));
       return JSON.stringify({
         headingCount: headings.length,
         copyCount: copies.length,
+        alertCount: alerts.length,
       });
     })()`,
     { signal },
@@ -342,10 +347,11 @@ async function fillAndSendPrompt(
 async function readTurnSnapshot(
   session: BrowserSession,
   baselineHeadings: number,
+  baselineAlerts: number,
   signal: AbortSignal,
 ): Promise<ChatGptTurnSnapshot> {
   return session.evalJson<ChatGptTurnSnapshot>(
-    `((baseHeadings) => {
+    `((baseHeadings, baseAlerts) => {
       const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')).filter((el) =>
         /^ChatGPT said:/i.test((el.textContent || "").trim())
       );
@@ -384,11 +390,15 @@ async function readTurnSnapshot(
         }
       }
 
-      const errorEl =
-        turnErrorBanner ||
-        Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
+      let errorEl = turnErrorBanner;
+      if (!errorEl && headings.length <= baseHeadings) {
+        const docAlerts = Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
           .map((el) => (el.textContent || "").trim())
-          .find((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t));
+          .filter((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t));
+        if (docAlerts.length > baseAlerts) {
+          errorEl = docAlerts[docAlerts.length - 1] || "";
+        }
+      }
 
       return JSON.stringify({
         url: location.href,
@@ -399,7 +409,7 @@ async function readTurnSnapshot(
         latestArtifactCount,
         errorBanner: errorEl || undefined,
       });
-    })(${baselineHeadings})`,
+    })(${baselineHeadings}, ${baselineAlerts})`,
     { signal },
   );
 }
@@ -607,7 +617,7 @@ export const chatgptDriver: ProviderDriver = {
     const isFollowUp = Boolean(job.chatUrl);
     await waitUntil<boolean>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.headingCount, signal);
+        const snap = await readTurnSnapshot(session, baseline.headingCount, baseline.alertCount, signal);
         if (
           isSendAccepted({
             isFollowUp,
@@ -631,7 +641,7 @@ export const chatgptDriver: ProviderDriver = {
 
     const finalSnap = await waitUntil<ChatGptTurnSnapshot>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.headingCount, signal);
+        const snap = await readTurnSnapshot(session, baseline.headingCount, baseline.alertCount, signal);
         const conv = extractChatGptConversation(snap.url);
         if (conv.conversationId && conv.chatUrl !== recordedUrl) {
           recordedUrl = conv.chatUrl;

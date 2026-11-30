@@ -29,6 +29,7 @@ export const GROK_MODE_LABEL: Readonly<Record<GrokMode, string>> = Object.freeze
 
 interface GrokBaseline {
   responseCount: number;
+  alertCount: number;
 }
 
 interface GrokTurnSnapshot {
@@ -47,8 +48,12 @@ async function readBaseline(session: BrowserSession, signal: AbortSignal): Promi
       const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
         Boolean(el.querySelector('[data-testid="assistant-message"]'))
       );
+      const alerts = Array.from(document.querySelectorAll('[role="alert"]'))
+        .map((el) => (el.textContent || "").trim())
+        .filter((t) => /something went wrong|rate limit|try again|error/i.test(t));
       return JSON.stringify({
         responseCount: responses.length,
+        alertCount: alerts.length,
       });
     })()`,
     { signal },
@@ -260,10 +265,11 @@ async function fillAndSendPrompt(session: BrowserSession, prompt: string, signal
 async function readTurnSnapshot(
   session: BrowserSession,
   baselineResponses: number,
+  baselineAlerts: number,
   signal: AbortSignal,
 ): Promise<GrokTurnSnapshot> {
   return session.evalJson<GrokTurnSnapshot>(
-    `((baseCount, stopPattern) => {
+    `((baseCount, baseAlerts, stopPattern) => {
       const stopRe = new RegExp(stopPattern, "i");
       const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
         Boolean(el.querySelector('[data-testid="assistant-message"]'))
@@ -299,11 +305,15 @@ async function readTurnSnapshot(
             .map((el) => (el.textContent || "").trim())
             .find((t) => /something went wrong|rate limit|try again|error/i.test(t)) || "";
       }
-      const errorEl =
-        turnErrorBanner ||
-        Array.from(document.querySelectorAll('[role="alert"]'))
+      let errorEl = turnErrorBanner;
+      if (!errorEl && responses.length <= baseCount) {
+        const docAlerts = Array.from(document.querySelectorAll('[role="alert"]'))
           .map((el) => (el.textContent || "").trim())
-          .find((t) => /something went wrong|rate limit|try again|error/i.test(t));
+          .filter((t) => /something went wrong|rate limit|try again|error/i.test(t));
+        if (docAlerts.length > baseAlerts) {
+          errorEl = docAlerts[docAlerts.length - 1] || "";
+        }
+      }
 
       return JSON.stringify({
         url: location.href,
@@ -314,7 +324,7 @@ async function readTurnSnapshot(
         latestArtifactCount,
         errorBanner: errorEl || undefined,
       });
-    })(${baselineResponses}, ${JSON.stringify(GROK_STOP_LABEL_PATTERN)})`,
+    })(${baselineResponses}, ${baselineAlerts}, ${JSON.stringify(GROK_STOP_LABEL_PATTERN)})`,
     { signal },
   );
 }
@@ -454,7 +464,7 @@ export const grokDriver: ProviderDriver = {
     const isFollowUp = Boolean(job.chatUrl);
     await waitUntil<boolean>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.responseCount, signal);
+        const snap = await readTurnSnapshot(session, baseline.responseCount, baseline.alertCount, signal);
         if (
           isSendAccepted({
             isFollowUp,
@@ -478,7 +488,7 @@ export const grokDriver: ProviderDriver = {
 
     const finalSnap = await waitUntil<GrokTurnSnapshot>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.responseCount, signal);
+        const snap = await readTurnSnapshot(session, baseline.responseCount, baseline.alertCount, signal);
         const conv = canonicalizeGrokUrl(snap.url);
         if (conv.conversationId && conv.chatUrl !== recordedUrl) {
           recordedUrl = conv.chatUrl;

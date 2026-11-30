@@ -215,6 +215,16 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     classifyPageReadiness({ authenticated: true, bodyText: "Ask anything", hasComposer: true, hasModelButton: true }),
     "ready",
   );
+  // Authenticated thread whose conversation text mentions Cloudflare/captcha is still "ready", not a challenge.
+  assert.equal(
+    classifyPageReadiness({
+      authenticated: true,
+      bodyText: "User: debug Cloudflare captcha verification error in our Worker",
+      hasComposer: true,
+      hasModelButton: true,
+    }),
+    "ready",
+  );
   assert.equal(
     classifyPageReadiness({ authenticated: false, authReason: "login_required", bodyText: "Log in", hasComposer: false, hasModelButton: false }),
     "login_required",
