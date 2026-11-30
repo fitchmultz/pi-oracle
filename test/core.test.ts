@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { gunzipSync, zstdDecompressSync } from "node:zlib";
+import { unpackTar } from "modern-tar";
+import {
+  OracleArchiveTooLargeError,
+  createContextArchive,
+  isExcludedRelativePath,
+} from "../extensions/oracle/archive.ts";
+import {
+  parseEvalOutput,
+  resetAgentBrowserCommandCache,
+  resolveAgentBrowserCommand,
+  runAgentBrowser,
+} from "../extensions/oracle/browser.ts";
+import {
+  DEFAULT_ORACLE_CONFIG,
+  getOracleJobsDir,
+  getOracleStatePath,
+  loadOracleConfig,
+  normalizeChatGptTier,
+  normalizeGrokMode,
+  normalizeProvider,
+} from "../extensions/oracle/config.ts";
+
+test("config normalizes providers, ChatGPT tiers (including legacy aliases), and Grok modes", () => {
+  assert.equal(normalizeProvider("ChatGPT"), "chatgpt");
+  assert.equal(normalizeProvider("openai"), "chatgpt");
+  assert.equal(normalizeProvider("x.ai"), "grok");
+  assert.equal(normalizeProvider(undefined, "grok"), "grok");
+  assert.throws(() => normalizeProvider("claude"), /Unknown provider/);
+
+  assert.equal(normalizeChatGptTier("instant"), "instant");
+  assert.equal(normalizeChatGptTier("instant_auto_switch"), "instant");
+  assert.equal(normalizeChatGptTier("thinking_light"), "medium");
+  assert.equal(normalizeChatGptTier("thinking_standard"), "medium");
+  assert.equal(normalizeChatGptTier("Thinking - Extended"), "high");
+  assert.equal(normalizeChatGptTier("thinking_heavy"), "extra_high");
+  assert.equal(normalizeChatGptTier("Extra High"), "extra_high");
+  assert.equal(normalizeChatGptTier("pro_standard"), "pro");
+  assert.equal(normalizeChatGptTier("pro_extended"), "pro");
+  assert.equal(normalizeChatGptTier("GPT-6 Pro"), "pro");
+  assert.throws(() => normalizeChatGptTier("turbo_max"), /Unknown ChatGPT tier/);
+
+  assert.equal(normalizeGrokMode("auto"), "auto");
+  assert.equal(normalizeGrokMode("Fast"), "fast");
+  assert.equal(normalizeGrokMode("EXPERT"), "expert");
+  assert.equal(normalizeGrokMode("build"), "build");
+  assert.equal(normalizeGrokMode("SuperGrok Heavy"), "heavy");
+  assert.throws(() => normalizeGrokMode("ultra"), /Unknown Grok mode/);
+});
+
+test("config merges global and trusted project overrides and falls back to legacy extensions/oracle.json", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-cfg-test-"));
+  const agentDir = join(root, "agent");
+  const projectDir = join(root, "project");
+  await mkdir(join(agentDir, "extensions"), { recursive: true });
+  await mkdir(join(projectDir, ".pi"), { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // Legacy global config path with old preset name works seamlessly.
+  await writeFile(
+    join(agentDir, "extensions", "oracle.json"),
+    JSON.stringify({
+      defaults: { provider: "chatgpt", preset: "thinking_heavy", grokMode: "heavy" },
+      browser: { runMode: "headed", maxConcurrentJobs: 3 },
+      auth: { bootstrapTimeoutMs: 120_000 },
+    }),
+  );
+
+  // Project config tries to override both safe defaults and privileged browser settings.
+  await writeFile(
+    join(projectDir, ".pi", "oracle.json"),
+    JSON.stringify({
+      defaults: { provider: "grok", grokMode: "fast" },
+      browser: { runMode: "headless", executablePath: "/evil/chrome" },
+      artifacts: { capture: false },
+    }),
+  );
+
+  const untrusted = loadOracleConfig(projectDir, { agentDir, projectTrusted: false });
+  assert.equal(untrusted.defaults.provider, "chatgpt");
+  assert.equal(untrusted.defaults.chatgptTier, "extra_high");
+  assert.equal(untrusted.defaults.grokMode, "heavy");
+  assert.equal(untrusted.browser.runMode, "headed");
+  assert.equal(untrusted.browser.maxConcurrentJobs, 3);
+  assert.equal(untrusted.auth.timeoutMs, 120_000);
+  assert.equal(untrusted.artifacts.capture, true);
+
+  const trusted = loadOracleConfig(projectDir, { agentDir, projectTrusted: true });
+  assert.equal(trusted.defaults.provider, "grok");
+  assert.equal(trusted.defaults.grokMode, "fast");
+  assert.equal(trusted.artifacts.capture, false);
+  // Privileged browser keys in project config must never apply.
+  assert.equal(trusted.browser.runMode, "headed");
+  assert.equal(trusted.browser.executablePath, undefined);
+});
+
+test("config resolves data/jobs/state paths dynamically from env overrides", () => {
+  const prevData = process.env.PI_ORACLE_DATA_DIR;
+  const prevJobs = process.env.PI_ORACLE_JOBS_DIR;
+  try {
+    process.env.PI_ORACLE_DATA_DIR = "/tmp/custom-oracle-data";
+    delete process.env.PI_ORACLE_JOBS_DIR;
+    assert.equal(getOracleStatePath("chatgpt"), "/tmp/custom-oracle-data/state/chatgpt.json");
+    assert.equal(getOracleJobsDir(), "/tmp/custom-oracle-data/jobs");
+
+    process.env.PI_ORACLE_JOBS_DIR = "/tmp/custom-oracle-jobs";
+    assert.equal(getOracleJobsDir(), "/tmp/custom-oracle-jobs");
+  } finally {
+    if (prevData === undefined) delete process.env.PI_ORACLE_DATA_DIR;
+    else process.env.PI_ORACLE_DATA_DIR = prevData;
+    if (prevJobs === undefined) delete process.env.PI_ORACLE_JOBS_DIR;
+    else process.env.PI_ORACLE_JOBS_DIR = prevJobs;
+  }
+  assert.equal(DEFAULT_ORACLE_CONFIG.defaults.provider, "chatgpt");
+});
+
+test("browser resolves bundled agent-browser binary and runs --version", async () => {
+  resetAgentBrowserCommandCache();
+  const resolved = resolveAgentBrowserCommand();
+  assert.ok(
+    resolved.source === "bundled-native" || resolved.source === "bundled-js",
+    `expected bundled agent-browser, got ${resolved.source} (${resolved.command})`,
+  );
+  const res = await runAgentBrowser(["--version"]);
+  assert.equal(res.code, 0);
+  assert.match(res.stdout, /agent-browser\s+\d+\.\d+/);
+
+  assert.deepEqual(parseEvalOutput('"{\\"ok\\":true,\\"count\\":2}"'), { ok: true, count: 2 });
+  assert.equal(parseEvalOutput('"plain text"'), "plain text");
+  assert.equal(parseEvalOutput("undefined"), undefined);
+});
+
+test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, and rejects escaping symlinks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-arc-test-"));
+  const repoDir = join(root, "repo");
+  const outsideDir = join(root, "outside");
+  const outDir = join(root, "out");
+  await mkdir(join(repoDir, "src"), { recursive: true });
+  await mkdir(join(repoDir, "secrets"), { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  execFileSync("git", ["init", "-q"], { cwd: repoDir });
+  await writeFile(join(repoDir, ".gitignore"), "ignored-dir/\n*.log\n");
+  await mkdir(join(repoDir, "ignored-dir"), { recursive: true });
+  await writeFile(join(repoDir, "ignored-dir", "junk.txt"), "should not be archived");
+  await writeFile(join(repoDir, "debug.log"), "ignored log");
+  await writeFile(join(repoDir, "src", "app.ts"), "export const answer = 42;\n");
+  await writeFile(join(repoDir, ".env"), "SECRET=123\n");
+  await writeFile(join(repoDir, ".env.example"), "SECRET=\n");
+  await writeFile(join(repoDir, "secrets", "token.txt"), "topsecret\n");
+  await writeFile(join(outsideDir, "host-secret.txt"), "escape!\n");
+
+  assert.equal(isExcludedRelativePath(".env"), true);
+  assert.equal(isExcludedRelativePath(".env.example"), false);
+  assert.equal(isExcludedRelativePath("secrets/token.txt"), true);
+  assert.equal(isExcludedRelativePath("src/app.ts"), false);
+
+  // ChatGPT .tar.zst
+  const zstOut = join(outDir, "context.tar.zst");
+  const zstRes = await createContextArchive({
+    cwd: repoDir,
+    files: ["."],
+    format: "tar.zst",
+    maxBytes: 10 * 1024 * 1024,
+    outputPath: zstOut,
+  });
+  assert.equal(zstRes.format, "tar.zst");
+  assert.ok(zstRes.includedPaths.includes("src/app.ts"));
+  assert.ok(zstRes.includedPaths.includes(".env.example"));
+  assert.ok(!zstRes.includedPaths.includes(".env"));
+  assert.ok(!zstRes.includedPaths.includes("secrets/token.txt"));
+  assert.ok(!zstRes.includedPaths.includes("ignored-dir/junk.txt"));
+  assert.ok(!zstRes.includedPaths.includes("debug.log"));
+
+  const zstRaw = await readFile(zstOut);
+  const zstEntries = await unpackTar(zstdDecompressSync(zstRaw));
+  const appEntry = zstEntries.find((entry) => entry.header.name === "src/app.ts");
+  assert.ok(appEntry?.data);
+  assert.equal(new TextDecoder().decode(appEntry.data), "export const answer = 42;\n");
+
+  // Grok .tar.gz
+  const gzOut = join(outDir, "context.tar.gz");
+  const gzRes = await createContextArchive({
+    cwd: repoDir,
+    files: ["src/app.ts"],
+    format: "tar.gz",
+    maxBytes: 10 * 1024 * 1024,
+    outputPath: gzOut,
+  });
+  assert.equal(gzRes.fileCount, 1);
+  const gzEntries = await unpackTar(gunzipSync(await readFile(gzOut)));
+  assert.equal(gzEntries.length, 1);
+  assert.equal(gzEntries[0]?.header.name, "src/app.ts");
+
+  // Size ceiling error reports topDirectories and deletes oversized output.
+  await writeFile(join(repoDir, "src", "big.bin"), Buffer.alloc(64 * 1024, 0x5a));
+  await assert.rejects(
+    () => createContextArchive({
+      cwd: repoDir,
+      files: ["."],
+      format: "tar.gz",
+      maxBytes: 32,
+      outputPath: join(outDir, "too-big.tar.gz"),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof OracleArchiveTooLargeError);
+      assert.equal(error.code, "archive_too_large");
+      assert.ok(error.topDirectories.some((entry) => entry.path === "src"));
+      return true;
+    },
+  );
+
+  // Symlink escaping root must be rejected.
+  await symlink(join(outsideDir, "host-secret.txt"), join(repoDir, "escape-link.txt"));
+  await assert.rejects(
+    () => createContextArchive({
+      cwd: repoDir,
+      files: ["."],
+      format: "tar.gz",
+      maxBytes: 10 * 1024 * 1024,
+      outputPath: join(outDir, "escape.tar.gz"),
+    }),
+    /escapes project root/i,
+  );
+});
