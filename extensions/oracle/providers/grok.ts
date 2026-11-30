@@ -11,6 +11,7 @@ import {
   canonicalizeGrokUrl,
   captureArtifactsOrWarn,
   classifyPageReadiness,
+  detectUploadErrorText,
   isSendAccepted,
   isTurnComplete,
   sanitizeArtifactName,
@@ -171,30 +172,43 @@ async function uploadArchive(
 ): Promise<void> {
   const filename = basename(archivePath);
   await log(`Uploading archive ${filename} to Grok`);
+  const { alertCount: baselineAlertCount } = await session.evalJson<{ alertCount: number }>(
+    `(() => JSON.stringify({ alertCount: document.querySelectorAll('[role="alert"]').length }))()`,
+    { signal },
+  );
   await session.upload('input[type="file"]', archivePath, { signal, timeoutMs: GROK_UPLOAD_TIMEOUT_MS });
 
   await waitUntil<boolean>(
     async () => {
-      const ready = await session.evalJson<{ attached: boolean; uploading: boolean; error?: string }>(
-        `((name) => {
-          const removeBtn = Array.from(document.querySelectorAll('button[aria-label^="Remove "]')).find((btn) =>
+      const ready = await session.evalJson<{
+        attached: boolean;
+        uploading: boolean;
+        formText: string;
+        newAlerts: string[];
+      }>(
+        `((name, baseAlerts) => {
+          const form = document.querySelector("form") || document.body;
+          const removeBtn = Array.from(form.querySelectorAll('button[aria-label^="Remove "]')).find((btn) =>
             (btn.getAttribute("aria-label") || "").includes(name)
           );
-          const form = document.querySelector("form") || document.body;
-          const textHasFile = (form.textContent || "").includes(name);
+          const formText = (form.innerText || form.textContent || "");
+          const textHasFile = formText.includes(name);
           const uploading = Boolean(form.querySelector('[role="progressbar"], [aria-busy="true"]'));
-          const errText = Array.from(document.querySelectorAll('[role="alert"]'))
+          const newAlerts = Array.from(document.querySelectorAll('[role="alert"]'))
+            .slice(baseAlerts)
             .map((el) => (el.textContent || "").trim())
-            .find((t) => /unable to upload|too large|unsupported|failed/i.test(t));
+            .filter(Boolean);
           return JSON.stringify({
             attached: Boolean(removeBtn || textHasFile),
             uploading,
-            error: errText || undefined,
+            formText,
+            newAlerts,
           });
-        })(${JSON.stringify(filename)})`,
+        })(${JSON.stringify(filename)}, ${baselineAlertCount})`,
         { signal },
       );
-      if (ready.error) throw new Error(`Grok rejected archive upload: ${ready.error}`);
+      const uploadErr = detectUploadErrorText({ formText: ready.formText, newAlerts: ready.newAlerts });
+      if (uploadErr) throw new Error(`Grok rejected archive upload: ${uploadErr}`);
       return ready.attached && !ready.uploading ? true : undefined;
     },
     { timeoutMs: GROK_UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `Grok archive attachment (${filename})` },
@@ -410,8 +424,9 @@ export const grokDriver: ProviderDriver = {
     const auth = await waitUntil(
       async () => {
         const probe = await probeProviderAuthInPage(session, "grok", signal);
-        const page = await session.evalJson<{ bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
+        const page = await session.evalJson<{ url: string; bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
           `(() => JSON.stringify({
+            url: location.href,
             bodyText: (document.body?.innerText || "").slice(0, 2000),
             hasComposer: Boolean(document.querySelector('[aria-label="Message Grok"], form [contenteditable="true"], textarea')),
             hasModelButton: Boolean(document.querySelector('button[aria-label^="Model:"]')),
@@ -421,6 +436,7 @@ export const grokDriver: ProviderDriver = {
         const state = classifyPageReadiness({
           authenticated: probe.authenticated,
           authReason: probe.reason,
+          url: page.url,
           bodyText: page.bodyText,
           hasComposer: page.hasComposer,
           hasModelButton: page.hasModelButton,

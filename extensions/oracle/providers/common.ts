@@ -107,10 +107,13 @@ const CHALLENGE_RE =
   /verify you are human|just a moment\.\.\.|checking your browser|cloudflare|security check|human verification|complete the captcha/i;
 const OUTAGE_RE =
   /bad gateway|service unavailable|temporarily unavailable|\b50[234]\b|we're experiencing exceptionally high demand|at capacity|overloaded|too many requests|rate limit exceeded/i;
+const UPLOAD_ERROR_RE =
+  /unable to upload|could not upload|failed upload|upload failed|files\.oaiusercontent\.com|please ensure your network settings allow access to this site|too large|unsupported(?:\s+file)?|file\s+.*failed/i;
 
 export function classifyPageReadiness(info: {
   authenticated: boolean;
   authReason?: string;
+  url?: string;
   bodyText: string;
   hasComposer: boolean;
   hasModelButton: boolean;
@@ -118,9 +121,29 @@ export function classifyPageReadiness(info: {
   // Authenticated pages with rendered composer + model controls are live app views, never interstitials.
   if (info.authenticated && info.hasComposer && info.hasModelButton) return "ready";
   if (CHALLENGE_RE.test(info.bodyText)) return "challenge";
-  if (info.authReason === "login_required") return "login_required";
+  if (
+    info.authReason === "login_required" ||
+    (info.authReason === "redirected" && typeof info.url === "string" && /^https?:\/\//i.test(info.url.trim()))
+  ) {
+    return "login_required";
+  }
   if (OUTAGE_RE.test(info.bodyText)) return "outage";
   return "loading";
+}
+
+export function detectUploadErrorText(info: {
+  formText: string;
+  newAlerts: ReadonlyArray<string>;
+}): string | undefined {
+  for (const alert of info.newAlerts) {
+    const trimmed = alert.trim();
+    if (trimmed && UPLOAD_ERROR_RE.test(trimmed)) return trimmed;
+  }
+  for (const line of info.formText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed && UPLOAD_ERROR_RE.test(trimmed)) return trimmed;
+  }
+  return undefined;
 }
 
 export async function sha256File(filePath: string): Promise<{ bytes: number; sha256: string }> {

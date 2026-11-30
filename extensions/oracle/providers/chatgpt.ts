@@ -9,6 +9,7 @@ import {
   DEFAULT_UI_WAIT_MS,
   captureArtifactsOrWarn,
   classifyPageReadiness,
+  detectUploadErrorText,
   extractChatGptConversation,
   isSendAccepted,
   isTurnComplete,
@@ -252,30 +253,43 @@ async function uploadArchive(
   }
 
   await log(`Uploading archive ${filename} via ${inputSelector}`);
+  const { alertCount: baselineAlertCount } = await session.evalJson<{ alertCount: number }>(
+    `(() => JSON.stringify({ alertCount: document.querySelectorAll('[role="alert"]').length }))()`,
+    { signal },
+  );
   await session.upload(inputSelector, archivePath, { signal, timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS });
 
   await waitUntil<boolean>(
     async () => {
-      const ready = await session.evalJson<{ attached: boolean; uploading: boolean; error?: string }>(
-        `((name) => {
+      const ready = await session.evalJson<{
+        attached: boolean;
+        uploading: boolean;
+        formText: string;
+        newAlerts: string[];
+      }>(
+        `((name, baseAlerts) => {
           const form = document.querySelector("form") || document.body;
           const removeBtn = Array.from(form.querySelectorAll('button[aria-label^="Remove "]')).find((btn) =>
             (btn.getAttribute("aria-label") || "").includes(name)
           );
-          const textHasFile = (form.textContent || "").includes(name);
+          const formText = (form.innerText || form.textContent || "");
+          const textHasFile = formText.includes(name);
           const progress = Boolean(form.querySelector('[role="progressbar"], [aria-busy="true"]'));
-          const errText = Array.from(document.querySelectorAll('[role="alert"]'))
+          const newAlerts = Array.from(document.querySelectorAll('[role="alert"]'))
+            .slice(baseAlerts)
             .map((el) => (el.textContent || "").trim())
-            .find((t) => /unable to upload|too large|unsupported|failed/i.test(t));
+            .filter(Boolean);
           return JSON.stringify({
             attached: Boolean(removeBtn || textHasFile),
             uploading: progress,
-            error: errText || undefined,
+            formText,
+            newAlerts,
           });
-        })(${JSON.stringify(filename)})`,
+        })(${JSON.stringify(filename)}, ${baselineAlertCount})`,
         { signal },
       );
-      if (ready.error) throw new Error(`ChatGPT rejected archive upload: ${ready.error}`);
+      const uploadErr = detectUploadErrorText({ formText: ready.formText, newAlerts: ready.newAlerts });
+      if (uploadErr) throw new Error(`ChatGPT rejected archive upload: ${uploadErr}`);
       return ready.attached && !ready.uploading ? true : undefined;
     },
     { timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `ChatGPT archive attachment (${filename})` },
@@ -562,8 +576,9 @@ export const chatgptDriver: ProviderDriver = {
     const auth = await waitUntil(
       async () => {
         const probe = await probeProviderAuthInPage(session, "chatgpt", signal);
-        const page = await session.evalJson<{ bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
+        const page = await session.evalJson<{ url: string; bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
           `(() => JSON.stringify({
+            url: location.href,
             bodyText: (document.body?.innerText || "").slice(0, 2000),
             hasComposer: Boolean(document.querySelector('#prompt-textarea, [aria-label="Ask ChatGPT"], form [contenteditable="true"]')),
             hasModelButton: Boolean(document.querySelector('button[aria-label="Select ChatGPT model"]')),
@@ -573,6 +588,7 @@ export const chatgptDriver: ProviderDriver = {
         const state = classifyPageReadiness({
           authenticated: probe.authenticated,
           authReason: probe.reason,
+          url: page.url,
           bodyText: page.bodyText,
           hasComposer: page.hasComposer,
           hasModelButton: page.hasModelButton,

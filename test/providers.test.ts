@@ -12,6 +12,7 @@ import {
 import {
   canonicalizeGrokUrl,
   classifyPageReadiness,
+  detectUploadErrorText,
   extractChatGptConversation,
   isGrokStopLabel,
   isSendAccepted,
@@ -233,6 +234,29 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     classifyPageReadiness({ authenticated: false, authReason: "login_required", bodyText: "Log in", hasComposer: false, hasModelButton: false }),
     "login_required",
   );
+  // Off-origin HTTP(S) redirects (e.g. auth/SSO login pages) classify as login_required; about:blank stays loading.
+  assert.equal(
+    classifyPageReadiness({
+      authenticated: false,
+      authReason: "redirected",
+      url: "https://auth.openai.com/log-in",
+      bodyText: "Welcome back",
+      hasComposer: false,
+      hasModelButton: false,
+    }),
+    "login_required",
+  );
+  assert.equal(
+    classifyPageReadiness({
+      authenticated: false,
+      authReason: "redirected",
+      url: "about:blank",
+      bodyText: "",
+      hasComposer: false,
+      hasModelButton: false,
+    }),
+    "loading",
+  );
   assert.equal(
     classifyPageReadiness({ authenticated: false, bodyText: "Just a moment... Verify you are human", hasComposer: false, hasModelButton: false }),
     "challenge",
@@ -245,6 +269,24 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     classifyPageReadiness({ authenticated: true, bodyText: "Loading workspace...", hasComposer: false, hasModelButton: false }),
     "loading",
   );
+
+  // Upload error detection catches inline composer text and known oaiusercontent/network failures without stale alerts.
+  assert.match(
+    detectUploadErrorText({ formText: "context.tar.zst\nCould not upload context.tar.zst", newAlerts: [] }) ?? "",
+    /Could not upload/i,
+  );
+  assert.match(
+    detectUploadErrorText({
+      formText: "Failed upload: Please ensure your network settings allow access to this site (files.oaiusercontent.com)",
+      newAlerts: [],
+    }) ?? "",
+    /files\.oaiusercontent\.com/i,
+  );
+  assert.match(
+    detectUploadErrorText({ formText: "context.tar.zst", newAlerts: ["Unable to upload file"] }) ?? "",
+    /Unable to upload/i,
+  );
+  assert.equal(detectUploadErrorText({ formText: "context.tar.zst\nAsk anything", newAlerts: [] }), undefined);
 });
 
 test("ChatGPT and Grok drivers preserve completed response with warnings when artifact capture throws", async (t) => {
