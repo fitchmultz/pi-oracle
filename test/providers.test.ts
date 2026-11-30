@@ -7,6 +7,7 @@ import {
 } from "../extensions/oracle/providers/chatgpt.ts";
 import {
   canonicalizeGrokUrl,
+  classifyPageReadiness,
   extractChatGptConversation,
   isGrokStopLabel,
   isSendAccepted,
@@ -159,15 +160,27 @@ test("follow-up send acceptance, artifact-only completion, and Grok stop label m
     }),
     false,
   );
+  // Partial text accompanied by a response error banner must NEVER count as clean completion.
+  assert.equal(
+    isTurnComplete({
+      isGenerating: false,
+      hasNewTurn: true,
+      copyReady: true,
+      latestText: "partial answer before disconnect",
+      latestArtifactCount: 0,
+      errorBanner: "Something went wrong",
+    }),
+    false,
+  );
 
-  // Grok stop-button matcher covers current "Stop model response" label as well as "Stop" / "Stop generating".
+  // Shared Grok stop-button pattern covers current "Stop model response" label as well as "Stop" / "Stop generating".
   assert.equal(isGrokStopLabel("Stop model response"), true);
   assert.equal(isGrokStopLabel("Stop generating"), true);
   assert.equal(isGrokStopLabel("Stop"), true);
   assert.equal(isGrokStopLabel("Copy response"), false);
 });
 
-test("ChatGPT slider verification rejects missing slider, missing ARIA bounds, and mismatched tier announcements", () => {
+test("ChatGPT slider verification rejects missing slider, unknown ranges, missing announcements, and mismatches", () => {
   assert.throws(
     () => verifyChatGptSliderBounds({ found: false, min: null, max: null, now: null }, "instant"),
     /not found/i,
@@ -177,10 +190,45 @@ test("ChatGPT slider verification rejects missing slider, missing ARIA bounds, a
     /missing ARIA numeric bounds/i,
   );
   assert.throws(
+    () => verifyChatGptSliderBounds({ found: true, min: 0, max: 2, now: 0, announcement: "Medium, 2 of 3" }, "instant"),
+    /unsupported.*0\.\.2/i,
+  );
+  assert.throws(
+    () => verifyChatGptSliderBounds({ found: true, min: 0, max: 5, now: 4, announcement: "Sol, 5 of 6" }, "pro"),
+    /unsupported.*0\.\.5/i,
+  );
+  assert.throws(
+    () => verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 4 }, "pro"),
+    /no accessible tier announcement/i,
+  );
+  assert.throws(
     () => verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 4, announcement: "Instant, 1 of 5" }, "pro"),
     /announcement mismatch/i,
   );
   assert.doesNotThrow(() =>
     verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 4, announcement: "Pro, 5 of 5" }, "pro"),
+  );
+});
+
+test("classifyPageReadiness distinguishes ready, login_required, challenge, outage, and loading", () => {
+  assert.equal(
+    classifyPageReadiness({ authenticated: true, bodyText: "Ask anything", hasComposer: true, hasModelButton: true }),
+    "ready",
+  );
+  assert.equal(
+    classifyPageReadiness({ authenticated: false, authReason: "login_required", bodyText: "Log in", hasComposer: false, hasModelButton: false }),
+    "login_required",
+  );
+  assert.equal(
+    classifyPageReadiness({ authenticated: false, bodyText: "Just a moment... Verify you are human", hasComposer: false, hasModelButton: false }),
+    "challenge",
+  );
+  assert.equal(
+    classifyPageReadiness({ authenticated: false, bodyText: "502 Bad Gateway", hasComposer: false, hasModelButton: false }),
+    "outage",
+  );
+  assert.equal(
+    classifyPageReadiness({ authenticated: true, bodyText: "Loading workspace...", hasComposer: false, hasModelButton: false }),
+    "loading",
   );
 });

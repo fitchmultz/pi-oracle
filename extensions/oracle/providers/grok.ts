@@ -6,8 +6,10 @@ import type { BrowserSession } from "../browser.ts";
 import type { GrokMode } from "../config.ts";
 import {
   DEFAULT_UI_WAIT_MS,
+  GROK_STOP_LABEL_PATTERN,
   GROK_UPLOAD_TIMEOUT_MS,
   canonicalizeGrokUrl,
+  classifyPageReadiness,
   isSendAccepted,
   isTurnComplete,
   sanitizeArtifactName,
@@ -261,14 +263,15 @@ async function readTurnSnapshot(
   signal: AbortSignal,
 ): Promise<GrokTurnSnapshot> {
   return session.evalJson<GrokTurnSnapshot>(
-    `((baseCount) => {
+    `((baseCount, stopPattern) => {
+      const stopRe = new RegExp(stopPattern, "i");
       const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
         Boolean(el.querySelector('[data-testid="assistant-message"]'))
       );
       const stopBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
         if (btn.offsetParent === null) return false;
         const label = (btn.getAttribute("aria-label") || btn.textContent || "").trim();
-        return /^stop$/i.test(label) || /\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b/i.test(label);
+        return stopRe.test(label);
       });
 
       let latestText = "";
@@ -288,9 +291,19 @@ async function readTurnSnapshot(
         latestArtifactCount = latest.querySelectorAll('a[download], button[aria-label*="Download"]').length;
       }
 
-      const errorEl = Array.from(document.querySelectorAll('[role="alert"]'))
-        .map((el) => (el.textContent || "").trim())
-        .find((t) => /something went wrong|rate limit|try again|error/i.test(t));
+      let turnErrorBanner = "";
+      if (responses.length > baseCount) {
+        const latest = responses[responses.length - 1];
+        turnErrorBanner =
+          Array.from(latest.querySelectorAll('[role="alert"]'))
+            .map((el) => (el.textContent || "").trim())
+            .find((t) => /something went wrong|rate limit|try again|error/i.test(t)) || "";
+      }
+      const errorEl =
+        turnErrorBanner ||
+        Array.from(document.querySelectorAll('[role="alert"]'))
+          .map((el) => (el.textContent || "").trim())
+          .find((t) => /something went wrong|rate limit|try again|error/i.test(t));
 
       return JSON.stringify({
         url: location.href,
@@ -301,7 +314,7 @@ async function readTurnSnapshot(
         latestArtifactCount,
         errorBanner: errorEl || undefined,
       });
-    })(${baselineResponses})`,
+    })(${baselineResponses}, ${JSON.stringify(GROK_STOP_LABEL_PATTERN)})`,
     { signal },
   );
 }
@@ -382,19 +395,45 @@ export const grokDriver: ProviderDriver = {
     await log(`Opening ${targetUrl}`);
     await session.open(targetUrl, { signal });
 
+    let retriedOutage = false;
     const auth = await waitUntil(
       async () => {
         const probe = await probeProviderAuthInPage(session, "grok", signal);
-        if (probe.authenticated) return probe;
-        if (probe.reason === "login_required") return probe;
+        const page = await session.evalJson<{ bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
+          `(() => JSON.stringify({
+            bodyText: (document.body?.innerText || "").slice(0, 2000),
+            hasComposer: Boolean(document.querySelector('[aria-label="Message Grok"], form [contenteditable="true"], textarea')),
+            hasModelButton: Boolean(document.querySelector('button[aria-label^="Model:"]')),
+          }))()`,
+          { signal },
+        );
+        const state = classifyPageReadiness({
+          authenticated: probe.authenticated,
+          authReason: probe.reason,
+          bodyText: page.bodyText,
+          hasComposer: page.hasComposer,
+          hasModelButton: page.hasModelButton,
+        });
+        if (state === "ready") return probe;
+        if (state === "login_required") {
+          throw new Error("Grok session is not signed in. Run /oracle-auth grok and retry.");
+        }
+        if (state === "challenge") {
+          throw new Error("Grok presented a human verification/Cloudflare challenge. Run /oracle-auth grok to refresh the session.");
+        }
+        if (state === "outage") {
+          if (!retriedOutage) {
+            retriedOutage = true;
+            await log("Detected transient Grok outage/rate-limit page; reloading once.");
+            await session.open(targetUrl, { signal });
+            return undefined;
+          }
+          throw new Error("Grok page reported a transient outage or rate limit after reload.");
+        }
         return undefined;
       },
       { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 1_000, signal, description: "Grok session readiness" },
     );
-
-    if (!auth.authenticated) {
-      throw new Error("Grok session is not signed in. Run /oracle-auth grok and retry.");
-    }
     await log(`Verified Grok auth (${auth.accountHint ?? "signed in"}).`);
 
     const baseline = await readBaseline(session, signal);
@@ -446,7 +485,7 @@ export const grokDriver: ProviderDriver = {
           await onConversation(conv);
         }
 
-        if (snap.errorBanner && !snap.latestText && snap.latestArtifactCount === 0 && !snap.isGenerating) {
+        if (snap.errorBanner && !snap.isGenerating) {
           throw new Error(`Grok error: ${snap.errorBanner}`);
         }
 
@@ -456,6 +495,7 @@ export const grokDriver: ProviderDriver = {
           copyReady: snap.latestCopyReady,
           latestText: snap.latestText,
           latestArtifactCount: snap.latestArtifactCount,
+          errorBanner: snap.errorBanner,
         });
         const signature = `${snap.latestText}\0${snap.latestArtifactCount}`;
 

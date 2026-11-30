@@ -81,18 +81,44 @@ export function isTurnComplete(args: {
   copyReady: boolean;
   latestText: string;
   latestArtifactCount: number;
+  errorBanner?: string;
 }): boolean {
   return (
     !args.isGenerating &&
+    !args.errorBanner &&
     args.hasNewTurn &&
     args.copyReady &&
     (args.latestText.length > 0 || args.latestArtifactCount > 0)
   );
 }
 
+/** Single source of truth for Grok's stop-button matcher (used by both grok.ts page eval and unit tests). */
+export const GROK_STOP_LABEL_PATTERN = "^stop$|\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b";
+const GROK_STOP_LABEL_RE = new RegExp(GROK_STOP_LABEL_PATTERN, "i");
+
 export function isGrokStopLabel(label: string): boolean {
-  const trimmed = label.trim();
-  return /^stop$/i.test(trimmed) || /\bstop\s+(?:model\s+response|generating|response|streaming)\b/i.test(trimmed);
+  return GROK_STOP_LABEL_RE.test(label.trim());
+}
+
+export type PageReadinessState = "ready" | "login_required" | "challenge" | "outage" | "loading";
+
+const CHALLENGE_RE =
+  /verify you are human|just a moment\.\.\.|checking your browser|cloudflare|security check|human verification|complete the captcha/i;
+const OUTAGE_RE =
+  /bad gateway|service unavailable|temporarily unavailable|\b50[234]\b|we're experiencing exceptionally high demand|at capacity|overloaded|too many requests|rate limit exceeded/i;
+
+export function classifyPageReadiness(info: {
+  authenticated: boolean;
+  authReason?: string;
+  bodyText: string;
+  hasComposer: boolean;
+  hasModelButton: boolean;
+}): PageReadinessState {
+  if (CHALLENGE_RE.test(info.bodyText)) return "challenge";
+  if (info.authReason === "login_required") return "login_required";
+  if (info.authenticated && info.hasComposer && info.hasModelButton) return "ready";
+  if (OUTAGE_RE.test(info.bodyText)) return "outage";
+  return "loading";
 }
 
 export async function sha256File(filePath: string): Promise<{ bytes: number; sha256: string }> {

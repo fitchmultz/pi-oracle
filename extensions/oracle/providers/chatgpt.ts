@@ -7,6 +7,7 @@ import type { ChatGptTier } from "../config.ts";
 import {
   CHATGPT_UPLOAD_TIMEOUT_MS,
   DEFAULT_UI_WAIT_MS,
+  classifyPageReadiness,
   extractChatGptConversation,
   isSendAccepted,
   isTurnComplete,
@@ -53,6 +54,12 @@ export function verifyChatGptSliderBounds(state: ChatGptSliderState, tier: ChatG
   if (state.min === null || state.max === null || state.now === null || !Number.isFinite(state.min) || !Number.isFinite(state.max) || !Number.isFinite(state.now)) {
     throw new Error(`ChatGPT model power slider reported missing ARIA numeric bounds while selecting tier "${tier}".`);
   }
+  // Reject unknown picker variants (e.g. 3-tier 0..2 or 6-tier 0..5) instead of guessing step numbers.
+  if (state.min !== 0 || state.max !== 4) {
+    throw new Error(
+      `Unsupported ChatGPT power slider range ${state.min}..${state.max} (expected 0..4 for 5-tier picker while selecting "${tier}").`,
+    );
+  }
   const targetStep = CHATGPT_TIER_STEP[tier];
   if (targetStep < state.min || targetStep > state.max) {
     throw new Error(
@@ -68,9 +75,13 @@ export function verifyChatGptSliderSelected(state: ChatGptSliderState, tier: Cha
   if (bounds.now !== targetStep) {
     throw new Error(`Failed to select ChatGPT tier "${tier}": slider stayed at step ${bounds.now} (expected ${targetStep}).`);
   }
-  if (state.announcement && !CHATGPT_TIER_ANNOUNCEMENT_RE[tier].test(state.announcement)) {
+  const announcement = state.announcement?.trim() ?? "";
+  if (!announcement) {
+    throw new Error(`ChatGPT tier "${tier}" at step ${targetStep} had no accessible tier announcement.`);
+  }
+  if (!CHATGPT_TIER_ANNOUNCEMENT_RE[tier].test(announcement)) {
     throw new Error(
-      `ChatGPT tier "${tier}" announcement mismatch at step ${targetStep}: got "${state.announcement}".`,
+      `ChatGPT tier "${tier}" announcement mismatch at step ${targetStep}: got "${announcement}".`,
     );
   }
 }
@@ -112,14 +123,21 @@ const READ_SLIDER_STATE_JS = `(() => {
     const num = Number(raw);
     return Number.isFinite(num) ? num : null;
   };
-  const valueText = (slider.getAttribute("aria-valuetext") || "").trim();
-  const describedBy = (slider.getAttribute("aria-describedby") || "")
-    .split(/\\s+/)
-    .filter(Boolean)
-    .map((id) => (document.getElementById(id)?.textContent || "").trim())
-    .filter(Boolean)
-    .join(" ");
-  const announcement = [valueText, describedBy].filter(Boolean).join(" ").trim() || undefined;
+  const readDescribedBy = (el) =>
+    (el?.getAttribute("aria-describedby") || "")
+      .split(/\\s+/)
+      .filter(Boolean)
+      .map((id) => (document.getElementById(id)?.textContent || "").trim())
+      .filter(Boolean)
+      .join(" ");
+  const menuItem = slider.closest('[role="menuitem"]') || document.querySelector('[data-radix-popper-content-wrapper] [role="menuitem"][aria-label="Power"]');
+  const parts = [
+    (slider.getAttribute("aria-valuetext") || "").trim(),
+    readDescribedBy(slider),
+    readDescribedBy(menuItem),
+    (menuItem?.textContent || "").trim(),
+  ].filter(Boolean);
+  const announcement = parts.join(" ").trim() || undefined;
   return JSON.stringify({
     found: true,
     min: parseAttr("aria-valuemin"),
@@ -340,6 +358,7 @@ async function readTurnSnapshot(
 
       let latestText = "";
       let latestArtifactCount = 0;
+      let turnErrorBanner = "";
       if (headings.length > baseHeadings) {
         const lastHeading = headings[headings.length - 1];
         const turnRoot = lastHeading.closest("article") || lastHeading.parentElement;
@@ -352,13 +371,24 @@ async function readTurnSnapshot(
           latestText = (md instanceof HTMLElement ? md.innerText : md.textContent || "").trim();
         }
         if (turnRoot) {
-          latestArtifactCount = turnRoot.querySelectorAll('button[aria-label^="Open preview of "]').length;
+          const artifactNodes = new Set(
+            turnRoot.querySelectorAll(
+              'button[aria-label^="Open preview of "], a[download], button[aria-label*="Download" i], a[aria-label*="Download" i]',
+            ),
+          );
+          latestArtifactCount = artifactNodes.size;
+          const turnErr = Array.from(turnRoot.querySelectorAll('[role="alert"], .text-token-text-error'))
+            .map((el) => (el.textContent || "").trim())
+            .find((t) => /something went wrong|reached your|network error|try again|error generating|regenerate/i.test(t));
+          if (turnErr) turnErrorBanner = turnErr;
         }
       }
 
-      const errorEl = Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
-        .map((el) => (el.textContent || "").trim())
-        .find((t) => /something went wrong|reached your|network error|try again/i.test(t));
+      const errorEl =
+        turnErrorBanner ||
+        Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
+          .map((el) => (el.textContent || "").trim())
+          .find((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t));
 
       return JSON.stringify({
         url: location.href,
@@ -382,7 +412,7 @@ async function downloadArtifacts(
   log: (line: string) => Promise<void>,
 ): Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }> {
   // Scope artifact discovery strictly to the latest assistant turn so user-turn upload cards are excluded.
-  const candidates = await session.evalJson<Array<{ index: number; rawName: string }>>(
+  const candidates = await session.evalJson<Array<{ index: number; rawName: string; kind: "preview" | "direct" }>>(
     `((baseHeadings) => {
       const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')).filter((el) =>
         /^ChatGPT said:/i.test((el.textContent || "").trim())
@@ -391,16 +421,37 @@ async function downloadArtifacts(
       const lastHeading = headings[headings.length - 1];
       const turnRoot = lastHeading.closest("article") || lastHeading.parentElement;
       if (!turnRoot) return JSON.stringify([]);
-      const btns = Array.from(turnRoot.querySelectorAll('button[aria-label^="Open preview of "]'));
-      return JSON.stringify(
-        btns.map((btn, idx) => {
-          btn.setAttribute("data-oracle-preview-idx", String(idx));
-          return {
-            index: idx,
-            rawName: (btn.getAttribute("aria-label") || "").replace(/^Open preview of\\s+/i, "").trim(),
-          };
-        })
+      const seen = new Set();
+      const items = [];
+      const previews = Array.from(turnRoot.querySelectorAll('button[aria-label^="Open preview of "]'));
+      for (const btn of previews) {
+        const idx = items.length;
+        btn.setAttribute("data-oracle-preview-idx", String(idx));
+        const wrapper = btn.closest("div") || btn.parentElement;
+        const siblingDl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
+        if (siblingDl) seen.add(siblingDl);
+        seen.add(btn);
+        items.push({
+          index: idx,
+          kind: "preview",
+          rawName: (btn.getAttribute("aria-label") || "").replace(/^Open preview of\\s+/i, "").trim(),
+        });
+      }
+      const directControls = Array.from(
+        turnRoot.querySelectorAll('a[download], button[aria-label*="Download" i], a[aria-label*="Download" i]'),
       );
+      for (const el of directControls) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        const idx = items.length;
+        el.setAttribute("data-oracle-dl-idx", String(idx));
+        const rawName =
+          el.getAttribute("download") ||
+          (el.getAttribute("aria-label") || "").replace(/^Download\\s*(file)?\\s*/i, "").trim() ||
+          (el.textContent || "").trim();
+        items.push({ index: idx, kind: "direct", rawName });
+      }
+      return JSON.stringify(items);
     })(${baselineHeadings})`,
     { signal },
   );
@@ -419,44 +470,47 @@ async function downloadArtifacts(
     const destPath = join(artifactsDir, safeName);
 
     try {
-      // Tag the target preview button & reveal its sibling Download button so native agent-browser download clicks it cleanly.
-      const { selector: dlSelector } = await session.evalJson<{ selector: string }>(
-        `((idx) => {
-          const preview = document.querySelector('[data-oracle-preview-idx="' + idx + '"]');
-          if (!preview) return JSON.stringify({ selector: "" });
-          const wrapper = preview.closest("div") || preview.parentElement;
-          const dl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
-          if (dl) {
-            dl.setAttribute("data-oracle-dl-idx", String(idx));
-            return JSON.stringify({ selector: '[data-oracle-dl-idx="' + idx + '"]' });
-          }
-          return JSON.stringify({ selector: "" });
-        })(${candidate.index})`,
-        { signal },
-      );
-
-      await session.hover(`[data-oracle-preview-idx="${candidate.index}"]`, { signal }).catch(() => undefined);
-      if (!dlSelector) {
-        await waitForPageFn(
-          session,
-          `Boolean(document.querySelector('[data-oracle-preview-idx="${candidate.index}"]')?.closest("div")?.querySelector('button[aria-label="Download file"], a[download]'))`,
-          { signal },
-        ).catch(() => undefined);
-      }
-
-      const finalSelector =
-        dlSelector ||
-        (await session.evalJson<{ selector: string }>(
+      let finalSelector = candidate.kind === "direct" ? `[data-oracle-dl-idx="${candidate.index}"]` : "";
+      if (candidate.kind === "preview") {
+        // Tag the target preview button & reveal its sibling Download button so native agent-browser download clicks it cleanly.
+        const { selector: dlSelector } = await session.evalJson<{ selector: string }>(
           `((idx) => {
             const preview = document.querySelector('[data-oracle-preview-idx="' + idx + '"]');
-            const wrapper = preview?.closest("div") || preview?.parentElement;
+            if (!preview) return JSON.stringify({ selector: "" });
+            const wrapper = preview.closest("div") || preview.parentElement;
             const dl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
-            if (!dl) return JSON.stringify({ selector: "" });
-            dl.setAttribute("data-oracle-dl-idx", String(idx));
-            return JSON.stringify({ selector: '[data-oracle-dl-idx="' + idx + '"]' });
+            if (dl) {
+              dl.setAttribute("data-oracle-dl-idx", String(idx));
+              return JSON.stringify({ selector: '[data-oracle-dl-idx="' + idx + '"]' });
+            }
+            return JSON.stringify({ selector: "" });
           })(${candidate.index})`,
           { signal },
-        )).selector;
+        );
+
+        await session.hover(`[data-oracle-preview-idx="${candidate.index}"]`, { signal }).catch(() => undefined);
+        if (!dlSelector) {
+          await waitForPageFn(
+            session,
+            `Boolean(document.querySelector('[data-oracle-preview-idx="${candidate.index}"]')?.closest("div")?.querySelector('button[aria-label="Download file"], a[download]'))`,
+            { signal },
+          ).catch(() => undefined);
+        }
+
+        finalSelector =
+          dlSelector ||
+          (await session.evalJson<{ selector: string }>(
+            `((idx) => {
+              const preview = document.querySelector('[data-oracle-preview-idx="' + idx + '"]');
+              const wrapper = preview?.closest("div") || preview?.parentElement;
+              const dl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
+              if (!dl) return JSON.stringify({ selector: "" });
+              dl.setAttribute("data-oracle-dl-idx", String(idx));
+              return JSON.stringify({ selector: '[data-oracle-dl-idx="' + idx + '"]' });
+            })(${candidate.index})`,
+            { signal },
+          )).selector;
+      }
 
       if (!finalSelector) {
         warnings.push(`Could not locate download button for artifact "${safeName}".`);
@@ -493,19 +547,45 @@ export const chatgptDriver: ProviderDriver = {
     await log(`Opening ${targetUrl}`);
     await session.open(targetUrl, { signal });
 
+    let retriedOutage = false;
     const auth = await waitUntil(
       async () => {
         const probe = await probeProviderAuthInPage(session, "chatgpt", signal);
-        if (probe.authenticated) return probe;
-        if (probe.reason === "login_required") return probe;
+        const page = await session.evalJson<{ bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
+          `(() => JSON.stringify({
+            bodyText: (document.body?.innerText || "").slice(0, 2000),
+            hasComposer: Boolean(document.querySelector('#prompt-textarea, [aria-label="Ask ChatGPT"], form [contenteditable="true"]')),
+            hasModelButton: Boolean(document.querySelector('button[aria-label="Select ChatGPT model"]')),
+          }))()`,
+          { signal },
+        );
+        const state = classifyPageReadiness({
+          authenticated: probe.authenticated,
+          authReason: probe.reason,
+          bodyText: page.bodyText,
+          hasComposer: page.hasComposer,
+          hasModelButton: page.hasModelButton,
+        });
+        if (state === "ready") return probe;
+        if (state === "login_required") {
+          throw new Error("ChatGPT session is not signed in. Run /oracle-auth chatgpt and retry.");
+        }
+        if (state === "challenge") {
+          throw new Error("ChatGPT presented a human verification/Cloudflare challenge. Run /oracle-auth chatgpt to refresh the session.");
+        }
+        if (state === "outage") {
+          if (!retriedOutage) {
+            retriedOutage = true;
+            await log("Detected transient ChatGPT outage/rate-limit page; reloading once.");
+            await session.open(targetUrl, { signal });
+            return undefined;
+          }
+          throw new Error("ChatGPT page reported a transient outage or rate limit after reload.");
+        }
         return undefined;
       },
       { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 1_000, signal, description: "ChatGPT session readiness" },
     );
-
-    if (!auth.authenticated) {
-      throw new Error("ChatGPT session is not signed in. Run /oracle-auth chatgpt and retry.");
-    }
     await log(`Verified ChatGPT auth (${auth.accountHint ?? "signed in"}).`);
 
     const baseline = await readBaseline(session, signal);
@@ -558,7 +638,7 @@ export const chatgptDriver: ProviderDriver = {
           await onConversation(conv);
         }
 
-        if (snap.errorBanner && !snap.latestText && snap.latestArtifactCount === 0 && !snap.isGenerating) {
+        if (snap.errorBanner && !snap.isGenerating) {
           throw new Error(`ChatGPT error: ${snap.errorBanner}`);
         }
 
@@ -568,6 +648,7 @@ export const chatgptDriver: ProviderDriver = {
           copyReady: snap.copyCount > baseline.copyCount,
           latestText: snap.latestText,
           latestArtifactCount: snap.latestArtifactCount,
+          errorBanner: snap.errorBanner,
         });
         const signature = `${snap.latestText}\0${snap.latestArtifactCount}`;
 
