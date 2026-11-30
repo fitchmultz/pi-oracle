@@ -1,11 +1,18 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { ChatGptTier } from "../config.ts";
-import { extractChatGptConversation, sanitizeArtifactName, sha256File, waitUntil } from "./common.ts";
+import {
+  DEFAULT_UI_WAIT_MS,
+  UPLOAD_TIMEOUT_MS,
+  extractChatGptConversation,
+  sanitizeArtifactName,
+  sha256File,
+  waitForPageFn,
+  waitUntil,
+} from "./common.ts";
 import type { DownloadedArtifact, ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
 
 export const CHATGPT_TIER_STEP: Readonly<Record<ChatGptTier, number>> = Object.freeze({
@@ -66,42 +73,31 @@ async function selectChatGptTier(
   const targetStep = CHATGPT_TIER_STEP[tier];
   const modelBtnSelector = 'button[aria-label="Select ChatGPT model"]';
 
-  await waitUntil<boolean>(
-    async () => {
-      const ready = await session.evalJson<{ ready: boolean }>(
-        `(() => {
-          const btn = document.querySelector('button[aria-label="Select ChatGPT model"]');
-          return JSON.stringify({
-            ready: Boolean(btn instanceof HTMLButtonElement && !btn.disabled && btn.offsetParent !== null),
-          });
-        })()`,
-        { signal },
-      );
-      return ready.ready ? true : undefined;
-    },
-    { timeoutMs: 15_000, pollMs: 300, signal, description: "ChatGPT model selector button" },
+  await waitForPageFn(
+    session,
+    `(() => { const b = document.querySelector('button[aria-label="Select ChatGPT model"]'); return Boolean(b && !b.disabled && b.offsetParent !== null); })()`,
+    { signal },
   );
 
   await session.click(modelBtnSelector, { signal });
-  const sliderState = await waitUntil<ChatGptSliderState>(
-    async () => {
-      const state = await session.evalJson<ChatGptSliderState>(
-        `(() => {
-          const slider = document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]');
-          if (!slider) return JSON.stringify({ found: false, min: 0, max: 0, now: 0 });
-          return JSON.stringify({
-            found: true,
-            min: Number(slider.getAttribute("aria-valuemin") ?? "0"),
-            max: Number(slider.getAttribute("aria-valuemax") ?? "4"),
-            now: Number(slider.getAttribute("aria-valuenow") ?? "0"),
-            valueText: slider.getAttribute("aria-valuetext") || undefined,
-          });
-        })()`,
-        { signal },
-      );
-      return state.found ? state : undefined;
-    },
-    { timeoutMs: 12_000, pollMs: 300, signal, description: "ChatGPT model power slider" },
+  await waitForPageFn(
+    session,
+    `Boolean(document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]'))`,
+    { signal },
+  );
+  const sliderState = await session.evalJson<ChatGptSliderState>(
+    `(() => {
+      const slider = document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]');
+      if (!slider) return JSON.stringify({ found: false, min: 0, max: 0, now: 0 });
+      return JSON.stringify({
+        found: true,
+        min: Number(slider.getAttribute("aria-valuemin") ?? "0"),
+        max: Number(slider.getAttribute("aria-valuemax") ?? "4"),
+        now: Number(slider.getAttribute("aria-valuenow") ?? "0"),
+        valueText: slider.getAttribute("aria-valuetext") || undefined,
+      });
+    })()`,
+    { signal },
   );
 
   if (targetStep < sliderState.min || targetStep > sliderState.max) {
@@ -123,10 +119,16 @@ async function selectChatGptTier(
     );
 
     const key = targetStep > current ? "ArrowRight" : "ArrowLeft";
+    const delta = targetStep > current ? 1 : -1;
     const steps = Math.abs(targetStep - current);
     for (let i = 0; i < steps; i += 1) {
+      const expected = current + delta * (i + 1);
       await session.press(key, { signal });
-      await sleep(120, undefined, { signal });
+      await waitForPageFn(
+        session,
+        `Number(document.querySelector('[data-radix-popper-content-wrapper] [role="slider"], [role="slider"]')?.getAttribute("aria-valuenow")) === ${expected}`,
+        { signal },
+      ).catch(() => undefined);
     }
 
     const updated = await session.evalJson<ChatGptSliderState>(
@@ -147,7 +149,11 @@ async function selectChatGptTier(
   }
 
   await session.press("Escape", { signal }).catch(() => undefined);
-  await sleep(200, undefined, { signal });
+  await waitForPageFn(
+    session,
+    `!document.querySelector('[data-radix-popper-content-wrapper] [role="slider"]')`,
+    { signal },
+  ).catch(() => undefined);
 
   if (current !== targetStep) {
     throw new Error(`Failed to select ChatGPT tier "${tier}": slider stayed at step ${current} (expected ${targetStep}).`);
@@ -183,7 +189,7 @@ async function uploadArchive(
   }
 
   await log(`Uploading archive ${filename} via ${inputSelector}`);
-  await session.upload(inputSelector, archivePath, { signal, timeoutMs: 120_000 });
+  await session.upload(inputSelector, archivePath, { signal, timeoutMs: UPLOAD_TIMEOUT_MS });
 
   await waitUntil<boolean>(
     async () => {
@@ -209,7 +215,7 @@ async function uploadArchive(
       if (ready.error) throw new Error(`ChatGPT rejected archive upload: ${ready.error}`);
       return ready.attached && !ready.uploading ? true : undefined;
     },
-    { timeoutMs: 120_000, pollMs: 1_000, signal, description: `ChatGPT archive attachment (${filename})` },
+    { timeoutMs: UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `ChatGPT archive attachment (${filename})` },
   );
   await log(`Confirmed archive attached: ${filename}`);
 }
@@ -253,30 +259,25 @@ async function fillAndSendPrompt(
     await session.fill('#prompt-textarea', prompt, { signal });
   }
 
-  const sendSelector = await waitUntil<string>(
-    async () => {
-      const { selector: found } = await session.evalJson<{ selector: string }>(
-        `(() => {
-          const candidates = [
-            'button[data-testid="send-button"]',
-            'button[aria-label="Send prompt"]',
-            'button[aria-label="Send"]',
-            'form button[type="submit"]',
-          ];
-          for (const sel of candidates) {
-            const btn = document.querySelector(sel);
-            if (btn instanceof HTMLButtonElement && !btn.disabled && btn.offsetParent !== null) {
-              return JSON.stringify({ selector: sel });
-            }
-          }
-          return JSON.stringify({ selector: "" });
-        })()`,
-        { signal },
-      );
-      return found || undefined;
-    },
-    { timeoutMs: 30_000, pollMs: 500, signal, description: "enabled ChatGPT Send button" },
+  const sendCandidateExpr = `['button[data-testid="send-button"]','button[aria-label="Send prompt"]','button[aria-label="Send"]','form button[type="submit"]']`;
+  await waitForPageFn(
+    session,
+    `${sendCandidateExpr}.some((s) => { const b = document.querySelector(s); return Boolean(b && !b.disabled && b.offsetParent !== null); })`,
+    { signal },
   );
+  const { selector: sendSelector } = await session.evalJson<{ selector: string }>(
+    `(() => {
+      for (const sel of ${sendCandidateExpr}) {
+        const btn = document.querySelector(sel);
+        if (btn instanceof HTMLButtonElement && !btn.disabled && btn.offsetParent !== null) {
+          return JSON.stringify({ selector: sel });
+        }
+      }
+      return JSON.stringify({ selector: "" });
+    })()`,
+    { signal },
+  );
+  if (!sendSelector) throw new Error("Could not locate enabled ChatGPT Send button.");
 
   await session.click(sendSelector, { signal });
 }
@@ -356,6 +357,7 @@ async function downloadArtifacts(
   const warnings: string[] = [];
 
   for (let i = 0; i < candidates.length; i += 1) {
+    signal.throwIfAborted();
     const candidate = candidates[i]!;
     const safeName = sanitizeArtifactName(candidate.rawName, i, usedNames);
     const destPath = join(artifactsDir, safeName);
@@ -380,7 +382,13 @@ async function downloadArtifacts(
       );
 
       await session.hover(`[data-oracle-preview-idx="${candidate.index}"]`, { signal }).catch(() => undefined);
-      await sleep(200, undefined, { signal });
+      if (!dlSelector) {
+        await waitForPageFn(
+          session,
+          `Boolean(document.querySelector('[data-oracle-preview-idx="${candidate.index}"]')?.closest("div")?.querySelector('button[aria-label="Download file"], a[download]'))`,
+          { signal },
+        ).catch(() => undefined);
+      }
 
       const finalSelector =
         dlSelector ||
@@ -401,7 +409,7 @@ async function downloadArtifacts(
         continue;
       }
 
-      await session.download(finalSelector, destPath, { signal, timeoutMs: 120_000 });
+      await session.download(finalSelector, destPath, { signal, timeoutMs: UPLOAD_TIMEOUT_MS });
       if (!existsSync(destPath)) {
         warnings.push(`Download command completed without writing "${safeName}".`);
         continue;
@@ -410,11 +418,13 @@ async function downloadArtifacts(
       artifacts.push({ name: safeName, path: destPath, bytes, sha256 });
       await log(`Downloaded artifact ${safeName} (${bytes} bytes).`);
     } catch (error) {
+      if (signal.aborted) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       warnings.push(`Failed to download artifact "${safeName}": ${msg}`);
     }
   }
 
+  signal.throwIfAborted();
   return { artifacts, warnings };
 }
 
@@ -436,7 +446,7 @@ export const chatgptDriver: ProviderDriver = {
         if (probe.reason === "login_required") return probe;
         return undefined;
       },
-      { timeoutMs: 30_000, pollMs: 1_000, signal, description: "ChatGPT session readiness" },
+      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 1_000, signal, description: "ChatGPT session readiness" },
     );
 
     if (!auth.authenticated) {
@@ -467,7 +477,7 @@ export const chatgptDriver: ProviderDriver = {
         }
         return undefined;
       },
-      { timeoutMs: 30_000, pollMs: 500, signal, description: "ChatGPT prompt submission acknowledgement" },
+      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 500, signal, description: "ChatGPT prompt submission acknowledgement" },
     );
     await onArchiveUploaded();
 
@@ -526,6 +536,7 @@ export const chatgptDriver: ProviderDriver = {
       artifacts = dl.artifacts;
       artifactWarnings = dl.warnings;
     }
+    signal.throwIfAborted();
 
     return {
       responseText: finalSnap.latestText,

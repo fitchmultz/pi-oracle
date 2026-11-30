@@ -5,6 +5,7 @@ import {
   canonicalizeGrokUrl,
   extractChatGptConversation,
   sanitizeArtifactName,
+  waitUntil,
 } from "../extensions/oracle/providers/common.ts";
 import { GROK_MODE_LABEL } from "../extensions/oracle/providers/grok.ts";
 
@@ -53,4 +54,36 @@ test("ChatGPT slider step table and Grok mode labels cover all supported options
     build: "Build",
     heavy: "Heavy",
   });
+});
+
+test("waitUntil retries transient navigation errors and fails fast on non-transient errors", async () => {
+  let transientCalls = 0;
+  const recovered = await waitUntil(
+    async () => {
+      transientCalls += 1;
+      if (transientCalls < 3) {
+        throw new Error("Execution context was destroyed, most likely because of a navigation");
+      }
+      return "ok";
+    },
+    { timeoutMs: 2_000, pollMs: 10, description: "transient recovery" },
+  );
+  assert.equal(recovered, "ok");
+  assert.equal(transientCalls, 3);
+
+  let fatalCalls = 0;
+  const started = Date.now();
+  await assert.rejects(
+    () =>
+      waitUntil(
+        async () => {
+          fatalCalls += 1;
+          throw new Error("ChatGPT rejected archive upload: file too large");
+        },
+        { timeoutMs: 10_000, pollMs: 200, description: "fatal rejection" },
+      ),
+    /ChatGPT rejected archive upload/,
+  );
+  assert.equal(fatalCalls, 1);
+  assert.ok(Date.now() - started < 1_000, "non-transient error must fail fast without waiting for timeout");
 });

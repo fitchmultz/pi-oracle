@@ -1,11 +1,18 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { GrokMode } from "../config.ts";
-import { canonicalizeGrokUrl, sanitizeArtifactName, sha256File, waitUntil } from "./common.ts";
+import {
+  DEFAULT_UI_WAIT_MS,
+  UPLOAD_TIMEOUT_MS,
+  canonicalizeGrokUrl,
+  sanitizeArtifactName,
+  sha256File,
+  waitForPageFn,
+  waitUntil,
+} from "./common.ts";
 import type { DownloadedArtifact, ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
 
 export const GROK_MODE_LABEL: Readonly<Record<GrokMode, string>> = Object.freeze({
@@ -71,15 +78,10 @@ async function selectGrokMode(
   }
 
   await session.click('button[aria-label^="Model:"]', { signal });
-  await waitUntil<boolean>(
-    async () => {
-      const count = await session.evalJson<number>(
-        `document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"]').length`,
-        { signal },
-      );
-      return count > 0 ? true : undefined;
-    },
-    { timeoutMs: 10_000, pollMs: 250, signal, description: "Grok model menu" },
+  await waitForPageFn(
+    session,
+    `document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"]').length > 0`,
+    { signal },
   );
 
   const clicked = await session.evalJson<{ found: boolean; available: string[] }>(
@@ -107,7 +109,17 @@ async function selectGrokMode(
     );
   }
 
-  await sleep(400, undefined, { signal });
+  await waitForPageFn(
+    session,
+    `((target) => {
+      const label = document.querySelector('button[aria-label^="Model:"]')?.getAttribute("aria-label") || "";
+      const dialog = Array.from(document.querySelectorAll('[role="dialog"]')).map((e) => e.textContent || "").join(" ");
+      return location.hash.includes("subscribe") ||
+        /upgrade to supergrok|supergrok heavy|subscribe to/i.test(dialog) ||
+        new RegExp("^Model:\\\\s*" + target + "\\\\b", "i").test(label);
+    })(${JSON.stringify(targetLabel)})`,
+    { signal },
+  ).catch(() => undefined);
 
   // Detect subscription/paywall redirect (e.g. Heavy on non-SuperGrok-Heavy accounts redirects to #subscribe).
   const postState = await session.evalJson<{ url: string; modelLabel: string; paywall: boolean }>(
@@ -151,7 +163,7 @@ async function uploadArchive(
 ): Promise<void> {
   const filename = basename(archivePath);
   await log(`Uploading archive ${filename} to Grok`);
-  await session.upload('input[type="file"]', archivePath, { signal, timeoutMs: 120_000 });
+  await session.upload('input[type="file"]', archivePath, { signal, timeoutMs: UPLOAD_TIMEOUT_MS });
 
   await waitUntil<boolean>(
     async () => {
@@ -177,7 +189,7 @@ async function uploadArchive(
       if (ready.error) throw new Error(`Grok rejected archive upload: ${ready.error}`);
       return ready.attached && !ready.uploading ? true : undefined;
     },
-    { timeoutMs: 120_000, pollMs: 1_000, signal, description: `Grok archive attachment (${filename})` },
+    { timeoutMs: UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `Grok archive attachment (${filename})` },
   );
   await log(`Confirmed Grok archive attached: ${filename}`);
 }
@@ -220,29 +232,25 @@ async function fillAndSendPrompt(session: BrowserSession, prompt: string, signal
     await session.fill('[aria-label="Message Grok"]', prompt, { signal });
   }
 
-  const submitSelector = await waitUntil<string>(
-    async () => {
-      const { selector: sel } = await session.evalJson<{ selector: string }>(
-        `(() => {
-          const candidates = [
-            'form button[type="submit"]',
-            'button[aria-label="Submit"]',
-            'button[aria-label="Send"]',
-          ];
-          for (const candidate of candidates) {
-            const btn = document.querySelector(candidate);
-            if (btn instanceof HTMLButtonElement && !btn.disabled && btn.offsetParent !== null) {
-              return JSON.stringify({ selector: candidate });
-            }
-          }
-          return JSON.stringify({ selector: "" });
-        })()`,
-        { signal },
-      );
-      return sel || undefined;
-    },
-    { timeoutMs: 30_000, pollMs: 500, signal, description: "enabled Grok Submit button" },
+  const submitCandidateExpr = `['form button[type="submit"]','button[aria-label="Submit"]','button[aria-label="Send"]']`;
+  await waitForPageFn(
+    session,
+    `${submitCandidateExpr}.some((s) => { const b = document.querySelector(s); return Boolean(b && !b.disabled && b.offsetParent !== null); })`,
+    { signal },
   );
+  const { selector: submitSelector } = await session.evalJson<{ selector: string }>(
+    `(() => {
+      for (const candidate of ${submitCandidateExpr}) {
+        const btn = document.querySelector(candidate);
+        if (btn instanceof HTMLButtonElement && !btn.disabled && btn.offsetParent !== null) {
+          return JSON.stringify({ selector: candidate });
+        }
+      }
+      return JSON.stringify({ selector: "" });
+    })()`,
+    { signal },
+  );
+  if (!submitSelector) throw new Error("Could not locate enabled Grok Submit button.");
 
   await session.click(submitSelector, { signal });
 }
@@ -328,13 +336,14 @@ async function downloadArtifacts(
   const warnings: string[] = [];
 
   for (let i = 0; i < candidates.length; i += 1) {
+    signal.throwIfAborted();
     const candidate = candidates[i]!;
     const safeName = sanitizeArtifactName(candidate.rawName, i, usedNames);
     const destPath = join(artifactsDir, safeName);
     try {
       await session.download(`[data-oracle-grok-dl="${candidate.index}"]`, destPath, {
         signal,
-        timeoutMs: 120_000,
+        timeoutMs: UPLOAD_TIMEOUT_MS,
       });
       if (!existsSync(destPath)) {
         warnings.push(`Download command completed without writing "${safeName}".`);
@@ -344,11 +353,13 @@ async function downloadArtifacts(
       artifacts.push({ name: safeName, path: destPath, bytes, sha256 });
       await log(`Downloaded Grok artifact ${safeName} (${bytes} bytes).`);
     } catch (error) {
+      if (signal.aborted) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       warnings.push(`Failed to download Grok artifact "${safeName}": ${msg}`);
     }
   }
 
+  signal.throwIfAborted();
   return { artifacts, warnings };
 }
 
@@ -370,7 +381,7 @@ export const grokDriver: ProviderDriver = {
         if (probe.reason === "login_required") return probe;
         return undefined;
       },
-      { timeoutMs: 30_000, pollMs: 1_000, signal, description: "Grok session readiness" },
+      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 1_000, signal, description: "Grok session readiness" },
     );
 
     if (!auth.authenticated) {
@@ -400,7 +411,7 @@ export const grokDriver: ProviderDriver = {
         }
         return undefined;
       },
-      { timeoutMs: 30_000, pollMs: 500, signal, description: "Grok prompt submission acknowledgement" },
+      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 500, signal, description: "Grok prompt submission acknowledgement" },
     );
     await onArchiveUploaded();
 
@@ -459,6 +470,7 @@ export const grokDriver: ProviderDriver = {
       artifacts = dl.artifacts;
       artifactWarnings = dl.warnings;
     }
+    signal.throwIfAborted();
 
     return {
       responseText: finalSnap.latestText,

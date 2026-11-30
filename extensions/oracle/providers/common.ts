@@ -4,6 +4,12 @@ import { stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isTransientNavigationError } from "../auth.ts";
+import { runAgentBrowser, type BrowserSession } from "../browser.ts";
+
+/** Matches agent-browser's documented AGENT_BROWSER_DEFAULT_TIMEOUT (25s). */
+export const DEFAULT_UI_WAIT_MS = 25_000;
+/** Upload/download ceiling for archives up to 100 MB. */
+export const UPLOAD_TIMEOUT_MS = 120_000;
 
 export interface WaitUntilOptions {
   timeoutMs: number;
@@ -12,12 +18,28 @@ export interface WaitUntilOptions {
   description: string;
 }
 
+/** Delegates simple DOM/UI readiness waits directly to native `agent-browser wait --fn`. */
+export async function waitForPageFn(
+  session: BrowserSession,
+  expression: string,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<void> {
+  await runAgentBrowser(["--session", session.sessionName, "wait", "--fn", expression], {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? DEFAULT_UI_WAIT_MS,
+  });
+}
+
+/**
+ * Multi-phase wait for conditions that must survive cross-origin/route navigation,
+ * stream progress updates, or fail fast on explicit provider error banners.
+ * Retries only transient navigation/context errors; all other errors fail immediately.
+ */
 export async function waitUntil<T>(
   check: () => Promise<T | undefined>,
   options: WaitUntilOptions,
 ): Promise<T> {
   const deadline = Date.now() + options.timeoutMs;
-  let lastError: unknown;
 
   while (Date.now() < deadline) {
     if (options.signal?.aborted) {
@@ -31,14 +53,13 @@ export async function waitUntil<T>(
         throw new Error(`Aborted while waiting for ${options.description}`);
       }
       if (!isTransientNavigationError(error)) {
-        lastError = error;
+        throw error;
       }
     }
     await sleep(options.pollMs, undefined, { signal: options.signal });
   }
 
-  const suffix = lastError instanceof Error ? ` (last error: ${lastError.message})` : "";
-  throw new Error(`Timed out waiting for ${options.description} after ${Math.round(options.timeoutMs / 1000)}s${suffix}`);
+  throw new Error(`Timed out waiting for ${options.description} after ${Math.round(options.timeoutMs / 1000)}s`);
 }
 
 export async function sha256File(filePath: string): Promise<{ bytes: number; sha256: string }> {
