@@ -61,7 +61,7 @@ export function resolveWorkerScriptPath(
 export function parseChatGptConversationTarget(rawInput: string): { chatUrl: string; conversationId: string } | undefined {
   const trimmed = rawInput.trim();
   if (!trimmed) return undefined;
-  if (/^[A-Za-z0-9_-]{4,128}$/.test(trimmed)) {
+  if (/^[A-Za-z0-9_-]+$/.test(trimmed)) {
     return { conversationId: trimmed, chatUrl: `https://chatgpt.com/c/${trimmed}` };
   }
   let parsed: URL;
@@ -72,7 +72,7 @@ export function parseChatGptConversationTarget(rawInput: string): { chatUrl: str
   }
   if (parsed.protocol !== "https:") return undefined;
   if (!CHATGPT_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
-  const match = parsed.pathname.match(/^\/c\/([A-Za-z0-9_-]{4,128})\/?$/);
+  const match = parsed.pathname.match(/^\/c\/([A-Za-z0-9_-]+)\/?$/);
   if (!match) return undefined;
   const conversationId = match[1]!;
   return { conversationId, chatUrl: `https://chatgpt.com/c/${conversationId}` };
