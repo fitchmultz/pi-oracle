@@ -246,6 +246,13 @@ function formatStatusReport(cwd: string, jobs: OracleJob[], config: OracleConfig
   return lines.join("\n");
 }
 
+async function markTerminalJobRead(job: OracleJob, readerSessionId: string | undefined): Promise<void> {
+  // Only the submitting session's automatic wake turn should be suppressed.
+  if (readerSessionId && job.sessionId === readerSessionId) {
+    await claimJobNotification(getJobDir(job.id)).catch(() => undefined);
+  }
+}
+
 export default function oracleExtension(pi: ExtensionAPI): void {
   let watcher: JobWatcher | undefined;
   let activeCtx: ExtensionContext | undefined;
@@ -349,6 +356,20 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       const config = getConfig(ctx);
       let provider: OracleProvider;
       let followUpJob: OracleJob | undefined;
+
+      if (params.provider === "grok" && params.chatGptConversationId) {
+        const payload = {
+          ready: false,
+          blocker: "A ChatGPT conversation ID requires ChatGPT as the provider.",
+          nextStep: "Select ChatGPT or omit the conversation ID.",
+        };
+        return {
+          content: [{ type: "text", text: `${payload.blocker} ${payload.nextStep}` }],
+          details: payload,
+          structuredContent: payload,
+          isError: true,
+        };
+      }
 
       if (params.followUpJobId) {
         followUpJob = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
@@ -525,6 +546,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       let chatUrl: string | undefined;
       let conversationId: string | undefined;
 
+      if (params.provider === "grok" && params.chatGptConversationId) {
+        const err = { code: "provider_mismatch", message: "A ChatGPT conversation ID requires ChatGPT as the provider." };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
+
       if (params.followUpJobId) {
         const prior = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
         if (!prior) {
@@ -564,6 +590,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         conversationId = parsed.conversationId;
       } else {
         provider = normalizeProvider(params.provider, config.defaults.provider);
+      }
+
+      if (provider === "chatgpt" && params.mode !== undefined) {
+        const err = { code: "provider_mismatch", message: "Grok mode can only be used with the Grok provider. For ChatGPT, use tier." };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
 
       const spec = getProviderSpec(provider);
@@ -639,8 +670,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           archiveBytes = archive.bytes;
           archiveFileCount = archive.fileCount;
         } catch (error) {
+          await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
           if (signal?.aborted) {
-            await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
             return abortedResponse();
           }
           if (error instanceof OracleArchiveTooLargeError) {
@@ -681,31 +712,41 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         };
       }
 
-      const { job } = await createJobRecord({
-        id: jobId,
-        provider,
-        tier,
-        mode,
-        cwd: ctx.cwd,
-        sessionId: ctx.sessionManager.getSessionId(),
-        sessionFile: ctx.sessionManager.getSessionFile(),
-        prompt,
-        archivePath,
-        archiveSha256,
-        archiveBytes,
-        archiveFileCount,
-        followUpToJobId,
-        chatUrl,
-        conversationId,
-        config,
-      });
-
-      if (signal?.aborted) {
+      let job: OracleJob;
+      let spawned: Awaited<ReturnType<typeof spawnDetachedWorker>>;
+      try {
+        ({ job } = await createJobRecord({
+          id: jobId,
+          provider,
+          tier,
+          mode,
+          cwd: ctx.cwd,
+          sessionId: ctx.sessionManager.getSessionId(),
+          sessionFile: ctx.sessionManager.getSessionFile(),
+          prompt,
+          archivePath,
+          archiveSha256,
+          archiveBytes,
+          archiveFileCount,
+          followUpToJobId,
+          chatUrl,
+          conversationId,
+          config,
+        }));
+        if (signal?.aborted) {
+          await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+          return abortedResponse();
+        }
+        spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir);
+      } catch (error) {
         await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
-        return abortedResponse();
+        const err = {
+          code: "dispatch_failed",
+          message: `Could not dispatch Oracle worker: ${error instanceof Error ? error.message : String(error)}`,
+        };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
 
-      const spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir);
       watcher?.track(job.id);
 
       const payload = toJsonObject({
@@ -868,11 +909,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           structuredContent: payload,
         };
       }
-      // Suppress duplicate automatic wake turns once this session has explicitly read the terminal result.
-      const readerSessionId = ctx.sessionManager.getSessionId();
-      if (job.sessionId && readerSessionId && job.sessionId === readerSessionId) {
-        await claimJobNotification(getJobDir(job.id)).catch(() => undefined);
-      }
+      await markTerminalJobRead(job, ctx.sessionManager.getSessionId());
       if (job.status !== "complete") {
         const tail = readLogTail(job.workerLogPath);
         const payload = toJsonObject({ jobId: job.id, status: job.status, error: job.error, workerLogPath: job.workerLogPath });
@@ -954,6 +991,17 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     pi.sendMessage({ customType: "oracle-command-output", content: text, display: true }, { triggerTurn: false });
   };
 
+  const resolveCommandJob = (needle: string, cwd: string): OracleJob | undefined => {
+    try {
+      const found = resolveJobByIdOrPrefix(needle, { cwd });
+      if (!found) emitCommandOutput(`Oracle job not found: ${needle}`);
+      return found;
+    } catch (error) {
+      emitCommandOutput(error instanceof Error ? error.message : String(error));
+      return undefined;
+    }
+  };
+
   pi.registerCommand("oracle-auth", {
     description: "Authenticate ChatGPT or Grok in an isolated browser window (/oracle-auth [chatgpt|grok])",
     getArgumentCompletions: (prefix) => fuzzyMatchOptions(prefix, AUTH_COMPLETIONS),
@@ -991,11 +1039,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       const config = getConfig(ctx);
       const trimmed = args.trim();
       if (trimmed && trimmed !== "--all") {
-        const found = resolveJobByIdOrPrefix(trimmed, { cwd: ctx.cwd });
-        if (!found) {
-          emitCommandOutput(`Oracle job not found: ${trimmed}`);
-          return;
-        }
+        const found = resolveCommandJob(trimmed, ctx.cwd);
+        if (!found) return;
         const job = await reconcileDeadWorker(found);
         emitCommandOutput(formatJobSummaryLine(job));
         return;
@@ -1018,16 +1063,14 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         emitCommandOutput("Usage: /oracle-read <job-id>");
         return;
       }
-      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd });
-      if (!found) {
-        emitCommandOutput(`Oracle job not found: ${needle}`);
-        return;
-      }
+      const found = resolveCommandJob(needle, ctx.cwd);
+      if (!found) return;
       const job = await reconcileDeadWorker(found);
       if (!isTerminalStatus(job.status)) {
         emitCommandOutput(`Job ${job.id} (${modelLabel(job)}) is still ${job.status} (${job.phase}).`);
         return;
       }
+      await markTerminalJobRead(job, ctx.sessionManager.getSessionId());
       if (job.status !== "complete") {
         const tail = readLogTail(job.workerLogPath);
         emitCommandOutput(
@@ -1058,11 +1101,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         emitCommandOutput("Usage: /oracle-cancel <job-id>");
         return;
       }
-      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd });
-      if (!found) {
-        emitCommandOutput(`Oracle job not found: ${needle}`);
-        return;
-      }
+      const found = resolveCommandJob(needle, ctx.cwd);
+      if (!found) return;
       const current = await reconcileDeadWorker(found);
       if (isTerminalStatus(current.status)) {
         emitCommandOutput(`Oracle job ${current.id} is not cancellable (already ${current.status}).`);
@@ -1095,11 +1135,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return;
       }
 
-      const found = resolveJobByIdOrPrefix(needle, { cwd: ctx.cwd });
-      if (!found) {
-        emitCommandOutput(`Oracle job not found: ${needle}`);
-        return;
-      }
+      const found = resolveCommandJob(needle, ctx.cwd);
+      if (!found) return;
       const res = await cleanJobDir(found.id);
       emitCommandOutput(res.removed ? `Removed Oracle job ${found.id}.` : (res.reason ?? "Could not remove job."));
     },

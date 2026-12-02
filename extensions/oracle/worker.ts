@@ -1,6 +1,7 @@
-import { existsSync, realpathSync } from "node:fs";
-import { appendFile, readFile, rm, watch } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { on } from "node:events";
+import { existsSync, realpathSync, watch } from "node:fs";
+import { appendFile, readFile, rm } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
 import { BrowserSession } from "./browser.ts";
@@ -38,52 +39,71 @@ function isEarlierJob(a: OracleJob, b: OracleJob): boolean {
   return a.id.localeCompare(b.id) < 0;
 }
 
-function activeCompetitors(currentJob: OracleJob): { runningCount: number; sameConversationBusy: boolean } {
-  const all = listJobs({ includeAllProjects: true });
-  const currentConvKey = normalizeConversationKey(currentJob.chatUrl, currentJob.conversationId);
-  let occupiedSlots = 0;
-  let sameConversationBusy = false;
-
-  for (const other of all) {
-    if (other.id === currentJob.id) continue;
-    if (isTerminalStatus(other.status)) continue;
-    if (!isJobWorkerAlive(other)) continue;
-
-    const blocksCurrent = other.status === "running" || isEarlierJob(other, currentJob);
-    if (!blocksCurrent) continue;
-
-    occupiedSlots += 1;
-    const otherConvKey = normalizeConversationKey(other.chatUrl, other.conversationId);
-    if (currentConvKey && otherConvKey && other.provider === currentJob.provider && otherConvKey === currentConvKey) {
-      sameConversationBusy = true;
-    }
-  }
-
-  return { runningCount: occupiedSlots, sameConversationBusy };
+function conversationKey(job: OracleJob): string | undefined {
+  const id = normalizeConversationKey(job.chatUrl, job.conversationId);
+  return id ? `${job.provider}:${id}` : undefined;
 }
 
-async function waitForCapacitySlot(job: OracleJob, signal: AbortSignal): Promise<void> {
-  const hasSlot = () => {
-    const { runningCount, sameConversationBusy } = activeCompetitors(job);
-    return runningCount < job.browserConfig.maxConcurrentJobs && !sameConversationBusy;
-  };
-  if (hasSlot()) return;
+function hasCapacity(job: OracleJob): boolean {
+  const active = listJobs({ includeAllProjects: true }).filter((other) =>
+    other.id !== job.id && !isTerminalStatus(other.status) && isJobWorkerAlive(other),
+  );
+  const running = active.filter((other) => other.status === "running");
+  const busy = new Set(running.map(conversationKey).filter(Boolean));
+  let occupied = running.length;
+  const currentKey = conversationKey(job);
+  // Give earlier runnable jobs priority without reserving slots for blocked conversations.
+  for (const other of active.reverse()) {
+    if (other.status !== "queued" || !isEarlierJob(other, job)) continue;
+    if (occupied >= other.browserConfig.maxConcurrentJobs) continue;
+    const key = conversationKey(other);
+    if (key && busy.has(key)) continue;
+    if (key) busy.add(key);
+    occupied++;
+  }
+  return occupied < job.browserConfig.maxConcurrentJobs && (!currentKey || !busy.has(currentKey));
+}
 
+async function claimCapacitySlot(job: OracleJob, jobDir: string, signal: AbortSignal, start: () => Promise<void>): Promise<void> {
   const jobsRoot = getOracleJobsDir();
-  while (!signal.aborted && !hasSlot()) {
+  const lockPath = join(jobsRoot, "admission.lock");
+  const tryStart = async () => {
+    signal.throwIfAborted();
+    if (isJobCancelRequested(jobDir)) throw new Error("Cancelled before start.");
+    if (!hasCapacity(job)) return false;
+    const lock = await acquireExclusiveProcessLock(lockPath);
+    if (!lock) return false;
+    try {
+      // Every worker rechecks capacity and publishes "running" under the same lock.
+      if (!hasCapacity(job)) return false;
+      signal.throwIfAborted();
+      if (isJobCancelRequested(jobDir)) throw new Error("Cancelled before start.");
+      await start();
+      return true;
+    } finally {
+      await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    }
+  };
+  if (await tryStart()) return;
+
+  while (!signal.aborted) {
     // Re-check periodically in case a competing worker dies via SIGKILL without touching jobsRoot.
     const cycleSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    const watcher = watch(jobsRoot, { recursive: true });
+    const events = on(watcher, "change", { signal: cycleSignal, close: ["close"] });
     try {
-      const watcher = watch(jobsRoot, { recursive: true, signal: cycleSignal });
-      if (hasSlot()) return;
-      for await (const _event of watcher) {
-        if (signal.aborted || hasSlot()) return;
+      if (await tryStart()) return;
+      for await (const [, filename] of events) {
+        if (filename && !["job.json", "cancel", "admission.lock"].includes(basename(filename))) continue;
+        if (await tryStart()) return;
       }
     } catch (error) {
       if (signal.aborted) throw error;
       if ((error as NodeJS.ErrnoException)?.name !== "AbortError" && (error as NodeJS.ErrnoException)?.name !== "TimeoutError") {
         throw error;
       }
+    } finally {
+      watcher.close();
     }
   }
 }
@@ -163,17 +183,12 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
       throw new Error("Cancelled before start.");
     }
 
-    await waitForCapacitySlot(job, controller.signal);
-
-    if (controller.signal.aborted || isJobCancelRequested(jobDir)) {
-      throw new Error("Cancelled before start.");
-    }
-
-    await persist({
+    await claimCapacitySlot(job, jobDir, controller.signal, () => persist({
       status: "running",
       phase: "starting",
       startedAt: new Date().toISOString(),
-    });
+    }));
+    controller.signal.throwIfAborted();
 
     const prompt = await readFile(job.promptPath, "utf8");
     const driver = options.driver ?? (await loadProviderDriver(job.provider, process.env.PI_ORACLE_DRIVER_MODULE));
@@ -293,6 +308,13 @@ if (isDirectEntry) {
   if (!targetJobDir) {
     console.error("Usage: node worker.ts <job-dir>");
     process.exit(2);
+  }
+  if (process.argv[3] === "--wait-for-launch") {
+    const launched = await new Promise<boolean>((resolveLaunch) => {
+      process.once("message", (message) => resolveLaunch(message === "start"));
+      process.once("disconnect", () => resolveLaunch(false));
+    });
+    if (!launched) process.exit(1);
   }
   runWorkerJob(resolve(targetJobDir))
     .then((finalJob) => {

@@ -2,7 +2,9 @@ import { execFile } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
+const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
@@ -19,6 +21,16 @@ export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.e
     delete next[key];
   }
   return next;
+}
+
+function agentBrowserEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = scrubBrowserSubprocessEnv(baseEnv);
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("AGENT_BROWSER_")) delete env[key];
+  }
+  // An explicit config replaces the CLI's automatic home and project discovery.
+  env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+  return env;
 }
 
 export interface AgentBrowserCommand {
@@ -151,7 +163,7 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
-        env: scrubBrowserSubprocessEnv(options.env ?? process.env),
+        env: agentBrowserEnv(options.env ?? process.env),
       },
       (error, stdout, stderr) => {
         if (settled) return;

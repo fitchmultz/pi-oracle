@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,8 +16,13 @@ test("native Oracle dispatch handles user prompts and idle custom completions wi
   await mkdir(agentDir);
   await mkdir(jobsDir);
   const oldEnv = { ...process.env };
+  // The harness must override the caller's configured Oracle account data.
+  const outsideData = join(root, "inherited-data");
+  await mkdir(join(outsideData, "state"), { recursive: true });
+  await writeFile(join(outsideData, "state", "chatgpt.json"), '{"cookies":[{"name":"sid","value":"fixture"}]}');
+  process.env.PI_ORACLE_DATA_DIR = outsideData;
   Object.assign(process.env, { PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1",
-    PI_ORACLE_JOBS_DIR: jobsDir, PI_ORACLE_STATE_DIR: join(root, "state") });
+    PI_ORACLE_JOBS_DIR: jobsDir, PI_ORACLE_DATA_DIR: join(root, "oracle-data") });
   const fetch = globalThis.fetch;
   globalThis.fetch = async () => { throw new Error("Oracle status must not access the network"); };
   t.after(async () => {
@@ -78,6 +83,7 @@ test("native Oracle dispatch handles user prompts and idle custom completions wi
     assert.equal("prompt" in starts[1], false);
     assert.deepEqual(await readdir(jobsDir), [], "status must not submit a browser job");
     assert.deepEqual(errors, []);
+    assert.match(JSON.stringify(output[0].content), /chatgpt: not signed in/);
   } finally {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();

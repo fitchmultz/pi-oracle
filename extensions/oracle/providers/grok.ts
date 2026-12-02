@@ -7,6 +7,7 @@ import type { GrokMode } from "../config.ts";
 import {
   DEFAULT_UI_WAIT_MS,
   GROK_STOP_LABEL_PATTERN,
+  READ_TURN_MARKDOWN_JS,
   GROK_UPLOAD_TIMEOUT_MS,
   canonicalizeGrokUrl,
   captureArtifactsOrWarn,
@@ -301,10 +302,7 @@ async function readTurnSnapshot(
       if (responses.length > baseCount) {
         const latest = responses[responses.length - 1];
         const msg = latest.querySelector('[data-testid="assistant-message"]');
-        const md = msg?.querySelector(".response-content-markdown, .markdown, .prose") || msg;
-        if (md instanceof HTMLElement) {
-          latestText = (md.innerText || md.textContent || "").trim();
-        }
+        latestText = (${READ_TURN_MARKDOWN_JS})(msg, ".response-content-markdown, .markdown, .prose");
         latestCopyReady = Boolean(
           latest.querySelector('[data-testid="response-footer-actions"] button[aria-label="Copy response"]')
             || latest.querySelector('button[aria-label="Copy response"]')

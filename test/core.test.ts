@@ -145,6 +145,73 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.equal(parseEvalOutput("undefined"), undefined);
 });
 
+test("agent-browser ignores project config and ambient output formatting", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-browser-config-"));
+  const previousCwd = process.cwd();
+  t.after(async () => {
+    process.chdir(previousCwd);
+    await rm(root, { recursive: true, force: true });
+  });
+  process.chdir(root);
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("AGENT_BROWSER_")) delete env[key];
+  }
+  await t.test("ambient JSON", async () => {
+    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+      env: { ...env, AGENT_BROWSER_JSON: "1" },
+    });
+    assert.equal(res.stdout.trim(), "oracle-config-test");
+  });
+  await t.test("project JSON", async () => {
+    await writeFile("agent-browser.json", '{"json":true}');
+    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], { env });
+    assert.equal(res.stdout.trim(), "oracle-config-test");
+  });
+});
+
+test("archive applies nested Git ignores and does not follow a symlink back to the archive root", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-nested-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const nested = join(repo, "nested");
+  const ignoredCheckout = join(repo, "ignored-checkout");
+  await mkdir(nested, { recursive: true });
+  await mkdir(ignoredCheckout);
+  for (const cwd of [repo, nested, ignoredCheckout]) execFileSync("git", ["init", "-q"], { cwd });
+  await writeFile(join(repo, ".gitignore"), "ignored-checkout/\n");
+  await writeFile(join(ignoredCheckout, "ignored.txt"), "ignored by the outer checkout");
+  await symlink("ignored-checkout/ignored.txt", join(repo, "outer-ignored.txt"));
+  await writeFile(join(nested, ".gitignore"), "*.secret\n");
+  await writeFile(join(nested, "fixture.secret"), "ignored file");
+  await writeFile(join(nested, "index.js"), "included file");
+  await symlink(".", join(repo, "loop"));
+  const archive = await createContextArchive({
+    cwd: repo,
+    files: ["."],
+    format: "tar.gz",
+    maxBytes: 1024 * 1024,
+    outputPath: join(root, "archive.tar.gz"),
+  });
+  const entries = await unpackTar(gunzipSync(await readFile(archive.archivePath)));
+  const paths = entries.map(({ header }) => header.name);
+  await t.test("nested ignores", () => {
+    assert.ok(paths.includes("nested/index.js"));
+    assert.ok(!paths.includes("nested/fixture.secret"), paths.join(", "));
+  });
+  await t.test("root symlink", () => {
+    assert.ok(!paths.some((path) => path.startsWith("loop/")), paths.join(", "));
+  });
+  assert.ok(!paths.includes("outer-ignored.txt"), paths.join(", "));
+  await assert.rejects(() => createContextArchive({
+    cwd: repo,
+    files: ["ignored-checkout"],
+    format: "tar.gz",
+    maxBytes: 1024 * 1024,
+    outputPath: join(root, "ignored.tar.gz"),
+  }), /No archivable files/);
+});
+
 test("ensureChromeInstalled checks structured chrome.installed status rather than matching CDN pass lines", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-chrome-check-"));
   const stubBin = join(root, "fake-agent-browser.sh");
