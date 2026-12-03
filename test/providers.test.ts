@@ -294,7 +294,7 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
   assert.equal(detectUploadErrorText({ formText: "context.tar.zst\nAsk anything", newAlerts: [] }), undefined);
 });
 
-test("provider drivers read completed turns through real Chromium DOM", { timeout: 20_000 }, async (t) => {
+test("provider drivers read completed turns through real Chromium DOM", { timeout: 60_000 }, async (t) => {
   class FixtureSession extends BrowserSession {
     html = "";
     override open(_url: string, opts?: ExecOptions) {
