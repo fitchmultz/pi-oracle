@@ -330,7 +330,6 @@ async function runPiLoaderStatus({ prepared, agentDir, sessionDir, jobsDir, outD
       ...process.env,
       PI_CODING_AGENT_DIR: agentDir,
       PI_ORACLE_JOBS_DIR: jobsDir,
-      PI_TELEMETRY: process.env.PI_TELEMETRY ?? "0",
     },
     timeoutMs,
   });
@@ -360,7 +359,6 @@ async function runPiAgent({ prepared, agentDir, sessionDir, jobsDir, prompt, out
       ...process.env,
       PI_CODING_AGENT_DIR: agentDir,
       PI_ORACLE_JOBS_DIR: jobsDir,
-      PI_TELEMETRY: process.env.PI_TELEMETRY ?? "0",
     },
     timeoutMs,
     until: stopAfterJobArchive ? () => hasCreatedJobArchive(jobsDir) : undefined,

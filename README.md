@@ -14,7 +14,7 @@ ChatGPT and Grok web-oracle extension for [Pi](https://github.com/badlogic/pi-mo
 ## Requirements
 
 - Node.js `>=24.22.3` (Apple Silicon macOS or Linux)
-- Official Pi (`@earendil-works/pi-coding-agent`) or Fitch Pi (`fitchmultz/pi`)
+- Pi `1.8.0` or later (official Pi via `@earendil-works/pi-coding-agent`, or Fitch Pi via `fitchmultz/pi`)
 
 ## Install
 
