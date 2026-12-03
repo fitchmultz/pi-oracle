@@ -389,18 +389,16 @@ test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring ch
   await writeFile(
     trapScript,
     `#!/bin/sh
-exec ${JSON.stringify(process.execPath)} -e '
-  require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-  process.on("SIGTERM", () => {});
-  setInterval(() => {}, 1000);
-'
+trap '' TERM
+printf '%s\n' "$$" > ${JSON.stringify(pidFile)}
+while :; do sleep 1; done
 `,
   );
   await chmod(trapScript, 0o755);
   process.env.PI_ORACLE_AGENT_BROWSER_BIN = trapScript;
   resetAgentBrowserCommandCache();
 
-  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 250 }), /timed out/i);
+  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 800 }), /timed out/i);
   const childPid = Number((await readFile(pidFile, "utf8")).trim());
   assert.ok(childPid > 0);
   let alive = true;
