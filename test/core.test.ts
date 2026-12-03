@@ -12,6 +12,7 @@ import {
   isExcludedRelativePath,
 } from "../extensions/oracle/archive.ts";
 import {
+  agentBrowserEnv,
   ensureChromeInstalled,
   parseEvalOutput,
   resetAgentBrowserCommandCache,
@@ -166,6 +167,48 @@ test("agent-browser ignores project config and ambient output formatting", async
   await t.test("project JSON", async () => {
     await writeFile("agent-browser.json", '{"json":true}');
     const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], { env });
+    assert.equal(res.stdout.trim(), "oracle-config-test");
+  });
+  await t.test("preserves trusted user env and config while stripping output format keys", async () => {
+    const fakeHome = join(root, "home");
+    await mkdir(join(fakeHome, ".agent-browser"), { recursive: true });
+    await writeFile(
+      join(fakeHome, ".agent-browser", "config.json"),
+      JSON.stringify({
+        proxy: "http://proxy.internal:8080",
+        caCert: "/etc/ssl/corp-ca.pem",
+        json: true,
+        contentBoundaries: true,
+      }),
+    );
+    const isolated = agentBrowserEnv({
+      ...env,
+      HOME: fakeHome,
+      AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
+      AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+      AGENT_BROWSER_CDP: "http://127.0.0.1:9222",
+      AGENT_BROWSER_ENCRYPTION_KEY: "0".repeat(64),
+      AGENT_BROWSER_JSON: "1",
+      AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
+      AGENT_BROWSER_SESSION: "hijack",
+    });
+    assert.equal(isolated.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
+    assert.equal(isolated.AGENT_BROWSER_CA_CERT, "/etc/ssl/env-ca.pem");
+    assert.equal(isolated.AGENT_BROWSER_CDP, "http://127.0.0.1:9222");
+    assert.equal(isolated.AGENT_BROWSER_ENCRYPTION_KEY, "0".repeat(64));
+    assert.equal(isolated.AGENT_BROWSER_JSON, undefined);
+    assert.equal(isolated.AGENT_BROWSER_CONTENT_BOUNDARIES, undefined);
+    assert.equal(isolated.AGENT_BROWSER_SESSION, undefined);
+    assert.ok(isolated.AGENT_BROWSER_CONFIG);
+    const persisted = JSON.parse(await readFile(isolated.AGENT_BROWSER_CONFIG, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(persisted, {
+      proxy: "http://proxy.internal:8080",
+      caCert: "/etc/ssl/corp-ca.pem",
+    });
+    // Live CLI still emits plain text even though user config had json:true.
+    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+      env: { ...env, HOME: fakeHome },
+    });
     assert.equal(res.stdout.trim(), "oracle-config-test");
   });
 });

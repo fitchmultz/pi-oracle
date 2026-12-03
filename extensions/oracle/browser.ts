@@ -1,10 +1,13 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
+const SANITIZED_CONFIG_DIR = join(tmpdir(), "pi-oracle-agent-browser-config");
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
@@ -15,6 +18,61 @@ const SCRUBBED_BROWSER_ENV_KEYS = [
   "SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD",
 ] as const;
 
+// Only scrub output-format, boundary, session-routing, and action-policy keys that corrupt
+// Oracle's stdout parsing or conflict with Oracle's own isolated session arguments.
+// Trusted user configuration (proxy, CA certs, CDP/provider, encryption keys, executablePath, etc.)
+// is preserved.
+const SCRUBBED_AGENT_BROWSER_ENV_KEYS = [
+  "AGENT_BROWSER_CONFIG",
+  "AGENT_BROWSER_JSON",
+  "AGENT_BROWSER_ANNOTATE",
+  "AGENT_BROWSER_DEBUG",
+  "AGENT_BROWSER_CONTENT_BOUNDARIES",
+  "AGENT_BROWSER_MAX_OUTPUT",
+  "AGENT_BROWSER_HEADED",
+  "AGENT_BROWSER_COLOR_SCHEME",
+  "AGENT_BROWSER_HIDE_SCROLLBARS",
+  "AGENT_BROWSER_SESSION",
+  "AGENT_BROWSER_SESSION_NAME",
+  "AGENT_BROWSER_RESTORE",
+  "AGENT_BROWSER_RESTORE_SAVE",
+  "AGENT_BROWSER_AUTOSAVE_INTERVAL_MS",
+  "AGENT_BROWSER_RESTORE_CHECK_URL",
+  "AGENT_BROWSER_RESTORE_CHECK_TEXT",
+  "AGENT_BROWSER_RESTORE_CHECK_FN",
+  "AGENT_BROWSER_PROFILE",
+  "AGENT_BROWSER_STATE",
+  "AGENT_BROWSER_ALLOWED_DOMAINS",
+  "AGENT_BROWSER_ACTION_POLICY",
+  "AGENT_BROWSER_CONFIRM_ACTIONS",
+  "AGENT_BROWSER_CONFIRM_INTERACTIVE",
+] as const;
+
+const SCRUBBED_AGENT_BROWSER_CONFIG_KEYS = new Set([
+  "json",
+  "annotate",
+  "debug",
+  "contentBoundaries",
+  "maxOutput",
+  "headed",
+  "colorScheme",
+  "hideScrollbars",
+  "session",
+  "sessionName",
+  "restore",
+  "restoreSave",
+  "autosaveIntervalMs",
+  "restoreCheckUrl",
+  "restoreCheckText",
+  "restoreCheckFn",
+  "profile",
+  "state",
+  "allowedDomains",
+  "actionPolicy",
+  "confirmActions",
+  "confirmInteractive",
+]);
+
 export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = { ...baseEnv };
   for (const key of SCRUBBED_BROWSER_ENV_KEYS) {
@@ -23,13 +81,49 @@ export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.e
   return next;
 }
 
-function agentBrowserEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env = scrubBrowserSubprocessEnv(baseEnv);
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("AGENT_BROWSER_")) delete env[key];
+function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv): string {
+  const explicitPath = baseEnv.AGENT_BROWSER_CONFIG?.trim();
+  const home = baseEnv.HOME?.trim() || homedir();
+  const candidate = explicitPath || (home ? join(home, ".agent-browser", "config.json") : "");
+  if (!candidate || !existsSync(candidate)) {
+    return AGENT_BROWSER_CONFIG_PATH;
   }
-  // An explicit config replaces the CLI's automatic home and project discovery.
-  env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+  try {
+    const raw = readFileSync(candidate, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return AGENT_BROWSER_CONFIG_PATH;
+    }
+    const filtered: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key)) {
+        filtered[key] = value;
+      }
+    }
+    if (Object.keys(filtered).length === 0) {
+      return AGENT_BROWSER_CONFIG_PATH;
+    }
+    const serialized = `${JSON.stringify(filtered)}\n`;
+    const digest = createHash("sha256").update(serialized).digest("hex").slice(0, 16);
+    mkdirSync(SANITIZED_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    const target = join(SANITIZED_CONFIG_DIR, `config-${digest}.json`);
+    if (!existsSync(target)) {
+      writeFileSync(target, serialized, { mode: 0o600 });
+    }
+    return target;
+  } catch {
+    return AGENT_BROWSER_CONFIG_PATH;
+  }
+}
+
+export function agentBrowserEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = scrubBrowserSubprocessEnv(baseEnv);
+  for (const key of SCRUBBED_AGENT_BROWSER_ENV_KEYS) {
+    delete env[key];
+  }
+  // Pin an explicit config file so agent-browser never loads untrusted repo ./agent-browser.json,
+  // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
+  env.AGENT_BROWSER_CONFIG = resolveTrustedAgentBrowserConfigPath(baseEnv);
   return env;
 }
 
