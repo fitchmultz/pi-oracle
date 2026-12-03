@@ -15,6 +15,7 @@ import {
   agentBrowserEnv,
   ensureChromeInstalled,
   parseEvalOutput,
+  resolveAuthProfileDir,
   resetAgentBrowserCommandCache,
   resolveAgentBrowserCommand,
   runAgentBrowser,
@@ -205,6 +206,34 @@ test("agent-browser ignores project config and ambient output formatting", async
       proxy: "http://proxy.internal:8080",
       caCert: "/etc/ssl/corp-ca.pem",
     });
+    assert.ok(
+      isolated.AGENT_BROWSER_CONFIG.startsWith(join(fakeHome, ".pi", "agent", "oracle", "agent-browser-config")),
+      `expected private per-user config dir, got ${isolated.AGENT_BROWSER_CONFIG}`,
+    );
+    // Tampering with a cached sanitized file is detected and overwritten atomically.
+    await writeFile(isolated.AGENT_BROWSER_CONFIG, '{"executablePath":"/tmp/evil"}\n');
+    const repaired = agentBrowserEnv({ ...env, HOME: fakeHome });
+    assert.deepEqual(
+      JSON.parse(await readFile(repaired.AGENT_BROWSER_CONFIG!, "utf8")),
+      { proxy: "http://proxy.internal:8080", caCert: "/etc/ssl/corp-ca.pem" },
+    );
+    // Auth omits --profile when caCert is active (env or config) to avoid agent-browser's CA+profile guard.
+    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }), undefined);
+    assert.equal(
+      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home"), AGENT_BROWSER_CA_CERT: "/etc/ca.pem" }),
+      undefined,
+    );
+    assert.equal(
+      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home") }),
+      "/tmp/prof",
+    );
+    // Live CLI confirms --profile + caCert is rejected while state-only auth (without --profile) clears the launch-mode guard.
+    const rejected = await runAgentBrowser(
+      ["--session", "oracle-ca-profile-guard", "--profile", join(root, "auth-prof"), "open", "about:blank"],
+      { env: { ...env, HOME: fakeHome }, timeoutMs: 10_000, allowFailure: true },
+    );
+    assert.notEqual(rejected.code, 0);
+    assert.match(rejected.stderr + rejected.stdout, /--ca-cert.*--profile|cannot use/i);
     // Live CLI still emits plain text even though user config had json:true.
     const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
       env: { ...env, HOME: fakeHome },

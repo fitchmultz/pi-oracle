@@ -1,13 +1,22 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
-const SANITIZED_CONFIG_DIR = join(tmpdir(), "pi-oracle-agent-browser-config");
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
@@ -81,18 +90,17 @@ export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.e
   return next;
 }
 
-function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv): string {
+function readTrustedAgentBrowserConfig(baseEnv: NodeJS.ProcessEnv): Record<string, unknown> | undefined {
   const explicitPath = baseEnv.AGENT_BROWSER_CONFIG?.trim();
   const home = baseEnv.HOME?.trim() || homedir();
   const candidate = explicitPath || (home ? join(home, ".agent-browser", "config.json") : "");
   if (!candidate || !existsSync(candidate)) {
-    return AGENT_BROWSER_CONFIG_PATH;
+    return undefined;
   }
   try {
-    const raw = readFileSync(candidate, "utf8");
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(readFileSync(candidate, "utf8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return AGENT_BROWSER_CONFIG_PATH;
+      return undefined;
     }
     const filtered: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
@@ -100,15 +108,83 @@ function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv): strin
         filtered[key] = value;
       }
     }
-    if (Object.keys(filtered).length === 0) {
-      return AGENT_BROWSER_CONFIG_PATH;
-    }
+    return Object.keys(filtered).length > 0 ? filtered : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
+  const dataOverride = baseEnv.PI_ORACLE_DATA_DIR?.trim();
+  if (dataOverride) {
+    return join(resolve(dataOverride), "agent-browser-config");
+  }
+  const home = baseEnv.HOME?.trim() || homedir();
+  const agentDir = baseEnv.PI_CODING_AGENT_DIR?.trim() || join(home, ".pi", "agent");
+  return join(resolve(agentDir), "oracle", "agent-browser-config");
+}
+
+function isOwnedPrivateDir(dirPath: string): boolean {
+  const stat = lstatSync(dirPath);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    return false;
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    return false;
+  }
+  return (stat.mode & 0o077) === 0;
+}
+
+export function hasTrustedAgentBrowserCaCert(baseEnv: NodeJS.ProcessEnv = process.env): boolean {
+  if (baseEnv.AGENT_BROWSER_CA_CERT?.trim()) {
+    return true;
+  }
+  const config = readTrustedAgentBrowserConfig(baseEnv);
+  const caCert = config?.caCert;
+  return typeof caCert === "string" && caCert.trim().length > 0;
+}
+
+export function resolveAuthProfileDir(
+  profileDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  // agent-browser rejects combining --ca-cert (or config caCert) with --profile;
+  // fall back to state-only interactive auth so corporate CA users can still sign in.
+  return hasTrustedAgentBrowserCaCert(baseEnv) ? undefined : profileDir;
+}
+
+function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv): string {
+  const filtered = readTrustedAgentBrowserConfig(baseEnv);
+  if (!filtered) {
+    return AGENT_BROWSER_CONFIG_PATH;
+  }
+  try {
     const serialized = `${JSON.stringify(filtered)}\n`;
     const digest = createHash("sha256").update(serialized).digest("hex").slice(0, 16);
-    mkdirSync(SANITIZED_CONFIG_DIR, { recursive: true, mode: 0o700 });
-    const target = join(SANITIZED_CONFIG_DIR, `config-${digest}.json`);
-    if (!existsSync(target)) {
-      writeFileSync(target, serialized, { mode: 0o600 });
+    const cacheDir = resolveSanitizedConfigDir(baseEnv);
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    if (!isOwnedPrivateDir(cacheDir)) {
+      return AGENT_BROWSER_CONFIG_PATH;
+    }
+    const target = join(cacheDir, `config-${digest}.json`);
+    if (existsSync(target)) {
+      const targetStat = lstatSync(target);
+      if (
+        targetStat.isFile() &&
+        !targetStat.isSymbolicLink() &&
+        (typeof process.getuid !== "function" || targetStat.uid === process.getuid()) &&
+        readFileSync(target, "utf8") === serialized
+      ) {
+        return target;
+      }
+    }
+    const tmpFile = join(cacheDir, `.config-${digest}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+    try {
+      writeFileSync(tmpFile, serialized, { mode: 0o600, flag: "wx" });
+      renameSync(tmpFile, target);
+    } catch (error) {
+      rmSync(tmpFile, { force: true });
+      throw error;
     }
     return target;
   } catch {
