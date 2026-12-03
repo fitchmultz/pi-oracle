@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.43 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: bump Pi floor to 1.8.0 (PEA-241) (#114) ([5953e30](https://github.com/fitchmultz/pi-oracle/commit/5953e3052220501622481a33ed19ec7a7cd9cd1c))
+
+### What's Changed
+* chore: bump Pi floor to 1.8.0 (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/114
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.42...v0.7.43
+
 ## 0.7.42 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
