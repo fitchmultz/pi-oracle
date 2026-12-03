@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BrowserSession, ensureChromeInstalled } from "./browser.ts";
+import { BrowserSession, ensureChromeInstalled, resolveAuthProfileDir } from "./browser.ts";
 import {
   getOracleDataDir,
   getOracleStateDir,
@@ -167,11 +167,14 @@ export async function authenticateProvider(
   let session: BrowserSession | undefined;
   try {
     await ensureChromeInstalled({ signal });
-    await mkdir(profileDir, { recursive: true, mode: 0o700 });
+    const effectiveProfileDir = resolveAuthProfileDir(profileDir);
+    if (effectiveProfileDir) {
+      await mkdir(effectiveProfileDir, { recursive: true, mode: 0o700 });
+    }
     await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
 
     session = new BrowserSession(`oracle-auth-${provider}-${randomUUID().slice(0, 8)}`, {
-      profileDir,
+      ...(effectiveProfileDir ? { profileDir: effectiveProfileDir } : {}),
       headed: true,
       executablePath: config.browser.executablePath,
       userAgent: config.browser.userAgent,

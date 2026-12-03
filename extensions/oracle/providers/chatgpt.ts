@@ -7,6 +7,7 @@ import type { ChatGptTier } from "../config.ts";
 import {
   CHATGPT_UPLOAD_TIMEOUT_MS,
   DEFAULT_UI_WAIT_MS,
+  READ_TURN_MARKDOWN_JS,
   captureArtifactsOrWarn,
   classifyPageReadiness,
   detectUploadErrorText,
@@ -31,7 +32,7 @@ export const CHATGPT_TIER_STEP: Readonly<Record<ChatGptTier, number>> = Object.f
 const CHATGPT_TIER_ANNOUNCEMENT_RE: Readonly<Record<ChatGptTier, RegExp>> = Object.freeze({
   instant: /\binstant\b/i,
   medium: /\b(medium|standard|thinking)\b/i,
-  high: /\bhigh\b/i,
+  high: /^(?!.*\bextra\s*high\b).*\bhigh\b/is,
   extra_high: /\b(extra\s*high|extended|heavy)\b/i,
   pro: /\bpro\b/i,
 });
@@ -99,19 +100,25 @@ interface ChatGptTurnSnapshot {
   errorBanner?: string;
 }
 
+const READ_ASSISTANT_TURNS_JS = `
+  const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')).filter((el) =>
+    /^ChatGPT said:/i.test((el.textContent || "").trim())
+  );
+  const assistantTurn = (heading) => heading.closest("[data-turn-key], article") || heading.parentElement;
+  const copies = new Set(headings.flatMap((heading) =>
+    Array.from(assistantTurn(heading)?.querySelectorAll('button[aria-label="Copy"]') || [])
+  ));`;
+
 async function readBaseline(session: BrowserSession, signal: AbortSignal): Promise<ChatGptBaseline> {
   return session.evalJson<ChatGptBaseline>(
     `(() => {
-      const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')).filter((el) =>
-        /^ChatGPT said:/i.test((el.textContent || "").trim())
-      );
-      const copies = document.querySelectorAll('button[aria-label="Copy"]');
+      ${READ_ASSISTANT_TURNS_JS}
       const alerts = Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
         .map((el) => (el.textContent || "").trim())
         .filter((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t));
       return JSON.stringify({
         headingCount: headings.length,
-        copyCount: copies.length,
+        copyCount: copies.size,
         alertCount: alerts.length,
       });
     })()`,
@@ -367,30 +374,23 @@ async function readTurnSnapshot(
 ): Promise<ChatGptTurnSnapshot> {
   return session.evalJson<ChatGptTurnSnapshot>(
     `((baseHeadings, baseAlerts) => {
-      const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')).filter((el) =>
-        /^ChatGPT said:/i.test((el.textContent || "").trim())
-      );
-      const copies = document.querySelectorAll('button[aria-label="Copy"]');
-      const stopBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
-        if (btn.offsetParent === null) return false;
-        const label = (btn.getAttribute("aria-label") || btn.textContent || "").trim();
-        return /stop/i.test(label) || btn.getAttribute("data-testid") === "stop-button";
-      });
+      ${READ_ASSISTANT_TURNS_JS}
+      const stopBtn = Array.from(document.querySelectorAll(
+        'button[data-testid="stop-button"], [data-composer-trailing-controls] button[aria-label="Stop" i], ' +
+        ':is(main, form) button:is([aria-label="Stop generating" i], [aria-label="Stop streaming" i])',
+      )).find((btn) => btn.offsetParent !== null);
 
       let latestText = "";
       let latestArtifactCount = 0;
       let turnErrorBanner = "";
       if (headings.length > baseHeadings) {
         const lastHeading = headings[headings.length - 1];
-        const turnRoot = lastHeading.closest("article") || lastHeading.parentElement;
+        const turnRoot = assistantTurn(lastHeading);
         const container =
           lastHeading.nextElementSibling ||
           lastHeading.closest("article")?.querySelector('[data-message-author-role="assistant"]') ||
           lastHeading.parentElement;
-        if (container instanceof HTMLElement) {
-          const md = container.querySelector(".markdown, .prose") || container;
-          latestText = (md instanceof HTMLElement ? md.innerText : md.textContent || "").trim();
-        }
+        latestText = (${READ_TURN_MARKDOWN_JS})(container, ".markdown, .prose");
         if (turnRoot) {
           const artifactNodes = new Set(
             turnRoot.querySelectorAll(
@@ -418,7 +418,7 @@ async function readTurnSnapshot(
       return JSON.stringify({
         url: location.href,
         headingCount: headings.length,
-        copyCount: copies.length,
+        copyCount: copies.size,
         isGenerating: Boolean(stopBtn),
         latestText,
         latestArtifactCount,

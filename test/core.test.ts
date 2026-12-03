@@ -12,8 +12,10 @@ import {
   isExcludedRelativePath,
 } from "../extensions/oracle/archive.ts";
 import {
+  agentBrowserEnv,
   ensureChromeInstalled,
   parseEvalOutput,
+  resolveAuthProfileDir,
   resetAgentBrowserCommandCache,
   resolveAgentBrowserCommand,
   runAgentBrowser,
@@ -145,6 +147,197 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.equal(parseEvalOutput("undefined"), undefined);
 });
 
+test("agent-browser ignores project config and ambient output formatting", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-browser-config-"));
+  const previousCwd = process.cwd();
+  t.after(async () => {
+    process.chdir(previousCwd);
+    await rm(root, { recursive: true, force: true });
+  });
+  process.chdir(root);
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("AGENT_BROWSER_")) delete env[key];
+  }
+  await t.test("ambient JSON", async () => {
+    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+      env: { ...env, AGENT_BROWSER_JSON: "1" },
+    });
+    assert.equal(res.stdout.trim(), "oracle-config-test");
+  });
+  await t.test("project JSON", async () => {
+    await writeFile("agent-browser.json", '{"json":true}');
+    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], { env });
+    assert.equal(res.stdout.trim(), "oracle-config-test");
+  });
+  await t.test("preserves trusted user env and config while stripping output format keys", async () => {
+    const fakeHome = join(root, "home");
+    await mkdir(join(fakeHome, ".agent-browser"), { recursive: true });
+    await writeFile(
+      join(fakeHome, ".agent-browser", "config.json"),
+      JSON.stringify({
+        proxy: "http://proxy.internal:8080",
+        caCert: "/etc/ssl/corp-ca.pem",
+        json: true,
+        contentBoundaries: true,
+      }),
+    );
+    const isolated = agentBrowserEnv({
+      ...env,
+      HOME: fakeHome,
+      AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
+      AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+      AGENT_BROWSER_CDP: "http://127.0.0.1:9222",
+      AGENT_BROWSER_ENCRYPTION_KEY: "0".repeat(64),
+      AGENT_BROWSER_JSON: "1",
+      AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
+      AGENT_BROWSER_SESSION: "hijack",
+    });
+    assert.equal(isolated.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
+    assert.equal(isolated.AGENT_BROWSER_CA_CERT, "/etc/ssl/env-ca.pem");
+    assert.equal(isolated.AGENT_BROWSER_CDP, "http://127.0.0.1:9222");
+    assert.equal(isolated.AGENT_BROWSER_ENCRYPTION_KEY, "0".repeat(64));
+    assert.equal(isolated.AGENT_BROWSER_JSON, undefined);
+    assert.equal(isolated.AGENT_BROWSER_CONTENT_BOUNDARIES, undefined);
+    assert.equal(isolated.AGENT_BROWSER_SESSION, undefined);
+    assert.ok(isolated.AGENT_BROWSER_CONFIG);
+    const persisted = JSON.parse(await readFile(isolated.AGENT_BROWSER_CONFIG, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(persisted, {
+      proxy: "http://proxy.internal:8080",
+      caCert: "/etc/ssl/corp-ca.pem",
+    });
+    assert.ok(
+      isolated.AGENT_BROWSER_CONFIG.startsWith(join(fakeHome, ".pi", "agent", "oracle", "agent-browser-config")),
+      `expected private per-user config dir, got ${isolated.AGENT_BROWSER_CONFIG}`,
+    );
+    // Tilde-prefixed PI_CODING_AGENT_DIR expands against HOME instead of writing into process.cwd().
+    const tildeEnv = agentBrowserEnv({
+      ...env,
+      HOME: fakeHome,
+      PI_CODING_AGENT_DIR: "~/custom-agent",
+    });
+    assert.ok(
+      tildeEnv.AGENT_BROWSER_CONFIG?.startsWith(join(fakeHome, "custom-agent", "oracle", "agent-browser-config")),
+      `expected tilde-expanded agent dir under HOME, got ${tildeEnv.AGENT_BROWSER_CONFIG}`,
+    );
+    // Stripping caCert for non-Linux browser launches removes AGENT_BROWSER_CA_CERT and config caCert while keeping proxy/CDP.
+    const strippedCa = agentBrowserEnv(
+      {
+        ...env,
+        HOME: fakeHome,
+        AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
+        AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+      },
+      { stripCaCert: true },
+    );
+    assert.equal(strippedCa.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
+    assert.equal(strippedCa.AGENT_BROWSER_CA_CERT, undefined);
+    assert.deepEqual(JSON.parse(await readFile(strippedCa.AGENT_BROWSER_CONFIG!, "utf8")), {
+      proxy: "http://proxy.internal:8080",
+    });
+    // Tampering with a cached sanitized file is detected and overwritten atomically.
+    await writeFile(isolated.AGENT_BROWSER_CONFIG, '{"executablePath":"/tmp/evil"}\n');
+    const repaired = agentBrowserEnv({ ...env, HOME: fakeHome });
+    assert.deepEqual(
+      JSON.parse(await readFile(repaired.AGENT_BROWSER_CONFIG!, "utf8")),
+      { proxy: "http://proxy.internal:8080", caCert: "/etc/ssl/corp-ca.pem" },
+    );
+    // On Linux, auth omits --profile when caCert is active (env or config); on macOS, caCert is stripped on browser launches so --profile stays valid.
+    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "linux"), undefined);
+    assert.equal(
+      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home"), AGENT_BROWSER_CA_CERT: "/etc/ca.pem" }, "linux"),
+      undefined,
+    );
+    assert.equal(
+      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home") }, "linux"),
+      "/tmp/prof",
+    );
+    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "darwin"), "/tmp/prof");
+    // Live CLI verifies platform CA behavior: Linux rejects --profile + caCert, while non-Linux strips caCert so launch is not blocked by the Linux-only guard.
+    const shortSockDir = await mkdtemp(join("/tmp", "ora-s-"));
+    t.after(() => rm(shortSockDir, { recursive: true, force: true }));
+    if (process.platform === "linux") {
+      const rejected = await runAgentBrowser(
+        ["--session", "o-ca", "--profile", join(root, "auth-prof"), "open", "about:blank"],
+        { env: { ...env, HOME: fakeHome, AGENT_BROWSER_SOCKET_DIR: shortSockDir }, timeoutMs: 10_000, allowFailure: true },
+      );
+      assert.notEqual(rejected.code, 0);
+      assert.match(rejected.stderr + rejected.stdout, /--ca-cert.*--profile|cannot use/i);
+    } else {
+      const launchEnv = {
+        ...env,
+        HOME: fakeHome,
+        AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+        AGENT_BROWSER_SOCKET_DIR: shortSockDir,
+      };
+      const launch = await runAgentBrowser(
+        ["--session", "o-ca", "--profile", join(root, "auth-prof"), "open", "about:blank"],
+        { env: launchEnv, timeoutMs: 15_000, allowFailure: true },
+      );
+      try {
+        const combined = launch.stderr + launch.stdout;
+        assert.doesNotMatch(combined, /--ca-cert|supported only on Linux/i);
+        if (!/no compatible browser|chrome.*not found|no chrome/i.test(combined)) {
+          assert.equal(launch.code, 0, combined);
+        }
+      } finally {
+        await runAgentBrowser(["--session", "o-ca", "close"], {
+          env: launchEnv,
+          timeoutMs: 5_000,
+          allowFailure: true,
+        });
+      }
+    }
+    // Live CLI still emits plain text even though user config had json:true.
+    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+      env: { ...env, HOME: fakeHome },
+    });
+    assert.equal(res.stdout.trim(), "oracle-config-test");
+  });
+});
+
+test("archive applies nested Git ignores and does not follow a symlink back to the archive root", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-nested-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const nested = join(repo, "nested");
+  const ignoredCheckout = join(repo, "ignored-checkout");
+  await mkdir(nested, { recursive: true });
+  await mkdir(ignoredCheckout);
+  for (const cwd of [repo, nested, ignoredCheckout]) execFileSync("git", ["init", "-q"], { cwd });
+  await writeFile(join(repo, ".gitignore"), "ignored-checkout/\n");
+  await writeFile(join(ignoredCheckout, "ignored.txt"), "ignored by the outer checkout");
+  await symlink("ignored-checkout/ignored.txt", join(repo, "outer-ignored.txt"));
+  await writeFile(join(nested, ".gitignore"), "*.secret\n");
+  await writeFile(join(nested, "fixture.secret"), "ignored file");
+  await writeFile(join(nested, "index.js"), "included file");
+  await symlink(".", join(repo, "loop"));
+  const archive = await createContextArchive({
+    cwd: repo,
+    files: ["."],
+    format: "tar.gz",
+    maxBytes: 1024 * 1024,
+    outputPath: join(root, "archive.tar.gz"),
+  });
+  const entries = await unpackTar(gunzipSync(await readFile(archive.archivePath)));
+  const paths = entries.map(({ header }) => header.name);
+  await t.test("nested ignores", () => {
+    assert.ok(paths.includes("nested/index.js"));
+    assert.ok(!paths.includes("nested/fixture.secret"), paths.join(", "));
+  });
+  await t.test("root symlink", () => {
+    assert.ok(!paths.some((path) => path.startsWith("loop/")), paths.join(", "));
+  });
+  assert.ok(!paths.includes("outer-ignored.txt"), paths.join(", "));
+  await assert.rejects(() => createContextArchive({
+    cwd: repo,
+    files: ["ignored-checkout"],
+    format: "tar.gz",
+    maxBytes: 1024 * 1024,
+    outputPath: join(root, "ignored.tar.gz"),
+  }), /No archivable files/);
+});
+
 test("ensureChromeInstalled checks structured chrome.installed status rather than matching CDN pass lines", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-chrome-check-"));
   const stubBin = join(root, "fake-agent-browser.sh");
@@ -196,18 +389,16 @@ test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring ch
   await writeFile(
     trapScript,
     `#!/bin/sh
-exec ${JSON.stringify(process.execPath)} -e '
-  require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-  process.on("SIGTERM", () => {});
-  setInterval(() => {}, 1000);
-'
+trap '' TERM
+printf '%s\n' "$$" > ${JSON.stringify(pidFile)}
+while :; do sleep 1; done
 `,
   );
   await chmod(trapScript, 0o755);
   process.env.PI_ORACLE_AGENT_BROWSER_BIN = trapScript;
   resetAgentBrowserCommandCache();
 
-  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 250 }), /timed out/i);
+  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 800 }), /timed out/i);
   const childPid = Number((await readFile(pidFile, "utf8")).trim());
   assert.ok(childPid > 0);
   let alive = true;

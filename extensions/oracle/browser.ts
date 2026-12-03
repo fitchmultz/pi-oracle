@@ -1,8 +1,22 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
+const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
@@ -13,12 +27,240 @@ const SCRUBBED_BROWSER_ENV_KEYS = [
   "SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD",
 ] as const;
 
+// Only scrub output-format, boundary, session-routing, and action-policy keys that corrupt
+// Oracle's stdout parsing or conflict with Oracle's own isolated session arguments.
+// Trusted user configuration (proxy, CA certs, CDP/provider, encryption keys, executablePath, etc.)
+// is preserved.
+const SCRUBBED_AGENT_BROWSER_ENV_KEYS = [
+  "AGENT_BROWSER_CONFIG",
+  "AGENT_BROWSER_JSON",
+  "AGENT_BROWSER_ANNOTATE",
+  "AGENT_BROWSER_DEBUG",
+  "AGENT_BROWSER_CONTENT_BOUNDARIES",
+  "AGENT_BROWSER_MAX_OUTPUT",
+  "AGENT_BROWSER_HEADED",
+  "AGENT_BROWSER_COLOR_SCHEME",
+  "AGENT_BROWSER_HIDE_SCROLLBARS",
+  "AGENT_BROWSER_SESSION",
+  "AGENT_BROWSER_SESSION_NAME",
+  "AGENT_BROWSER_RESTORE",
+  "AGENT_BROWSER_RESTORE_SAVE",
+  "AGENT_BROWSER_AUTOSAVE_INTERVAL_MS",
+  "AGENT_BROWSER_RESTORE_CHECK_URL",
+  "AGENT_BROWSER_RESTORE_CHECK_TEXT",
+  "AGENT_BROWSER_RESTORE_CHECK_FN",
+  "AGENT_BROWSER_PROFILE",
+  "AGENT_BROWSER_STATE",
+  "AGENT_BROWSER_ALLOWED_DOMAINS",
+  "AGENT_BROWSER_ACTION_POLICY",
+  "AGENT_BROWSER_CONFIRM_ACTIONS",
+  "AGENT_BROWSER_CONFIRM_INTERACTIVE",
+] as const;
+
+const SCRUBBED_AGENT_BROWSER_CONFIG_KEYS = new Set([
+  "json",
+  "annotate",
+  "debug",
+  "contentBoundaries",
+  "maxOutput",
+  "headed",
+  "colorScheme",
+  "hideScrollbars",
+  "session",
+  "sessionName",
+  "restore",
+  "restoreSave",
+  "autosaveIntervalMs",
+  "restoreCheckUrl",
+  "restoreCheckText",
+  "restoreCheckFn",
+  "profile",
+  "state",
+  "allowedDomains",
+  "actionPolicy",
+  "confirmActions",
+  "confirmInteractive",
+]);
+
+const CA_CERT_CONFIG_KEYS = new Set(["caCert", "clearCaCert"]);
+
+// agent-browser@0.45.0 accepts --ca-cert / config caCert across platforms only for these non-browser commands;
+// local browser launches only support --ca-cert on Linux.
+const CA_CERT_CROSS_PLATFORM_COMMANDS = new Set(["install", "doctor", "read", "upgrade", "session"]);
+
+const GLOBAL_FLAGS_WITH_VALUE = new Set([
+  "--session",
+  "--session-name",
+  "--profile",
+  "--state",
+  "--args",
+  "--user-agent",
+  "--executable-path",
+  "--idle-timeout",
+  "--config",
+  "--proxy",
+  "--proxy-bypass",
+  "--ca-cert",
+  "--cdp",
+  "--provider",
+  "-p",
+]);
+
+function isCrossPlatformCaCertCommand(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return false;
+    if (GLOBAL_FLAGS_WITH_VALUE.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    return CA_CERT_CROSS_PLATFORM_COMMANDS.has(arg);
+  }
+  return true;
+}
+
 export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = { ...baseEnv };
   for (const key of SCRUBBED_BROWSER_ENV_KEYS) {
     delete next[key];
   }
   return next;
+}
+
+function readTrustedAgentBrowserConfig(
+  baseEnv: NodeJS.ProcessEnv,
+  stripCaCert = false,
+): Record<string, unknown> | undefined {
+  const explicitPath = baseEnv.AGENT_BROWSER_CONFIG?.trim();
+  const home = baseEnv.HOME?.trim() || homedir();
+  const candidate = explicitPath || (home ? join(home, ".agent-browser", "config.json") : "");
+  if (!candidate || !existsSync(candidate)) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(candidate, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const filtered: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key) && (!stripCaCert || !CA_CERT_CONFIG_KEYS.has(key))) {
+        filtered[key] = value;
+      }
+    }
+    return Object.keys(filtered).length > 0 ? filtered : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function expandHomePath(value: string, home: string): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return join(home, value.slice(2));
+  return value;
+}
+
+function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
+  const home = baseEnv.HOME?.trim() || homedir();
+  const dataOverride = baseEnv.PI_ORACLE_DATA_DIR?.trim();
+  if (dataOverride) {
+    return join(resolve(expandHomePath(dataOverride, home)), "agent-browser-config");
+  }
+  const agentDir = baseEnv.PI_CODING_AGENT_DIR?.trim();
+  const resolvedAgentDir = agentDir ? resolve(expandHomePath(agentDir, home)) : join(home, ".pi", "agent");
+  return join(resolvedAgentDir, "oracle", "agent-browser-config");
+}
+
+function isOwnedPrivateDir(dirPath: string): boolean {
+  const stat = lstatSync(dirPath);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    return false;
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    return false;
+  }
+  return (stat.mode & 0o077) === 0;
+}
+
+export function hasTrustedAgentBrowserCaCert(baseEnv: NodeJS.ProcessEnv = process.env): boolean {
+  if (baseEnv.AGENT_BROWSER_CA_CERT?.trim()) {
+    return true;
+  }
+  const config = readTrustedAgentBrowserConfig(baseEnv);
+  const caCert = config?.caCert;
+  return typeof caCert === "string" && caCert.trim().length > 0;
+}
+
+export function resolveAuthProfileDir(
+  profileDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  // On Linux, browser launches preserve trusted caCert, which agent-browser rejects alongside --profile;
+  // fall back to state-only interactive auth there. On non-Linux, browser launches strip caCert because
+  // agent-browser only supports browser-trust --ca-cert on Linux, so --profile stays valid.
+  if (platform === "linux" && hasTrustedAgentBrowserCaCert(baseEnv)) {
+    return undefined;
+  }
+  return profileDir;
+}
+
+function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv, stripCaCert = false): string {
+  const filtered = readTrustedAgentBrowserConfig(baseEnv, stripCaCert);
+  if (!filtered) {
+    return AGENT_BROWSER_CONFIG_PATH;
+  }
+  try {
+    const serialized = `${JSON.stringify(filtered)}\n`;
+    const digest = createHash("sha256").update(serialized).digest("hex").slice(0, 16);
+    const cacheDir = resolveSanitizedConfigDir(baseEnv);
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    if (!isOwnedPrivateDir(cacheDir)) {
+      return AGENT_BROWSER_CONFIG_PATH;
+    }
+    const target = join(cacheDir, `config-${digest}.json`);
+    if (existsSync(target)) {
+      const targetStat = lstatSync(target);
+      if (
+        targetStat.isFile() &&
+        !targetStat.isSymbolicLink() &&
+        (typeof process.getuid !== "function" || targetStat.uid === process.getuid()) &&
+        readFileSync(target, "utf8") === serialized
+      ) {
+        return target;
+      }
+    }
+    const tmpFile = join(cacheDir, `.config-${digest}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+    try {
+      writeFileSync(tmpFile, serialized, { mode: 0o600, flag: "wx" });
+      renameSync(tmpFile, target);
+    } catch (error) {
+      rmSync(tmpFile, { force: true });
+      throw error;
+    }
+    return target;
+  } catch {
+    return AGENT_BROWSER_CONFIG_PATH;
+  }
+}
+
+export function agentBrowserEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: { stripCaCert?: boolean } = {},
+): NodeJS.ProcessEnv {
+  const stripCaCert = options.stripCaCert ?? false;
+  const env = scrubBrowserSubprocessEnv(baseEnv);
+  for (const key of SCRUBBED_AGENT_BROWSER_ENV_KEYS) {
+    delete env[key];
+  }
+  if (stripCaCert) {
+    delete env.AGENT_BROWSER_CA_CERT;
+  }
+  // Pin an explicit config file so agent-browser never loads untrusted repo ./agent-browser.json,
+  // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
+  env.AGENT_BROWSER_CONFIG = resolveTrustedAgentBrowserConfigPath(baseEnv, stripCaCert);
+  return env;
 }
 
 export interface AgentBrowserCommand {
@@ -151,7 +393,9 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
-        env: scrubBrowserSubprocessEnv(options.env ?? process.env),
+        env: agentBrowserEnv(options.env ?? process.env, {
+          stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args),
+        }),
       },
       (error, stdout, stderr) => {
         if (settled) return;

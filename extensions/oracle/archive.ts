@@ -158,10 +158,10 @@ export function isExcludedRelativePath(relPosixPath: string): boolean {
   return ALWAYS_EXCLUDED_FILE_PATTERNS.some((pattern) => pattern.test(leaf));
 }
 
-async function listGitFiles(cwd: string, relTarget: string, signal?: AbortSignal): Promise<string[] | undefined> {
+async function listGitFiles(cwd: string, signal?: AbortSignal, relTarget?: string): Promise<string[] | undefined> {
   try {
     const args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
-    if (relTarget && relTarget !== ".") args.push("--", relTarget);
+    if (relTarget) args.push("--", relTarget);
     const { stdout } = await execFileAsync("git", args, {
       cwd,
       encoding: "utf8",
@@ -175,103 +175,92 @@ async function listGitFiles(cwd: string, relTarget: string, signal?: AbortSignal
   }
 }
 
-type GitIgnoreChecker = (relPath: string) => Promise<boolean>;
+type GitIgnoreChecker = (absPath: string) => Promise<boolean>;
 
 function createGitIgnoreChecker(rootReal: string, signal?: AbortSignal): GitIgnoreChecker {
   const cache = new Map<string, boolean>();
-  return async (relPath: string): Promise<boolean> => {
-    const normalized = toPosixPath(relPath).replace(/^\/+|\/+$/g, "");
-    if (!normalized || normalized === ".") return false;
-    const cached = cache.get(normalized);
+  return async (absPath: string): Promise<boolean> => {
+    const cached = cache.get(absPath);
     if (cached !== undefined) return cached;
-    try {
-      await execFileAsync("git", ["check-ignore", "--quiet", "--", normalized], {
-        cwd: rootReal,
-        encoding: "utf8",
-        signal,
-      });
-      cache.set(normalized, true);
-      return true;
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      // git check-ignore exits 1 when not ignored, 128 outside a git repo.
-      cache.set(normalized, false);
-      return false;
+    // Check the outer project and the nearest Git checkout for an ignored symlink target.
+    for (const cwd of new Set([rootReal, dirname(absPath)])) {
+      try {
+        await execFileAsync("git", ["check-ignore", "--quiet", "--", relative(cwd, absPath)], {
+          cwd,
+          encoding: "utf8",
+          signal,
+        });
+        cache.set(absPath, true);
+        return true;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        // git check-ignore exits 1 when not ignored, 128 outside a git repo or across a gitlink.
+      }
     }
+    cache.set(absPath, false);
+    return false;
   };
-}
-
-interface WalkGitIgnoreOptions {
-  /** Applied to regular files/dirs encountered directly in the walked tree. */
-  checkEntryGitIgnore?: GitIgnoreChecker;
-  /** Applied to followed symlink targets (and upgraded to entry checks inside symlinked dirs). */
-  checkSymlinkGitIgnore?: GitIgnoreChecker;
 }
 
 async function walkDirectory(
   rootReal: string,
-  dirAbs: string,
+  dirReal: string,
   relPrefix: string,
   out: Set<string>,
   ancestorRealDirs: ReadonlySet<string>,
+  isGitIgnored: GitIgnoreChecker,
   signal?: AbortSignal,
-  gitIgnore?: WalkGitIgnoreOptions,
-): Promise<void> {
+  selectedEntries?: string[],
+): Promise<number> {
   if (signal?.aborted) throw new Error("Archive collection aborted");
-  const dirReal = await realpath(dirAbs);
-  if (!isInsideRoot(rootReal, dirReal)) {
-    throw new Error(`Directory escapes project root: ${relPrefix || dirAbs}`);
-  }
-  if (ancestorRealDirs.has(dirReal)) return;
+  if (ancestorRealDirs.has(dirReal)) return 1;
   const nextAncestors = new Set(ancestorRealDirs);
   nextAncestors.add(dirReal);
 
-  const entryIgnore = gitIgnore?.checkEntryGitIgnore;
-  const symlinkIgnore = gitIgnore?.checkSymlinkGitIgnore ?? entryIgnore;
-  const entries = await readdir(dirReal, { withFileTypes: true });
-  for (const entry of entries) {
+  // git ls-files is relative to its cwd and returns nested worktrees as directories.
+  // Running it again in each such directory uses that worktree's own ignore rules.
+  const names = selectedEntries ?? await listGitFiles(dirReal, signal) ?? await readdir(dirReal);
+  let excludedCount = 0;
+  for (const name of names) {
     if (signal?.aborted) throw new Error("Archive collection aborted");
-    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-    const entryRealRel = toPosixPath(relative(rootReal, join(dirReal, entry.name)));
-    if (entry.isDirectory()) {
-      if (ALWAYS_EXCLUDED_DIR_NAMES.has(entry.name) || (!relPrefix && ROOT_EXCLUDED_DIR_NAMES.has(entry.name))) {
-        continue;
-      }
-      if (entryIgnore && entryRealRel && (await entryIgnore(entryRealRel))) continue;
-      await walkDirectory(rootReal, join(dirReal, entry.name), rel, out, nextAncestors, signal, gitIgnore);
+    const entryRel = name.replace(/\/+$/, "");
+    const rel = relPrefix ? `${relPrefix}/${entryRel}` : entryRel;
+    if (isExcludedRelativePath(rel)) {
+      excludedCount += 1;
       continue;
     }
-    if (entry.isSymbolicLink()) {
-      const linkAbs = join(dirReal, entry.name);
-      let targetReal: string;
-      try {
-        targetReal = await realpath(linkAbs);
-      } catch {
+    const entryAbs = join(dirReal, entryRel);
+    const entry = await lstat(entryAbs).catch(() => undefined);
+    if (!entry) continue;
+    if (entry.isDirectory()) {
+      const entryReal = await realpath(entryAbs);
+      if (!isInsideRoot(rootReal, entryReal)) throw new Error(`Directory escapes project root: ${rel}`);
+      excludedCount += await walkDirectory(rootReal, entryReal, rel, out, nextAncestors, isGitIgnored, signal);
+    } else if (entry.isSymbolicLink()) {
+      const targetReal = await realpath(entryAbs).catch(() => undefined);
+      if (!targetReal) {
+        excludedCount += 1;
         continue;
       }
       if (!isInsideRoot(rootReal, targetReal)) {
         throw new Error(`Symlink escapes project root: ${rel}`);
       }
       const targetStat = await stat(targetReal);
-      const targetRel = toPosixPath(relative(rootReal, targetReal));
-      if (targetRel && isExcludedRelativePath(targetRel)) continue;
-      if (symlinkIgnore && targetRel && (await symlinkIgnore(targetRel))) continue;
       if (targetStat.isDirectory()) {
-        if (isExcludedRelativePath(rel)) continue;
-        const targetIgnore: WalkGitIgnoreOptions | undefined = symlinkIgnore
-          ? { checkEntryGitIgnore: symlinkIgnore, checkSymlinkGitIgnore: symlinkIgnore }
-          : undefined;
-        await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, signal, targetIgnore);
+        const targetRel = toPosixPath(relative(rootReal, targetReal));
+        if (isInsideRoot(targetReal, dirname(entryAbs)) || isExcludedRelativePath(targetRel) || await isGitIgnored(targetReal)) {
+          excludedCount += 1;
+          continue;
+        }
+        excludedCount += await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, isGitIgnored, signal);
       } else if (targetStat.isFile()) {
         out.add(rel);
       }
-      continue;
-    }
-    if (entry.isFile()) {
-      if (entryIgnore && entryRealRel && (await entryIgnore(entryRealRel))) continue;
+    } else if (entry.isFile()) {
       out.add(rel);
     }
   }
+  return excludedCount;
 }
 
 function summarizeTopDirectories(files: ReadonlyArray<{ relPath: string; size: number }>): ArchiveDirectorySummary[] {
@@ -300,7 +289,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
   const candidateRelPaths = new Set<string>();
   const emptyAncestors = new Set<string>();
   let excludedCount = 0;
-  let isGitIgnored: GitIgnoreChecker | undefined;
+  const isGitIgnored = createGitIgnoreChecker(rootReal, signal);
 
   for (const rawInput of options.files) {
     if (signal?.aborted) throw new Error("Archive creation aborted");
@@ -321,61 +310,14 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
     const relToRoot = toPosixPath(relative(rootReal, candidateReal));
     const isDir = candidateLstat.isDirectory() || (candidateLstat.isSymbolicLink() && (await stat(candidateReal)).isDirectory());
     if (isDir) {
-      const gitFiles = await listGitFiles(rootReal, relToRoot || ".", signal);
-      if (gitFiles) {
-        isGitIgnored ??= createGitIgnoreChecker(rootReal, signal);
-        for (const gitRel of gitFiles) {
-          const cleanRel = gitRel.replace(/\/+$/, "");
-          if (!cleanRel) continue;
-          const entryAbs = resolve(rootReal, cleanRel);
-          const entryLstat = await lstat(entryAbs).catch(() => undefined);
-          if (!entryLstat) continue;
-          if (entryLstat.isDirectory()) {
-            // Nested git repositories and submodules are returned as directory entries by git ls-files.
-            // Keep regular nested-repo files governed by their own tree while blocking symlinks into outer gitignored paths.
-            if (isExcludedRelativePath(cleanRel)) {
-              excludedCount += 1;
-              continue;
-            }
-            await walkDirectory(rootReal, entryAbs, cleanRel, candidateRelPaths, emptyAncestors, signal, {
-              checkSymlinkGitIgnore: isGitIgnored,
-            });
-            continue;
-          }
-          if (entryLstat.isSymbolicLink()) {
-            let targetReal: string;
-            try {
-              targetReal = await realpath(entryAbs);
-            } catch {
-              excludedCount += 1;
-              continue;
-            }
-            if (!isInsideRoot(rootReal, targetReal)) {
-              throw new Error(`Symlink escapes project root: ${cleanRel}`);
-            }
-            const targetStat = await stat(targetReal);
-            const targetRel = toPosixPath(relative(rootReal, targetReal));
-            if (targetRel && (isExcludedRelativePath(targetRel) || (await isGitIgnored(targetRel)))) {
-              excludedCount += 1;
-              continue;
-            }
-            if (targetStat.isDirectory()) {
-              if (isExcludedRelativePath(cleanRel)) {
-                excludedCount += 1;
-                continue;
-              }
-              await walkDirectory(rootReal, targetReal, cleanRel, candidateRelPaths, emptyAncestors, signal, {
-                checkEntryGitIgnore: isGitIgnored,
-                checkSymlinkGitIgnore: isGitIgnored,
-              });
-              continue;
-            }
-          }
-          candidateRelPaths.add(cleanRel);
-        }
-      } else {
-        await walkDirectory(rootReal, candidateReal, relToRoot, candidateRelPaths, emptyAncestors, signal);
+      if (isExcludedRelativePath(relToRoot) || (candidateLstat.isSymbolicLink() && isInsideRoot(candidateReal, dirname(absCandidate)))) {
+        excludedCount += 1;
+        continue;
       }
+      const gitFiles = await listGitFiles(rootReal, signal, relToRoot);
+      excludedCount += gitFiles
+        ? await walkDirectory(rootReal, rootReal, "", candidateRelPaths, emptyAncestors, isGitIgnored, signal, gitFiles)
+        : await walkDirectory(rootReal, candidateReal, relToRoot, candidateRelPaths, emptyAncestors, isGitIgnored, signal);
     } else if (candidateLstat.isFile() || candidateLstat.isSymbolicLink()) {
       if (!relToRoot) throw new Error(`Archive input must be a file or directory inside project root: ${rawInput}`);
       candidateRelPaths.add(relToRoot);
@@ -413,7 +355,7 @@ export async function createContextArchive(options: CreateArchiveOptions): Promi
       const targetStat = await stat(targetReal);
       if (!targetStat.isFile()) continue;
       const targetRel = toPosixPath(relative(rootReal, targetReal));
-      if (targetRel && (isExcludedRelativePath(targetRel) || (isGitIgnored && (await isGitIgnored(targetRel))))) {
+      if (isExcludedRelativePath(targetRel) || await isGitIgnored(targetReal)) {
         excludedCount += 1;
         continue;
       }

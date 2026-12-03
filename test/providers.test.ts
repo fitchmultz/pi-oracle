@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { resetAgentBrowserCommandCache, type BrowserSession } from "../extensions/oracle/browser.ts";
+import { BrowserSession, resetAgentBrowserCommandCache, type ExecOptions } from "../extensions/oracle/browser.ts";
 import { DEFAULT_ORACLE_CONFIG } from "../extensions/oracle/config.ts";
 import type { OracleJob } from "../extensions/oracle/jobs.ts";
 import {
@@ -210,6 +211,10 @@ test("ChatGPT slider verification rejects missing slider, unknown ranges, missin
     () => verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 4, announcement: "Instant, 1 of 5" }, "pro"),
     /announcement mismatch/i,
   );
+  assert.throws(
+    () => verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 2, announcement: "Extra high, 4 of 5" }, "high"),
+    /announcement mismatch/i,
+  );
   assert.doesNotThrow(() =>
     verifyChatGptSliderSelected({ found: true, min: 0, max: 4, now: 4, announcement: "Pro, 5 of 5" }, "pro"),
   );
@@ -287,6 +292,83 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     /Unable to upload/i,
   );
   assert.equal(detectUploadErrorText({ formText: "context.tar.zst\nAsk anything", newAlerts: [] }), undefined);
+});
+
+test("provider drivers read completed turns through real Chromium DOM", { timeout: 60_000 }, async (t) => {
+  class FixtureSession extends BrowserSession {
+    html = "";
+    override open(_url: string, opts?: ExecOptions) {
+      return super.open(`data:text/html,${encodeURIComponent(this.html)}`, opts);
+    }
+    override evalJson<T>(js: string, opts?: ExecOptions): Promise<T> {
+      // Only sign-in is substituted: the driver runs the model, composer and turn scripts in Chrome.
+      return super.evalJson<T>(js.includes("const authenticated = ") ? '({ authenticated: true })' : js, opts);
+    }
+  }
+  const session = new FixtureSession(`oracle-fixture-${randomUUID()}`);
+  t.after(() => session.close());
+  try {
+    await session.open("");
+  } catch (error) {
+    if (error instanceof Error && /no compatible browser|chrome.*not found|no chrome/i.test(error.message)) {
+      t.skip(error.message);
+      return;
+    }
+    throw error;
+  }
+  const markdown = '<div class="prose"><div class="markdown">First block</div></div><div class="markdown">Second block</div>';
+  const copyButton = '<button aria-label="Copy"></button>';
+  const run = (provider: "chatgpt" | "grok", html: string) => {
+    session.html = html;
+    return (provider === "chatgpt" ? chatgptDriver : grokDriver).run({
+      session,
+      job: {
+        id: "turn-fixture", provider, status: "running", phase: "awaiting_response",
+        tier: "instant", mode: "auto", cwd: "/tmp", promptPath: "/tmp/prompt",
+        createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        responsePath: "/tmp/response", workerLogPath: "/tmp/log", artifactsDir: "/tmp/artifacts",
+        artifacts: [], artifactsCapture: false, browserConfig: DEFAULT_ORACLE_CONFIG.browser,
+        workerConfig: { ...DEFAULT_ORACLE_CONFIG.worker, pollMs: 50, completionTimeoutMs: 750 },
+      },
+      prompt: "Test prompt", artifactsDir: "/tmp/artifacts", signal: AbortSignal.timeout(7_000),
+      log: async () => {}, onPhase: async () => {}, onArchiveUploaded: async () => {}, onConversation: async () => {},
+    });
+  };
+  const chatHtml = (assistant: string, { sidebar = "", user = "", copy = true } = {}) => `
+    <nav>${sidebar}</nav><main>
+      <button aria-label="Select ChatGPT model" onclick="document.querySelector('#slider').hidden = false">Model</button>
+      <div id="slider" hidden><div data-radix-popper-content-wrapper><div role="slider" aria-valuemin="0"
+        aria-valuemax="4" aria-valuenow="0" aria-valuetext="Instant"></div></div></div>
+      <script>document.onkeydown = (event) => { if (event.key === "Escape") document.querySelector("#slider").remove(); };</script>
+      <div id="prompt-textarea" contenteditable="true"></div>
+      <button data-testid="send-button" onclick="document.querySelector('#reply').append(document.querySelector('#turn').content.cloneNode(true))">Send</button>
+      <div id="reply"></div>
+      <template id="turn">
+        <div data-turn-key="user"><div>Test prompt</div>${user}</div>
+        <div data-turn-key="assistant"><div data-final-response><h4 data-conversation-role="assistant">ChatGPT said:</h4>
+          <div data-response-body>${assistant}</div></div>${copy ? copyButton : ""}</div>
+      </template>
+    </main>`;
+  await t.test("ChatGPT ignores sidebar titles when checking generation", async () => {
+    const result = await run("chatgpt", chatHtml("Done", { sidebar: "<button>How to stop a timer</button>" }));
+    assert.equal(result.responseText, "Done");
+  });
+  await t.test("ChatGPT cannot complete with only the user's copy control", async () => {
+    await assert.rejects(run("chatgpt", chatHtml("Partial answer", { user: copyButton, copy: false })), /waiting for ChatGPT response completion/);
+  });
+  await t.test("ChatGPT reads all markdown blocks once", async () => {
+    const result = await run("chatgpt", chatHtml(markdown));
+    assert.equal(result.responseText, "First block\n\nSecond block");
+  });
+  await t.test("Grok reads all markdown blocks once", async () => {
+    const result = await run("grok", `
+      <button aria-label="Model: Auto">Auto</button><textarea aria-label="Message Grok"></textarea>
+      <button aria-label="Submit" onclick="document.body.append(document.querySelector('#turn').content.cloneNode(true))">Send</button>
+      <template id="turn"><div id="response-1"><div data-testid="assistant-message" class="prose"><span>Grok</span>${markdown}</div>
+        <button aria-label="Copy response"></button></div></template>
+    `);
+    assert.equal(result.responseText, "First block\n\nSecond block");
+  });
 });
 
 test("ChatGPT and Grok drivers preserve completed response with warnings when artifact capture throws", async (t) => {

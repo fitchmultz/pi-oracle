@@ -93,6 +93,17 @@ export function isTurnComplete(args: {
   );
 }
 
+/** Page-side function: read sibling markdown blocks without repeating nested wrappers. */
+export const READ_TURN_MARKDOWN_JS = String.raw`(container, selector) => {
+  if (!container) return "";
+  const blocks = Array.from(container.querySelectorAll(selector));
+  const topLevel = blocks.filter((block) => !blocks.includes(block.parentElement?.closest(selector)));
+  return (topLevel.length ? topLevel : [container])
+    .map((block) => (block.innerText || block.textContent || "").trim())
+    .filter(Boolean)
+    .join("\n\n");
+}`;
+
 /** Single source of truth for Grok's stop-button matcher (used by both grok.ts page eval and unit tests). */
 export const GROK_STOP_LABEL_PATTERN = "^stop$|\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b";
 const GROK_STOP_LABEL_RE = new RegExp(GROK_STOP_LABEL_PATTERN, "i");

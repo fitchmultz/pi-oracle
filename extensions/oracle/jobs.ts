@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { link, lstat, mkdir, rename, rm, watch, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -84,6 +85,7 @@ export interface ProcessLockInfo {
 
 export const TERMINAL_JOB_STATUSES = new Set<OracleJobStatus>(["complete", "failed", "cancelled"]);
 const TERM_ESCALATION_MS = 5_000;
+const LIVENESS_INTERVAL_MS = 15_000;
 
 export function isTerminalStatus(status: OracleJobStatus): boolean {
   return TERMINAL_JOB_STATUSES.has(status);
@@ -451,9 +453,9 @@ export async function spawnDetachedWorker(
   options: { agentDir?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ pid: number; startToken?: string; nonce: string }> {
   const nonce = randomUUID();
-  const child = spawn(process.execPath, [workerScriptPath, jobDir], {
+  const child = spawn(process.execPath, [workerScriptPath, jobDir, "--wait-for-launch"], {
     detached: true,
-    stdio: "ignore",
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: {
       ...scrubBrowserSubprocessEnv(process.env),
       ...(options.agentDir ? { PI_CODING_AGENT_DIR: options.agentDir } : {}),
@@ -461,24 +463,31 @@ export async function spawnDetachedWorker(
       PI_ORACLE_WORKER_NONCE: nonce,
     },
   });
-  child.unref();
-  if (!child.pid) {
-    throw new Error(`Failed to spawn detached Oracle worker for ${jobDir}`);
-  }
+  try {
+    await once(child, "spawn");
+    const pid = child.pid;
+    if (!pid) throw new Error(`Failed to spawn detached Oracle worker for ${jobDir}`);
 
-  const pid = child.pid;
-  const startToken = getProcessStartToken(pid);
-  const current = readJobFromDir(jobDir);
-  if (current && !isTerminalStatus(current.status) && !current.workerPid) {
-    await writeJsonAtomic(getJobJsonPath(jobDir), {
-      ...current,
-      workerPid: pid,
-      workerStartToken: startToken,
-      workerNonce: nonce,
-      updatedAt: new Date().toISOString(),
-    } satisfies OracleJob);
+    const startToken = getProcessStartToken(pid);
+    const current = readJobFromDir(jobDir);
+    if (current?.status === "queued" && !current.workerPid) {
+      await writeJsonAtomic(getJobJsonPath(jobDir), {
+        ...current,
+        workerPid: pid,
+        workerStartToken: startToken,
+        workerNonce: nonce,
+        updatedAt: new Date().toISOString(),
+      } satisfies OracleJob);
+    }
+    // The worker cannot claim the record until its launcher publishes the initial identity.
+    await new Promise<void>((resolveStart, rejectStart) => {
+      child.send("start", (error) => error ? rejectStart(error) : resolveStart());
+    });
+    return { pid, startToken, nonce };
+  } finally {
+    if (child.connected) child.disconnect();
+    child.unref();
   }
-  return { pid, startToken, nonce };
 }
 
 export function isJobWorkerAlive(job: OracleJob): boolean {
@@ -500,6 +509,11 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
   if (latest.workerPid && isTrackedProcessAlive(latest.workerPid, latest.workerStartToken)) {
     return latest;
   }
+  if (
+    latest.status === "queued" && !latest.workerPid &&
+    Date.now() - Date.parse(latest.createdAt) < LIVENESS_INTERVAL_MS &&
+    !isJobCancelRequested(jobDir)
+  ) return latest;
 
   // Also check if another live worker currently holds worker.lock.
   const lockPath = getWorkerLockPath(jobDir);
@@ -662,6 +676,7 @@ export interface JobWatcherOptions {
  */
 export class JobWatcher {
   private readonly watchers = new Map<string, AbortController>();
+  private readonly delivering = new Set<string>();
   private readonly options: JobWatcherOptions;
   private livenessTimer: NodeJS.Timeout | undefined;
   private livenessRunning = false;
@@ -718,8 +733,8 @@ export class JobWatcher {
     const current = await reconcileDeadWorker(job, this.options.agentDir);
     if (!isTerminalStatus(current.status)) return false;
 
+    if (!await this.deliverIfUnnotified(current)) return false;
     this.untrack(jobId);
-    await this.deliverIfUnnotified(current);
     return true;
   }
 
@@ -734,8 +749,9 @@ export class JobWatcher {
       const watcher = watch(jobDir, { signal: controller.signal, persistent: false });
       if (await this.checkJob(jobId)) return;
 
-      for await (const _event of watcher) {
+      for await (const event of watcher) {
         if (controller.signal.aborted) break;
+        if (event.filename && event.filename !== "job.json") continue;
         if (await this.checkJob(jobId)) break;
       }
     } catch (error) {
@@ -747,16 +763,23 @@ export class JobWatcher {
     }
   }
 
-  private async deliverIfUnnotified(job: OracleJob): Promise<void> {
+  private async deliverIfUnnotified(job: OracleJob): Promise<boolean> {
+    if (this.delivering.has(job.id)) return false;
     const jobDir = getJobDir(job.id, this.options.agentDir);
-    if (isJobNotified(jobDir)) return;
-    const claimed = await claimJobNotification(jobDir);
-    if (!claimed) return;
+    if (isJobNotified(jobDir)) return true;
+    this.delivering.add(job.id);
     try {
-      await this.options.onJobTerminal(job);
-    } catch (error) {
-      await releaseJobNotificationClaim(jobDir);
-      this.options.onError?.(error);
+      if (!await claimJobNotification(jobDir)) return true;
+      try {
+        await this.options.onJobTerminal(job);
+        return true;
+      } catch (error) {
+        await releaseJobNotificationClaim(jobDir);
+        this.options.onError?.(error);
+        return false;
+      }
+    } finally {
+      this.delivering.delete(job.id);
     }
   }
 
@@ -771,7 +794,7 @@ export class JobWatcher {
 
   private ensureLivenessTimer(): void {
     if (this.livenessTimer || this.disposed) return;
-    const intervalMs = this.options.livenessIntervalMs ?? 15_000;
+    const intervalMs = this.options.livenessIntervalMs ?? LIVENESS_INTERVAL_MS;
     this.livenessTimer = setInterval(() => {
       void this.runLivenessSweep();
     }, intervalMs);
