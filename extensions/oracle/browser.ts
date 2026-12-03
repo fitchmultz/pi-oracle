@@ -82,6 +82,44 @@ const SCRUBBED_AGENT_BROWSER_CONFIG_KEYS = new Set([
   "confirmInteractive",
 ]);
 
+const CA_CERT_CONFIG_KEYS = new Set(["caCert", "clearCaCert"]);
+
+// agent-browser@0.45.0 accepts --ca-cert / config caCert across platforms only for these non-browser commands;
+// local browser launches only support --ca-cert on Linux.
+const CA_CERT_CROSS_PLATFORM_COMMANDS = new Set(["install", "doctor", "read", "upgrade", "session"]);
+
+const GLOBAL_FLAGS_WITH_VALUE = new Set([
+  "--session",
+  "--session-name",
+  "--profile",
+  "--state",
+  "--args",
+  "--user-agent",
+  "--executable-path",
+  "--idle-timeout",
+  "--config",
+  "--proxy",
+  "--proxy-bypass",
+  "--ca-cert",
+  "--cdp",
+  "--provider",
+  "-p",
+]);
+
+function isCrossPlatformCaCertCommand(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return false;
+    if (GLOBAL_FLAGS_WITH_VALUE.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    return CA_CERT_CROSS_PLATFORM_COMMANDS.has(arg);
+  }
+  return true;
+}
+
 export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = { ...baseEnv };
   for (const key of SCRUBBED_BROWSER_ENV_KEYS) {
@@ -90,7 +128,10 @@ export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.e
   return next;
 }
 
-function readTrustedAgentBrowserConfig(baseEnv: NodeJS.ProcessEnv): Record<string, unknown> | undefined {
+function readTrustedAgentBrowserConfig(
+  baseEnv: NodeJS.ProcessEnv,
+  stripCaCert = false,
+): Record<string, unknown> | undefined {
   const explicitPath = baseEnv.AGENT_BROWSER_CONFIG?.trim();
   const home = baseEnv.HOME?.trim() || homedir();
   const candidate = explicitPath || (home ? join(home, ".agent-browser", "config.json") : "");
@@ -104,7 +145,7 @@ function readTrustedAgentBrowserConfig(baseEnv: NodeJS.ProcessEnv): Record<strin
     }
     const filtered: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key)) {
+      if (!SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key) && (!stripCaCert || !CA_CERT_CONFIG_KEYS.has(key))) {
         filtered[key] = value;
       }
     }
@@ -114,14 +155,21 @@ function readTrustedAgentBrowserConfig(baseEnv: NodeJS.ProcessEnv): Record<strin
   }
 }
 
+function expandHomePath(value: string, home: string): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return join(home, value.slice(2));
+  return value;
+}
+
 function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
+  const home = baseEnv.HOME?.trim() || homedir();
   const dataOverride = baseEnv.PI_ORACLE_DATA_DIR?.trim();
   if (dataOverride) {
-    return join(resolve(dataOverride), "agent-browser-config");
+    return join(resolve(expandHomePath(dataOverride, home)), "agent-browser-config");
   }
-  const home = baseEnv.HOME?.trim() || homedir();
-  const agentDir = baseEnv.PI_CODING_AGENT_DIR?.trim() || join(home, ".pi", "agent");
-  return join(resolve(agentDir), "oracle", "agent-browser-config");
+  const agentDir = baseEnv.PI_CODING_AGENT_DIR?.trim();
+  const resolvedAgentDir = agentDir ? resolve(expandHomePath(agentDir, home)) : join(home, ".pi", "agent");
+  return join(resolvedAgentDir, "oracle", "agent-browser-config");
 }
 
 function isOwnedPrivateDir(dirPath: string): boolean {
@@ -147,14 +195,19 @@ export function hasTrustedAgentBrowserCaCert(baseEnv: NodeJS.ProcessEnv = proces
 export function resolveAuthProfileDir(
   profileDir: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  // agent-browser rejects combining --ca-cert (or config caCert) with --profile;
-  // fall back to state-only interactive auth so corporate CA users can still sign in.
-  return hasTrustedAgentBrowserCaCert(baseEnv) ? undefined : profileDir;
+  // On Linux, browser launches preserve trusted caCert, which agent-browser rejects alongside --profile;
+  // fall back to state-only interactive auth there. On non-Linux, browser launches strip caCert because
+  // agent-browser only supports browser-trust --ca-cert on Linux, so --profile stays valid.
+  if (platform === "linux" && hasTrustedAgentBrowserCaCert(baseEnv)) {
+    return undefined;
+  }
+  return profileDir;
 }
 
-function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv): string {
-  const filtered = readTrustedAgentBrowserConfig(baseEnv);
+function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv, stripCaCert = false): string {
+  const filtered = readTrustedAgentBrowserConfig(baseEnv, stripCaCert);
   if (!filtered) {
     return AGENT_BROWSER_CONFIG_PATH;
   }
@@ -192,14 +245,21 @@ function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv): strin
   }
 }
 
-export function agentBrowserEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function agentBrowserEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: { stripCaCert?: boolean } = {},
+): NodeJS.ProcessEnv {
+  const stripCaCert = options.stripCaCert ?? false;
   const env = scrubBrowserSubprocessEnv(baseEnv);
   for (const key of SCRUBBED_AGENT_BROWSER_ENV_KEYS) {
     delete env[key];
   }
+  if (stripCaCert) {
+    delete env.AGENT_BROWSER_CA_CERT;
+  }
   // Pin an explicit config file so agent-browser never loads untrusted repo ./agent-browser.json,
   // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
-  env.AGENT_BROWSER_CONFIG = resolveTrustedAgentBrowserConfigPath(baseEnv);
+  env.AGENT_BROWSER_CONFIG = resolveTrustedAgentBrowserConfigPath(baseEnv, stripCaCert);
   return env;
 }
 
@@ -333,7 +393,9 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
-        env: agentBrowserEnv(options.env ?? process.env),
+        env: agentBrowserEnv(options.env ?? process.env, {
+          stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args),
+        }),
       },
       (error, stdout, stderr) => {
         if (settled) return;

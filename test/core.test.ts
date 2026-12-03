@@ -210,6 +210,31 @@ test("agent-browser ignores project config and ambient output formatting", async
       isolated.AGENT_BROWSER_CONFIG.startsWith(join(fakeHome, ".pi", "agent", "oracle", "agent-browser-config")),
       `expected private per-user config dir, got ${isolated.AGENT_BROWSER_CONFIG}`,
     );
+    // Tilde-prefixed PI_CODING_AGENT_DIR expands against HOME instead of writing into process.cwd().
+    const tildeEnv = agentBrowserEnv({
+      ...env,
+      HOME: fakeHome,
+      PI_CODING_AGENT_DIR: "~/custom-agent",
+    });
+    assert.ok(
+      tildeEnv.AGENT_BROWSER_CONFIG?.startsWith(join(fakeHome, "custom-agent", "oracle", "agent-browser-config")),
+      `expected tilde-expanded agent dir under HOME, got ${tildeEnv.AGENT_BROWSER_CONFIG}`,
+    );
+    // Stripping caCert for non-Linux browser launches removes AGENT_BROWSER_CA_CERT and config caCert while keeping proxy/CDP.
+    const strippedCa = agentBrowserEnv(
+      {
+        ...env,
+        HOME: fakeHome,
+        AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
+        AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+      },
+      { stripCaCert: true },
+    );
+    assert.equal(strippedCa.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
+    assert.equal(strippedCa.AGENT_BROWSER_CA_CERT, undefined);
+    assert.deepEqual(JSON.parse(await readFile(strippedCa.AGENT_BROWSER_CONFIG!, "utf8")), {
+      proxy: "http://proxy.internal:8080",
+    });
     // Tampering with a cached sanitized file is detected and overwritten atomically.
     await writeFile(isolated.AGENT_BROWSER_CONFIG, '{"executablePath":"/tmp/evil"}\n');
     const repaired = agentBrowserEnv({ ...env, HOME: fakeHome });
@@ -217,23 +242,52 @@ test("agent-browser ignores project config and ambient output formatting", async
       JSON.parse(await readFile(repaired.AGENT_BROWSER_CONFIG!, "utf8")),
       { proxy: "http://proxy.internal:8080", caCert: "/etc/ssl/corp-ca.pem" },
     );
-    // Auth omits --profile when caCert is active (env or config) to avoid agent-browser's CA+profile guard.
-    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }), undefined);
+    // On Linux, auth omits --profile when caCert is active (env or config); on macOS, caCert is stripped on browser launches so --profile stays valid.
+    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "linux"), undefined);
     assert.equal(
-      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home"), AGENT_BROWSER_CA_CERT: "/etc/ca.pem" }),
+      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home"), AGENT_BROWSER_CA_CERT: "/etc/ca.pem" }, "linux"),
       undefined,
     );
     assert.equal(
-      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home") }),
+      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home") }, "linux"),
       "/tmp/prof",
     );
-    // Live CLI confirms --profile + caCert is rejected while state-only auth (without --profile) clears the launch-mode guard.
-    const rejected = await runAgentBrowser(
-      ["--session", "oracle-ca-profile-guard", "--profile", join(root, "auth-prof"), "open", "about:blank"],
-      { env: { ...env, HOME: fakeHome }, timeoutMs: 10_000, allowFailure: true },
-    );
-    assert.notEqual(rejected.code, 0);
-    assert.match(rejected.stderr + rejected.stdout, /--ca-cert.*--profile|cannot use/i);
+    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "darwin"), "/tmp/prof");
+    // Live CLI verifies platform CA behavior: Linux rejects --profile + caCert, while non-Linux strips caCert so launch is not blocked by the Linux-only guard.
+    const shortSockDir = await mkdtemp(join("/tmp", "ora-s-"));
+    t.after(() => rm(shortSockDir, { recursive: true, force: true }));
+    if (process.platform === "linux") {
+      const rejected = await runAgentBrowser(
+        ["--session", "o-ca", "--profile", join(root, "auth-prof"), "open", "about:blank"],
+        { env: { ...env, HOME: fakeHome, AGENT_BROWSER_SOCKET_DIR: shortSockDir }, timeoutMs: 10_000, allowFailure: true },
+      );
+      assert.notEqual(rejected.code, 0);
+      assert.match(rejected.stderr + rejected.stdout, /--ca-cert.*--profile|cannot use/i);
+    } else {
+      const launchEnv = {
+        ...env,
+        HOME: fakeHome,
+        AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+        AGENT_BROWSER_SOCKET_DIR: shortSockDir,
+      };
+      const launch = await runAgentBrowser(
+        ["--session", "o-ca", "--profile", join(root, "auth-prof"), "open", "about:blank"],
+        { env: launchEnv, timeoutMs: 15_000, allowFailure: true },
+      );
+      try {
+        const combined = launch.stderr + launch.stdout;
+        assert.doesNotMatch(combined, /--ca-cert|supported only on Linux/i);
+        if (!/no compatible browser|chrome.*not found|no chrome/i.test(combined)) {
+          assert.equal(launch.code, 0, combined);
+        }
+      } finally {
+        await runAgentBrowser(["--session", "o-ca", "close"], {
+          env: launchEnv,
+          timeoutMs: 5_000,
+          allowFailure: true,
+        });
+      }
+    }
     // Live CLI still emits plain text even though user config had json:true.
     const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
       env: { ...env, HOME: fakeHome },
