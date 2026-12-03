@@ -83,9 +83,9 @@
     "modern-tar": "^0.8.7"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=1.8.0",
-    "@earendil-works/pi-coding-agent": ">=1.8.0",
-    "@earendil-works/pi-tui": ">=1.8.0",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "devDependencies": {
