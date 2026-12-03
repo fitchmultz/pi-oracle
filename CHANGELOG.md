@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.44 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: keep host-provided Pi peers as wildcard (*) (PEA-241) (#115) ([adf6c16](https://github.com/fitchmultz/pi-oracle/commit/adf6c160ef8b128a2282b16c55c7ecdc3359179a))
+
+### What's Changed
+* fix: keep host-provided Pi peers as wildcard (*) (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/115
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.43...v0.7.44
+
 ## 0.7.43 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
