@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.42 - 2026-12-03
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: isolate agent-browser config, fix nested archive ignores, multi-block scraping, worker handoff/admission, and command validation (#113) ([4820c9e](https://github.com/fitchmultz/pi-oracle/commit/4820c9ee9990987a2e2d93989b34c704e4fc8c9b))
+
+### What's Changed
+* fix: isolate agent-browser config, fix nested archive ignores, multi-block scraping, worker handoff/admission, and command validation by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/113
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.41...v0.7.42
+
 ## 0.7.41 - 2026-11-30
 
 <!-- npm-release:unreleased:start -->
