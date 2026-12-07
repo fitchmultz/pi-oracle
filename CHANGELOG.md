@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.7.45 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- ci: standardize fleet automation refs and Node tooling (#116) ([e22afd3](https://github.com/fitchmultz/pi-oracle/commit/e22afd337f54fea8a996cf01f72f54efd8f0fc7c))
+
+### What's Changed
+* ci: standardize fleet automation refs on @main by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/116
+* chore(docs): audit, enforce, and ablate unstructured agent docs by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/117
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.44...v0.7.45
+
 ## 0.7.44 - 2026-12-03
 
 <!-- npm-release:unreleased:start -->
