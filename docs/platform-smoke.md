@@ -1,147 +1,24 @@
 # pi-oracle Crabbox platform smoke
 
-`pi-oracle` uses Crabbox for the local release-blocking platform gate. The gate runs on Apple Silicon macOS and Ubuntu Linux and is meant to catch broken package installs, platform assumptions, and real `pi` tool-call failures before push or publish.
+Crabbox runs the packed-tarball platform smoke across `macos` (Apple Silicon) and `ubuntu` (`platform-smoke.config.mjs`, `scripts/platform-smoke.mjs`, `scripts/oracle-real-smoke.mjs`).
 
-## Source of truth
+## Prerequisites
 
-- Config: [`../platform-smoke.config.mjs`](../platform-smoke.config.mjs)
-- CLI: [`../scripts/platform-smoke.mjs`](../scripts/platform-smoke.mjs)
-- Target runner: [`../scripts/platform-smoke/targets.mjs`](../scripts/platform-smoke/targets.mjs)
-- Real runtime smoke: [`../scripts/oracle-real-smoke.mjs`](../scripts/oracle-real-smoke.mjs)
-- Artifact root: `.artifacts/platform-smoke/` (gitignored)
+- **Crabbox `>=0.26.0`:** `brew install openclaw/tap/crabbox` (override binary with `PI_ORACLE_SMOKE_CRABBOX` or `PLATFORM_SMOKE_CRABBOX`).
+- **macOS target:** Remote Login enabled (`ssh $USER@localhost` non-interactive with `node`, `npm`, `git`, `rsync` on `PATH`; custom SSH port via `PI_ORACLE_SMOKE_MAC_PORT` or `PLATFORM_SMOKE_MAC_PORT`).
+- **Ubuntu target:** Docker running with image `pi-oracle-platform-smoke:node24.22.3` (`docker build -t pi-oracle-platform-smoke:node24.22.3 -f scripts/platform-smoke/Dockerfile.ubuntu .`; override via `PI_ORACLE_SMOKE_UBUNTU_IMAGE` or `PLATFORM_SMOKE_UBUNTU_IMAGE`).
 
-Required targets: `macos`, `ubuntu`.
-Required suites: `platform-build`, `real-extension`.
-Crabbox baseline: `0.26.0` or newer.
+## Validation commands
 
-## Required local setup
-
-Install Crabbox with Homebrew and keep it on `PATH`:
-
-```bash
-brew install openclaw/tap/crabbox
-crabbox --version
-crabbox providers
-```
-
-`PLATFORM_SMOKE_CRABBOX` is the reusable binary override. `PI_ORACLE_SMOKE_CRABBOX` is a project-specific alias and wins when both are set.
-
-Target setup:
-
-- macOS: Remote Login enabled; noninteractive `ssh $USER@localhost` works; `node`, `npm`, `git`, and `rsync` are on the SSH PATH (`agent-browser` and `modern-tar` install as npm dependencies, and zstd compression uses Node 24's built-in `node:zlib`). Use `PI_ORACLE_SMOKE_MAC_PORT` or `PLATFORM_SMOKE_MAC_PORT` for a non-default SSH port.
-- Ubuntu: Docker is running and the configured image (`PI_ORACLE_SMOKE_UBUNTU_IMAGE`, default `pi-oracle-platform-smoke:node24.22.3`) has `node`, `npm`, `git`, and `rsync` on PATH. The Dockerfile preserves the Ubuntu base and replaces its Node executable with the checksum-pinned official Node 24.22.3 executable. Build the local image when needed with `docker build -t pi-oracle-platform-smoke:node24.22.3 -f scripts/platform-smoke/Dockerfile.ubuntu .`.
-
-Real runtime suite auth:
-
-- Default deterministic installed-tool smoke does not require provider API keys.
-- Provider/model defaults remain `zai/glm-5.2` for optional model-agent debugging.
-- Set `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` to run the slower model-agent path; then the provider auth env is required (`ZAI_API_KEY` by default, reported only as present/redacted).
-- Override with `PI_ORACLE_REAL_TEST_PROVIDER` and `PI_ORACLE_REAL_TEST_MODEL`; auth variable names live in `platform-smoke.config.mjs`.
-
-## Canonical validation workflows
-
-Use the narrowest workflow that proves the change. Do not run the full platform matrix for ordinary edits when the local gate and cheap invariants prove the change.
-
-| Situation | Canonical command(s) | What it proves |
+| Scope | Command | Notes |
 | --- | --- | --- |
-| Everyday local iteration | `npm run verify:oracle` | Worker build, extension bundle, platform-smoke invariants, type checks, `test:core`/`test:runtime`/`test:providers`/`test:extension`/`test:native`, and package dry-run pass locally. |
-| Platform-sensitive change | `node scripts/platform-smoke.mjs doctor --target <target>`, then `node scripts/platform-smoke.mjs run --target <target> --suite <suite>` | Target setup is ready and the affected platform/suite works without paying for unrelated targets. |
-| Platform matrix proof | `npm run smoke:platform:all` | Doctor-first packed-install proof passes on every required target and suite. |
-| Publish/release gate | `npm run release:check` | Local verification (`verify:oracle`) passes, then the doctor-first platform matrix (`smoke:platform:all`) passes. |
+| Everyday local gate | `npm run verify:oracle` | Worker bundle, extension bundle check, smoke invariants, `tsc --noEmit`, unit/native tests, and `pack:check`. |
+| Single target / suite | `node scripts/platform-smoke.mjs doctor --target <macos\|ubuntu>` then `node scripts/platform-smoke.mjs run --target <target> [--suite <platform-build\|real-extension>]` | Use for platform-sensitive changes (archiver, process locks, browser binary resolution, packaging, smoke harness). |
+| Full release gate | `npm run release:check` | Runs `verify:oracle` then doctor-first `smoke:platform:all` across `macos,ubuntu` (`prepublishOnly`). |
+| Source debug only | `npm run smoke:real:source` | Loads `extensions/oracle/index.ts` via `pi -e`; not release proof. |
 
-Platform-sensitive changes include archive behavior, process cleanup, runtime/browser profile handling, package metadata, Crabbox harness code, or anything that may differ across Apple Silicon macOS/Linux.
+Set `PI_ORACLE_RELEASE_TARBALL` (and optional `PI_ORACLE_RELEASE_SHA256`) to test a retained release candidate tarball; hosted release qualification (`.github/workflows/release-platform.yml`) runs both suites natively on macOS and Ubuntu.
 
-## Commands
+Default `real-extension` smoke installs the packed tarball into a clean trusted Pi project (`pi install -l ./node_modules/pi-oracle --approve`) and executes deterministic `/oracle-status` through Pi's loader with zero provider keys. Opt into live model-agent or negative-symlink smoke debugging only when needed via `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` (`ZAI_API_KEY` / `PI_ORACLE_REAL_TEST_PROVIDER` / `PI_ORACLE_REAL_TEST_MODEL`) or `PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK=1`.
 
-Doctor is mandatory before the full platform matrix. The canonical all-target platform command enforces that:
-
-```bash
-npm run smoke:platform:all
-```
-
-Focused commands:
-
-```bash
-node scripts/platform-smoke.mjs doctor --target macos
-npm run smoke:platform:macos
-node scripts/platform-smoke.mjs doctor --target ubuntu
-npm run smoke:platform:ubuntu
-```
-
-`doctor --target` checks the selected targets' providers and tools; without it,
-doctor still checks every required target. In split hosted jobs, run a scoped
-doctor on each target before its suites.
-
-Full release gate:
-
-```bash
-npm run release:check
-```
-
-`release:check` runs `verify:oracle` followed by `smoke:platform:all`, matching the release order: cheap local harness/test checks, doctor, full matrix, then artifact review. `prepublishOnly` runs `npm run release:check`.
-
-For an already prepared release candidate, set `PI_ORACLE_RELEASE_TARBALL` to its local tarball before running the matrix. Set `PI_ORACLE_RELEASE_SHA256` to the prepared candidate's SHA-256 when one is available; the runner checks it before transfer. Each suite still checks that the source packs, but installs the retained candidate. Crabbox transfers a temporary copy and each target verifies its SHA-256 before use; the suite evidence records the verified hash.
-
-The reusable [hosted platform qualification](../.github/workflows/release-platform.yml) runs each target on its native GitHub-hosted OS. It verifies the shared candidate receipt and source before and after both suites, and retains the per-target evidence.
-
-## What `platform-build` proves
-
-On each required target, `platform-build`:
-
-1. checks Node major version against `nodeValidationMajor`;
-2. runs `npm ci`;
-3. resolves bundled `agent-browser` from `node_modules/.bin` after `npm ci`;
-4. runs `npm run verify:oracle:platform`, the platform-focused gate for worker bundle, extension syntax, platform-smoke invariants, real-smoke script syntax, unit/integration tests, and package dry-run;
-5. runs `npm pack`;
-6. creates a fresh target-local pi project;
-7. runs `npm install --no-save <packed tarball>`;
-8. runs `pi install -l ./node_modules/pi-oracle --approve` so Pi 0.79+ project-trust gating intentionally trusts the temporary fixture;
-9. runs `pi list --approve`;
-10. asserts the installed package came from `node_modules/pi-oracle` and did not use `pi -e` / source-extension shortcuts.
-
-## What `real-extension` proves
-
-`real-extension` is required release proof. It runs `npm run smoke:real:packed` on each target, which:
-
-1. packs this checkout with `npm pack`;
-2. installs the tarball into a clean pi project;
-3. runs `pi install -l ./node_modules/pi-oracle --approve`;
-4. asserts `pi list --approve` shows the packed install path;
-5. executes the deterministic `/oracle-status` command through the installed extension's Pi loader;
-6. asserts the command output came from the loaded packed extension and that the safe default path created no oracle job.
-
-The default runtime suite executes a deterministic command through the installed extension's Pi loader so platform proof is bounded instead of waiting on a model turn. Set `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` only when you specifically need to debug the slower model-agent path. Symlink escape rejection and other negative archive cases are covered by `npm run test:core`; the optional second-agent negative check is available with `PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK=1` when debugging that path.
-
-For inner-loop/debug only, use:
-
-```bash
-npm run smoke:real:source
-```
-
-That source-mode smoke loads `extensions/oracle/index.ts` with `pi --approve --no-extensions -e`; it is useful while developing but is not release proof.
-
-## Artifacts
-
-Each suite writes reviewable evidence under:
-
-```text
-.artifacts/platform-smoke/<run-id>/<target>/<suite>/
-  summary.json
-  target.json
-  suite.json
-  command.txt
-  exit-code.txt
-  crabbox.stdout.txt
-  crabbox.stderr.txt
-  crabbox.timing.json
-  crabbox.stop.stdout.txt
-  crabbox.stop.stderr.txt
-  crabbox.stop.exit-code.txt
-  assertions.json
-  artifact-manifest.json
-  failures.md            # only on failure
-```
-
-`platform-build` also writes packed install extracts (`packed-tarball.txt`, `packed-node-install.*`, `pi-install.*`, `pi-list.*`). Passing suites require `summary.ok === true`, `assertions.ok === true`, and `artifact-manifest.missing.length === 0`.
-
-Artifacts are local evidence only. Do not commit or share them without redaction. Secret scans fail on bearer/API-key/cookie-like values.
+Evidence writes to gitignored `.artifacts/platform-smoke/<run-id>/<target>/<suite>/` with automatic bearer/API-key/cookie secret scanning; do not commit or share raw artifacts without redaction.

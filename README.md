@@ -1,6 +1,6 @@
 # pi-oracle
 
-ChatGPT and Grok web-oracle extension for [Pi](https://github.com/badlogic/pi-mono). Archive project context, dispatch long-running web oracle queries asynchronously, continue conversations in the same provider thread, capture generated downloadable artifacts, and automatically wake your Pi session when results arrive.
+ChatGPT and Grok web-oracle extension for [Pi](https://github.com/earendil-works/pi). Archive project context, dispatch long-running web oracle queries asynchronously, continue conversations in the same provider thread, capture generated downloadable artifacts, and automatically wake your Pi session when results arrive.
 
 ## Highlights
 
