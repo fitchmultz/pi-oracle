@@ -11,8 +11,8 @@ Workflow:
    - Archive `["."]` for broad/architectural questions (staying within **512 MB** `.tar.zst` for ChatGPT or **150 MB** `.tar.gz` for Grok; `.gitignore`, `.git`, `.pi`, and secrets are excluded automatically).
    - When uncommitted changes matter, include `git status` / `git diff` context in `prompt` since `.git` is excluded.
 4. Call `oracle_submit` with `prompt`, `files`, and any requested `provider`, `tier`, `mode`, or `chatGptConversationId`.
-5. If `oracle_submit` fails with `code: "archive_too_large"`, narrow `files` using `topDirectories` and retry once; on any other error, stop and report it.
-6. Reply with a terse dispatch summary naming the job ID and response path, then end your turn (the session wakes automatically on completion).
+5. If `oracle_submit` fails with `code: "archive_too_large"`, narrow `files` using `topDirectories` and retry once; if the retry fails or `oracle_submit` returns any other error, stop and report it instead of announcing dispatch.
+6. After `oracle_submit` succeeds, reply with a terse dispatch summary naming the job ID and response path, then end your turn (the session wakes automatically on completion).
 
 User request:
 $@
