@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.46 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(deps): override transitive minimatch to 11.0.10 (#118) ([6813868](https://github.com/fitchmultz/pi-oracle/commit/6813868f3241c7d53e2b9eb0721ef3c2c0247e56))
+
+### What's Changed
+* chore(deps): override transitive minimatch to 11.0.10 by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/118
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.45...v0.7.46
+
 ## 0.7.45 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->
