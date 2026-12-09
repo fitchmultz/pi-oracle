@@ -4,9 +4,10 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, truncateHead, truncateLine, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { CANCEL_OUTPUT, PREFLIGHT_OUTPUT, READ_OUTPUT, STATUS_OUTPUT, SUBMIT_OUTPUT } from "./tool-output.ts";
 import { archiveFilenameForJob, createContextArchive, OracleArchiveTooLargeError } from "./archive.ts";
 import { authenticateProvider, hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
 import { resolveAgentBrowserCommand } from "./browser.ts";
@@ -351,7 +352,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       chatGptConversationId: Type.Optional(
         Type.String({ description: "Existing browser-created ChatGPT conversation ID or https://chatgpt.com/c/... URL." }),
       ),
-    }),
+    }, { additionalProperties: false }),
+    outputSchema: PREFLIGHT_OUTPUT,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const config = getConfig(ctx);
       let provider: OracleProvider;
@@ -512,11 +514,6 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           description: "ChatGPT power tier: instant, medium, high, extra_high, or pro.",
         }),
       ),
-      preset: Type.Optional(
-        Type.String({
-          description: "Alias for ChatGPT tier (supports legacy preset names such as pro_extended or thinking_light).",
-        }),
-      ),
       mode: Type.Optional(
         StringEnum([...GROK_MODES], {
           description: "Grok mode: auto, fast, expert, build, or heavy.",
@@ -526,7 +523,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       chatGptConversationId: Type.Optional(
         Type.String({ description: "Existing ChatGPT conversation ID or https://chatgpt.com/c/... URL to continue." }),
       ),
-    }),
+    }, { additionalProperties: false }),
+    outputSchema: SUBMIT_OUTPUT,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const abortedResponse = () => {
         const err = { code: "aborted", message: "Oracle job submission aborted before dispatch." };
@@ -611,7 +609,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       let mode: GrokMode | undefined;
       try {
         if (provider === "chatgpt") {
-          tier = normalizeChatGptTier(params.tier ?? params.preset, config.defaults.chatgptTier);
+          tier = normalizeChatGptTier(params.tier, config.defaults.chatgptTier);
         } else {
           mode = normalizeGrokMode(params.mode, config.defaults.grokMode);
         }
@@ -779,14 +777,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     },
     renderCall(args, theme) {
       const target = typeof args.provider === "string" ? args.provider : "default";
-      const model =
-        typeof args.tier === "string"
-          ? args.tier
-          : typeof args.preset === "string"
-            ? args.preset
-            : typeof args.mode === "string"
-              ? args.mode
-              : "";
+      const model = args.tier ?? args.mode ?? "";
       const scope = args.files?.length ? ` [${args.files.slice(0, 3).join(", ")}${args.files.length > 3 ? ", …" : ""}]` : "";
       return new Text(
         theme.fg("toolTitle", "oracle_submit ") +
@@ -832,7 +823,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       jobId: Type.Optional(Type.String({ description: "Optional job ID or unambiguous prefix." })),
       includeAllProjects: Type.Optional(Type.Boolean({ description: "Include jobs from other projects." })),
       limit: Type.Optional(Type.Number({ description: "Maximum jobs to return (default 20)." })),
-    }),
+    }, { additionalProperties: false }),
+    outputSchema: STATUS_OUTPUT,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const config = getConfig(ctx);
       if (params.jobId) {
@@ -893,7 +885,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     description: "Read the saved response, conversation URL, and downloaded artifacts for an Oracle job.",
     parameters: Type.Object({
       jobId: Type.String({ description: "Job ID or unambiguous prefix." }),
-    }),
+    }, { additionalProperties: false }),
+    outputSchema: READ_OUTPUT,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
       if (!found) {
@@ -917,7 +910,12 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text }], details: payload, structuredContent: payload, isError: true };
       }
 
-      const responseText = existsSync(job.responsePath) ? readFileSync(job.responsePath, "utf8").trim() : "";
+      const response = existsSync(job.responsePath) ? readFileSync(job.responsePath, "utf8").trim() : "";
+      const preview = truncateHead(response);
+      // Keep a prefix even when the first line alone exceeds Pi's byte budget.
+      const responseText = preview.firstLineExceedsLimit
+        ? truncateLine(response, DEFAULT_MAX_BYTES / 4).text
+        : preview.content;
       const payload = toJsonObject({
         jobId: job.id,
         provider: job.provider,
@@ -929,6 +927,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         artifacts: job.artifacts,
         artifactWarnings: job.artifactWarnings,
         responseText,
+        responseTruncated: preview.truncated,
       });
       const text = [
         `Oracle job ${job.id} (${modelLabel(job)})`,
@@ -938,6 +937,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           : []),
         "",
         responseText || "(empty response)",
+        ...(preview.truncated ? [`[Response truncated. Read the full response at ${job.responsePath}.]`] : []),
       ].join("\n");
       return { content: [{ type: "text", text }], details: payload, structuredContent: payload };
     },
@@ -949,7 +949,8 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     description: "Cancel an active Oracle job and stop its detached worker process.",
     parameters: Type.Object({
       jobId: Type.String({ description: "Job ID or unambiguous prefix." }),
-    }),
+    }, { additionalProperties: false }),
+    outputSchema: CANCEL_OUTPUT,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
       if (!found) {

@@ -132,29 +132,6 @@ const PROVIDER_ALIASES: Readonly<Record<string, OracleProvider>> = {
   "x ai": "grok",
 };
 
-const CHATGPT_TIER_ALIASES: Readonly<Record<string, ChatGptTier>> = {
-  instant: "instant",
-  "instant auto switch": "instant",
-  "instant auto switch to thinking enabled": "instant",
-  medium: "medium",
-  light: "medium",
-  standard: "medium",
-  thinking: "medium",
-  "thinking light": "medium",
-  "thinking standard": "medium",
-  high: "high",
-  extended: "high",
-  "thinking extended": "high",
-  "extra high": "extra_high",
-  heavy: "extra_high",
-  "thinking heavy": "extra_high",
-  pro: "pro",
-  "6 pro": "pro",
-  "gpt 6 pro": "pro",
-  "pro standard": "pro",
-  "pro extended": "pro",
-};
-
 const GROK_MODE_ALIASES: Readonly<Record<string, GrokMode>> = {
   auto: "auto",
   fast: "fast",
@@ -187,7 +164,7 @@ export function normalizeChatGptTier(value: unknown, fallback?: ChatGptTier): Ch
   if (typeof value !== "string") {
     throw new Error(`ChatGPT tier must be a string (${CHATGPT_TIERS.join(", ")}).`);
   }
-  const matched = CHATGPT_TIER_ALIASES[normalizeLookupKey(value)];
+  const matched = CHATGPT_TIERS.find((tier) => tier === value);
   if (!matched) {
     throw new Error(`Unknown ChatGPT tier "${value}". Use one of: ${CHATGPT_TIERS.join(", ")}.`);
   }
@@ -276,7 +253,7 @@ function applySafeOverrides(target: OracleConfig, raw: Record<string, unknown>, 
     if (raw.defaults.provider !== undefined) {
       target.defaults.provider = normalizeProvider(raw.defaults.provider);
     }
-    const rawTier = raw.defaults.chatgptTier ?? raw.defaults.preset;
+    const rawTier = raw.defaults.chatgptTier;
     if (rawTier !== undefined) {
       target.defaults.chatgptTier = normalizeChatGptTier(rawTier);
     }
@@ -371,9 +348,8 @@ function applyPrivilegedOverrides(target: OracleConfig, raw: Record<string, unkn
     if (raw.auth.pollMs !== undefined) {
       target.auth.pollMs = positiveInt(raw.auth.pollMs, `${source}: auth.pollMs`);
     }
-    const timeout = raw.auth.timeoutMs ?? raw.auth.bootstrapTimeoutMs;
-    if (timeout !== undefined) {
-      target.auth.timeoutMs = positiveInt(timeout, `${source}: auth.timeoutMs`);
+    if (raw.auth.timeoutMs !== undefined) {
+      target.auth.timeoutMs = positiveInt(raw.auth.timeoutMs, `${source}: auth.timeoutMs`);
     }
   }
 }
@@ -394,28 +370,17 @@ export function loadOracleConfig(cwd: string, options: LoadOracleConfigOptions =
     cleanup: { ...DEFAULT_ORACLE_CONFIG.cleanup },
   };
 
-  const globalCandidates = [join(agentDir, "oracle.json"), join(agentDir, "extensions", "oracle.json")];
-  for (const candidate of globalCandidates) {
-    const raw = readJsonObject(candidate);
-    if (raw) {
-      applySafeOverrides(config, raw, candidate);
-      applyPrivilegedOverrides(config, raw, candidate);
-      break;
-    }
+  const globalPath = join(agentDir, "oracle.json");
+  const globalConfig = readJsonObject(globalPath);
+  if (globalConfig) {
+    applySafeOverrides(config, globalConfig, globalPath);
+    applyPrivilegedOverrides(config, globalConfig, globalPath);
   }
 
   if (options.projectTrusted === true) {
-    const projectCandidates = [
-      join(cwd, CONFIG_DIR_NAME, "oracle.json"),
-      join(cwd, CONFIG_DIR_NAME, "extensions", "oracle.json"),
-    ];
-    for (const candidate of projectCandidates) {
-      const raw = readJsonObject(candidate);
-      if (raw) {
-        applySafeOverrides(config, raw, candidate);
-        break;
-      }
-    }
+    const projectPath = join(cwd, CONFIG_DIR_NAME, "oracle.json");
+    const projectConfig = readJsonObject(projectPath);
+    if (projectConfig) applySafeOverrides(config, projectConfig, projectPath);
   }
 
   return config;

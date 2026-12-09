@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { createAgentSession, createCodemodeExtension, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 // Unlike the sanity harness, command dispatch and session lifecycle here are native Pi.
-// Never call oracle_auth/oracle_submit: browser/provider qualification is a separate gate.
+// Do not launch browser jobs here; the codemode probe submits an empty prompt and verifies rejection.
 test("native Oracle dispatch handles user prompts and idle custom completions without external jobs", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-native-"));
   const agentDir = join(root, "agent");
@@ -35,22 +35,36 @@ test("native Oracle dispatch handles user prompts and idle custom completions wi
   const starts = [];
   const loader = new DefaultResourceLoader({ cwd: root, agentDir, settingsManager,
     noExtensions: true, noSkills: true, noThemes: true, noContextFiles: true,
-    extensionFactories: [(pi) => {
+    extensionFactories: [createCodemodeExtension(), (pi) => {
       pi.on("before_agent_start", (event) => { starts.push(event); });
     }],
     additionalExtensionPaths: [fileURLToPath(new URL("../", import.meta.url))] });
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
-  assert.equal(loader.getExtensions().extensions.length, 2);
+  assert.equal(loader.getExtensions().extensions.length, 3);
   assert.deepEqual(loader.getPrompts().prompts.map((prompt) => prompt.name).sort(), ["oracle", "oracle-followup"]);
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
     modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false });
   const faux = fauxProvider();
-  faux.setResponses([fauxAssistantMessage("user handled"), fauxAssistantMessage("completion handled")]);
+  faux.setResponses([
+    fauxAssistantMessage("user handled"),
+    fauxAssistantMessage("completion handled"),
+    fauxAssistantMessage([fauxToolCall("codemode", {
+      code: [
+        "const preflight = await tools.oracle_preflight({});",
+        'const submit = await tools.oracle_submit({ prompt: "", tier: "instant" });',
+        "const status = await tools.oracle_status({});",
+        'const read = await tools.oracle_read({ jobId: "missing" });',
+        'const cancel = await tools.oracle_cancel({ jobId: "missing" });',
+        'text("oracle-results:" + JSON.stringify([preflight.ready, submit.code, status.jobs, read.code, cancel.code]));',
+      ].join("\n"),
+    }, { id: "oracle-codemode-test" })], { stopReason: "toolUse" }),
+    fauxAssistantMessage("Codemode complete"),
+  ]);
   modelRuntime.registerNativeProvider(faux.provider);
   const { session } = await createAgentSession({ cwd: root, agentDir, modelRuntime, resourceLoader: loader,
     model: faux.getModel(),
-    settingsManager, sessionManager: SessionManager.inMemory(root), noTools: "builtin" });
+    settingsManager, sessionManager: SessionManager.inMemory(root), tools: ["codemode", "oracle_*"] });
   const errors = [];
   try {
     await session.bindExtensions({ mode: "json", onError: (error) => errors.push(error) });
@@ -84,6 +98,16 @@ test("native Oracle dispatch handles user prompts and idle custom completions wi
     assert.deepEqual(await readdir(jobsDir), [], "status must not submit a browser job");
     assert.deepEqual(errors, []);
     assert.match(JSON.stringify(output[0].content), /chatgpt: not signed in/);
+    await session.prompt("Check the Oracle structured tool results.");
+    const result = session.agent.state.messages.find((message) =>
+      message.role === "toolResult" && message.toolCallId === "oracle-codemode-test");
+    assert.ok(result);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    const text = result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
+    const values = /^oracle-results:(.+)$/m.exec(text)?.[1];
+    assert.ok(values, text);
+    assert.deepEqual(JSON.parse(values), [false, "empty_prompt", [], "job_not_found", "job_not_found"]);
+    assert.deepEqual(await readdir(jobsDir), [], "codemode probe must not spawn an external job");
   } finally {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();

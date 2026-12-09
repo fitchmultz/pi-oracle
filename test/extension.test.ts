@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore, validateToolArguments } from "@earendil-works/pi-ai";
+import { Check } from "typebox/value";
 import {
   createAgentSession,
+  DEFAULT_MAX_BYTES,
   DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
@@ -130,14 +132,41 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     const submit = findTool("oracle_submit");
     const readTool = findTool("oracle_read");
     const cancelTool = findTool("oracle_cancel");
+    const statusTool = findTool("oracle_status");
+    const catalog = new Map(session.getAllTools().map((tool) => [tool.name, tool]));
+    const validInputs: Record<string, Record<string, string | number>> = {
+      oracle_preflight: { provider: "chatgpt" },
+      oracle_submit: { prompt: "test", tier: "instant" },
+      oracle_status: { limit: 2 },
+      oracle_read: { jobId: "test" },
+      oracle_cancel: { jobId: "test" },
+    };
+    for (const [name, args] of Object.entries(validInputs)) {
+      const tool = catalog.get(name);
+      assert.ok(tool?.outputSchema, `${name} should publish a schema`);
+      assert.throws(
+        () => validateToolArguments(tool, {
+          type: "toolCall", id: name, name, arguments: { ...args, misspelled: true },
+        }),
+        /misspelled: unknown field/,
+      );
+    }
+    const verifyOutput = (name: string, result: { structuredContent?: unknown }) => {
+      const schema = catalog.get(name)?.outputSchema;
+      assert.ok(schema);
+      assert.ok(Check(schema, result.structuredContent), `${name}: ${JSON.stringify(result.structuredContent)}`);
+    };
+
 
     // Unauthenticated preflight reports ready: false cleanly.
     const unauth = await preflight.execute("c1", { provider: "chatgpt" });
     assert.equal((unauth.structuredContent as { ready?: boolean }).ready, false);
+    verifyOutput("oracle_preflight", unauth);
 
     // Unauthenticated submit returns isError: true.
     const unauthSubmit = await submit.execute("c2", { prompt: "hi", files: ["."], provider: "chatgpt" });
     assert.equal(unauthSubmit.isError, true);
+    verifyOutput("oracle_submit", unauthSubmit);
 
     // Seed auth state, verify preflight ready: true, submit job, and wait for detached TS worker completion.
     await writeFile(getOracleStatePath("chatgpt"), JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }));
@@ -202,6 +231,7 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     });
     const ready = await preflight.execute("c3", { provider: "chatgpt" });
     assert.equal((ready.structuredContent as { ready?: boolean }).ready, true);
+    verifyOutput("oracle_preflight", ready);
 
     // Fresh jobs without files are rejected cleanly.
     const noFiles = await submit.execute("c3b", { prompt: "Review without files", provider: "chatgpt" });
@@ -226,7 +256,7 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     abortedCtrl.abort();
     const abortedSubmit = await submit.execute(
       "c3e",
-      { prompt: "Should abort", files: ["README.md"], provider: "chatgpt", preset: "instant" },
+      { prompt: "Should abort", files: ["README.md"], provider: "chatgpt", tier: "instant" },
       abortedCtrl.signal,
     );
     assert.equal(abortedSubmit.isError, true);
@@ -235,11 +265,13 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
 
     const dispatched = await submit.execute(
       "c4",
-      { prompt: "Review README", files: ["README.md"], provider: "chatgpt", preset: "instant" },
+      { prompt: "Review README", files: ["README.md"], provider: "chatgpt", tier: "instant" },
     );
     assert.notEqual(dispatched.isError, true, JSON.stringify(dispatched.content));
     const jobId = (dispatched.structuredContent as { jobId: string }).jobId;
     assert.ok(jobId);
+    verifyOutput("oracle_submit", dispatched);
+    assert.equal(readJob(jobId)?.tier, "instant");
 
     for (let i = 0; i < 60; i += 1) {
       const current = readJob(jobId);
@@ -251,10 +283,28 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     const readRes = await readTool.execute("c5", { jobId: jobId.slice(0, 8) });
     assert.notEqual(readRes.isError, true);
     assert.equal((readRes.structuredContent as { responseText?: string }).responseText, "Extension test oracle reply.");
+    verifyOutput("oracle_read", readRes);
+    verifyOutput("oracle_status", await statusTool.execute("status-job", { jobId }));
+    verifyOutput("oracle_status", await statusTool.execute("status-list", {}));
+
+    const responsePath = readJob(jobId)?.responsePath;
+    assert.ok(responsePath);
+    const longReply = "😺".repeat(DEFAULT_MAX_BYTES) + " End of full reply.";
+    await writeFile(responsePath, longReply);
+    const longRead = await readTool.execute("long-read", { jobId });
+    verifyOutput("oracle_read", longRead);
+    const longPayload = longRead.structuredContent as { responseText: string; responseTruncated: boolean; responsePath: string };
+    assert.ok(longPayload.responseTruncated);
+    assert.equal(longPayload.responsePath, responsePath);
+    assert.ok(longPayload.responseText.length > 0 && longReply.startsWith(longPayload.responseText.replace(/\.\.\. \[truncated\]$/, "")));
+    assert.ok(Buffer.byteLength(longPayload.responseText) <= DEFAULT_MAX_BYTES);
+    assert.ok(!longRead.content.some((part) => part.type === "text" && part.text.includes("End of full reply.")));
+    assert.equal(await readFile(responsePath, "utf8"), longReply);
 
     // Cancelling an already-complete job reports not cancellable instead of claiming cancellation.
     const cancelDone = await cancelTool.execute("c6", { jobId: jobId.slice(0, 8) });
     assert.equal((cancelDone.structuredContent as { cancelled?: boolean }).cancelled, false);
+    verifyOutput("oracle_cancel", cancelDone);
     assert.match(cancelDone.content[0]!.type === "text" ? cancelDone.content[0]!.text : "", /not cancellable/i);
 
     // Cross-project job IDs are fenced out of read/cancel by default.
@@ -275,6 +325,8 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     assert.equal(foreignRead.isError, true);
     const foreignCancel = await cancelTool.execute("c8", { jobId: otherJob.id });
     assert.equal(foreignCancel.isError, true);
+    verifyOutput("oracle_read", foreignRead);
+    verifyOutput("oracle_cancel", foreignCancel);
 
     // Cancelling a queued job removes its retained un-uploaded archive immediately.
     assert.equal(existsSync(otherArchive), true);
@@ -304,7 +356,7 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
       prompt: "Grok job with files",
       files: ["README.md"],
       provider: "grok",
-      preset: "auto",
+      mode: "auto",
     });
     assert.equal(storageFull.isError, true);
     assert.equal((storageFull.structuredContent as { code?: string }).code, "storage_full");
@@ -336,7 +388,7 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
       prompt: "Overflow job",
       files: ["README.md"],
       provider: "chatgpt",
-      preset: "instant",
+      tier: "instant",
     });
     assert.equal(queueFull.isError, true);
     assert.equal((queueFull.structuredContent as { code?: string }).code, "queue_full");

@@ -14,7 +14,7 @@ ChatGPT and Grok web-oracle extension for [Pi](https://github.com/earendil-works
 ## Requirements
 
 - Node.js `>=24.22.3` (Apple Silicon macOS or Linux)
-- Pi `1.8.0` or later (official Pi via `@earendil-works/pi-coding-agent`, or Fitch Pi via `fitchmultz/pi`)
+- Pi 1.9.0 or later (official Pi via `@earendil-works/pi-coding-agent`, or Fitch Pi via `fitchmultz/pi`)
 
 ## Install
 
@@ -56,11 +56,11 @@ pi install npm:pi-oracle
 | `/oracle-cancel <job-id>` | Stop an active job and verify worker termination |
 | `/oracle-clean <job-id\|all>` | Remove finished job directories |
 
-Agent tools: `oracle_preflight`, `oracle_submit`, `oracle_status`, `oracle_read`, and `oracle_cancel`.
+Agent tools: `oracle_preflight`, `oracle_submit`, `oracle_status`, `oracle_read`, and `oracle_cancel`. All five return structured results in codemode. For long replies, `oracle_read` returns a preview and `responsePath` points to the full answer.
 
 ## Configuration
 
-Optional global config at `~/.pi/agent/oracle.json` (or legacy `~/.pi/agent/extensions/oracle.json`). Trusted projects may override safe defaults in `.pi/oracle.json` (privileged browser paths and auth settings are global-only):
+Optional global config at `~/.pi/agent/oracle.json`. Trusted projects may override safe defaults in `.pi/oracle.json` (privileged browser paths and auth settings are global-only):
 
 ```json
 {
@@ -79,7 +79,7 @@ Optional global config at `~/.pi/agent/oracle.json` (or legacy `~/.pi/agent/exte
 }
 ```
 
-Legacy ChatGPT preset names (such as `pro_extended`, `thinking_light`, `thinking_extended`, `thinking_heavy`, and `instant_auto_switch`) are accepted and normalized automatically to `pro`, `medium`, `high`, `extra_high`, and `instant`.
+Set `defaults.chatgptTier` to `instant`, `medium`, `high`, `extra_high`, or `pro`.
 
 ## License
 
