@@ -2,9 +2,21 @@
 
 ## Unreleased
 
+## 0.7.47 - 2026-12-09
+
+<!-- npm-release:unreleased:start -->
 - Oracle tools return structured results to codemode. Long replies include a preview and the path to the full response (PEA-243).
 
 - Move Oracle settings to `~/.pi/agent/oracle.json` or the trusted project’s `.pi/oracle.json`. Set ChatGPT power with `chatgptTier` in config and `tier` in tool calls; use `instant`, `medium`, `high`, `extra_high`, or `pro` (PEA-243).
+<!-- npm-release:unreleased:end -->
+
+- Return structured Oracle results in codemode (PEA-243) (#119) ([342d5bb](https://github.com/fitchmultz/pi-oracle/commit/342d5bb357dcb97b125b09dee4d01d193cef2c34))
+
+### What's Changed
+* Return structured Oracle results in codemode (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/119
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.46...v0.7.47
 
 ## 0.7.46 - 2026-12-07
 
