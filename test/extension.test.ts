@@ -301,6 +301,15 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     assert.ok(!longRead.content.some((part) => part.type === "text" && part.text.includes("End of full reply.")));
     assert.equal(await readFile(responsePath, "utf8"), longReply);
 
+    const cjkReply = "漢".repeat(DEFAULT_MAX_BYTES) + " End of CJK reply.";
+    await writeFile(responsePath, cjkReply);
+    const cjkRead = await readTool.execute("cjk-read", { jobId });
+    verifyOutput("oracle_read", cjkRead);
+    const cjkPayload = cjkRead.structuredContent as { responseText: string; responseTruncated: boolean };
+    assert.ok(cjkPayload.responseTruncated);
+    assert.ok(cjkPayload.responseText.endsWith("... [truncated]"));
+    assert.ok(Buffer.byteLength(cjkPayload.responseText, "utf8") <= DEFAULT_MAX_BYTES);
+
     // Cancelling an already-complete job reports not cancellable instead of claiming cancellation.
     const cancelDone = await cancelTool.execute("c6", { jobId: jobId.slice(0, 8) });
     assert.equal((cancelDone.structuredContent as { cancelled?: boolean }).cancelled, false);
