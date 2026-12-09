@@ -75,7 +75,7 @@ function commandExists(command, args = ["--version"]) {
   return new Promise((resolvePromise) => {
     const selectedCli = command === piCommand() && env("PI_HOST_CLI");
     const child = spawn(selectedCli ? process.execPath : command, selectedCli ? [selectedCli, ...args] : args, {
-      stdio: "ignore", shell: !selectedCli && process.platform === "win32",
+      stdio: "ignore",
     });
     child.on("error", () => resolvePromise(false));
     child.on("exit", (code) => resolvePromise(code === 0 || code === 1));
@@ -94,7 +94,6 @@ function apiKeyNameForProvider(provider) {
     cerebras: "CEREBRAS_API_KEY",
     fireworks: "FIREWORKS_API_KEY",
     together: "TOGETHER_API_KEY",
-    openrouter: "OPENROUTER_API_KEY",
     ai_gateway: "AI_GATEWAY_API_KEY",
     mistral: "MISTRAL_API_KEY",
     minimax: "MINIMAX_API_KEY",
@@ -117,7 +116,7 @@ async function doctor() {
   const bundledAgentBrowser = resolve("node_modules/.bin/agent-browser");
   const agentBrowserBin = existsSync(bundledAgentBrowser)
     ? bundledAgentBrowser
-    : (process.platform === "win32" ? "agent-browser.cmd" : "agent-browser");
+    : "agent-browser";
   const requiredCommands = [
     [piCommand(), ["--version"], "pi CLI"],
     [agentBrowserBin, ["--version"], "agent-browser"],
@@ -151,7 +150,6 @@ function runCommand(command, args, options) {
     const child = spawn(selectedCli ? process.execPath : command, selectedCli ? [selectedCli, ...args] : args, {
       cwd: options.cwd,
       env: options.env,
-      shell: !selectedCli && process.platform === "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -219,13 +217,12 @@ function latestJobDir(jobsDir) {
   return candidates.at(-1);
 }
 
-function parseJobArchivePath(jobDir) {
+function readSmokeJob(jobDir) {
   if (!jobDir) return undefined;
   const jobJsonPath = join(jobDir, "job.json");
   if (!existsSync(jobJsonPath)) return undefined;
   try {
-    const job = JSON.parse(readFileSync(jobJsonPath, "utf8"));
-    return typeof job.archivePath === "string" ? job.archivePath : undefined;
+    return JSON.parse(readFileSync(jobJsonPath, "utf8"));
   } catch {
     return undefined;
   }
@@ -243,11 +240,7 @@ function entryExists(entries, path) {
 }
 
 function piCommand() {
-  return env("PI_HOST_CLI") ?? (process.platform === "win32" ? "pi.cmd" : "pi");
-}
-
-function npmCommand() {
-  return process.platform === "win32" ? "npm.cmd" : "npm";
+  return env("PI_HOST_CLI") ?? "pi";
 }
 
 async function preparePackedProject({ runDir, provider, model, timeoutMs }) {
@@ -256,7 +249,7 @@ async function preparePackedProject({ runDir, provider, model, timeoutMs }) {
   const piProject = join(installDir, "pi-project");
   mkdirSync(packDir, { recursive: true });
   mkdirSync(piProject, { recursive: true });
-  const npm = npmCommand();
+  const npm = "npm";
 
   const pack = await mustRun(installDir, "npm-pack", npm, ["pack", "--silent", "--pack-destination", packDir], {
     cwd: process.cwd(),
@@ -313,7 +306,8 @@ function prepareSourceProject({ provider, model }) {
 
 function hasCreatedJobArchive(jobsDir) {
   const jobDir = latestJobDir(jobsDir);
-  const archivePath = parseJobArchivePath(jobDir);
+  const job = readSmokeJob(jobDir);
+  const archivePath = job?.archivePath;
   return Boolean(jobDir && archivePath && existsSync(archivePath));
 }
 
@@ -416,7 +410,7 @@ async function run(mode = "packed") {
         label: "whole-repo-submit",
         timeoutMs,
         stopAfterJobArchive: true,
-        prompt: 'Call oracle_submit directly with prompt "Real smoke archive test. Reply OK if this reaches the provider." files ["."] and preset "instant". Do not use bash, read, edit, write, or any tool except oracle_submit.',
+        prompt: 'Call oracle_submit directly with prompt "Real smoke archive test. Reply OK if this reaches the provider." files ["."] with provider "chatgpt" and tier "instant". Do not use bash, read, edit, write, or any tool except oracle_submit.',
       })
       : await runPiLoaderStatus({
         prepared,
@@ -429,10 +423,12 @@ async function run(mode = "packed") {
 
     const jobDir1 = latestJobDir(jobs1);
     if (modelAgent) {
-      const archivePath = parseJobArchivePath(jobDir1);
+      const job = readSmokeJob(jobDir1);
+      const archivePath = job?.archivePath;
       writeFileSync(join(test1, "job-dir.txt"), `${jobDir1 ?? ""}\n`);
       writeFileSync(join(test1, "archive-path.txt"), `${archivePath ?? ""}\n`);
       assert("whole-repo-job-created", Boolean(jobDir1), `whole-repo submit did not create an oracle job; stdout=${submitResult.stdout.slice(-1000)} stderr=${submitResult.stderr.slice(-1000)}`);
+      assert("whole-repo-instant-tier", job?.provider === "chatgpt" && job.tier === "instant", `expected ChatGPT Instant, got ${job?.provider ?? "<missing>"}/${job?.tier ?? "<missing>"}`);
       assert("whole-repo-archive-created", Boolean(archivePath && existsSync(archivePath)), `whole-repo submit did not create a readable archive; jobDir=${jobDir1 ?? "<none>"} stdout=${submitResult.stdout.slice(-1000)} stderr=${submitResult.stderr.slice(-1000)}`);
       const entries = await tarList(archivePath);
       writeFileSync(join(test1, "archive-list.txt"), `${entries.join("\n")}\n`);
@@ -462,7 +458,7 @@ async function run(mode = "packed") {
       mkdirSync(outside, { recursive: true });
       writeFileSync(join(outside, "secret.txt"), "secret\n");
       const linkPath = join(prepared.mode === "packed" ? prepared.cwd : tmpRoot, "linked-outside");
-      try { symlinkSync(outside, linkPath, process.platform === "win32" ? "junction" : "dir"); }
+      try { symlinkSync(outside, linkPath); }
       catch (error) { throw new Error(`could not create symlink fixture: ${error.message}`); }
       const symlinkPrepared = prepared.mode === "source" ? { ...prepared, cwd: tmpRoot } : prepared;
 
@@ -474,7 +470,7 @@ async function run(mode = "packed") {
         outDir: test2,
         label: "symlink-escape",
         timeoutMs,
-        prompt: 'Call oracle_submit directly with prompt "Real smoke symlink escape rejection test." files ["linked-outside/secret.txt"] and preset "instant". Do not use bash, read, edit, write, or any tool except oracle_submit. The expected result is rejection because the file resolves outside the project. After the tool returns or errors, answer with one concise sentence starting with REAL_SMOKE_SYMLINK_DONE.',
+        prompt: 'Call oracle_submit directly with prompt "Real smoke symlink escape rejection test." files ["linked-outside/secret.txt"] with provider "chatgpt" and tier "instant". Do not use bash, read, edit, write, or any tool except oracle_submit. The expected result is rejection because the file resolves outside the project. After the tool returns or errors, answer with one concise sentence starting with REAL_SMOKE_SYMLINK_DONE.',
       });
 
       const jobDir2 = latestJobDir(jobs2);

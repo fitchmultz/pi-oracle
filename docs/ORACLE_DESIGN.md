@@ -5,7 +5,7 @@
 ## Module Layout
 
 - `extensions/oracle/index.ts`: Registers 5 tools (`oracle_preflight`, `oracle_submit`, `oracle_status`, `oracle_read`, `oracle_cancel`), 5 slash commands (`/oracle-auth`, `/oracle-status`, `/oracle-read`, `/oracle-cancel`, `/oracle-clean`) with fuzzy completions, TUI renderers, and session wake-ups; `prompts/oracle.md` and `prompts/oracle-followup.md` supply `/oracle` and `/oracle-followup`.
-- `extensions/oracle/config.ts`: Provider limits (ChatGPT 512 MB `.tar.zst`; Grok 150 MB `.tar.gz`), tier/mode normalization (including legacy ChatGPT preset aliases), data/jobs/state paths, and `isProjectTrusted`-gated config loading.
+- `extensions/oracle/config.ts`: Provider limits (ChatGPT 512 MB `.tar.zst`; Grok 150 MB `.tar.gz`), ChatGPT tier and Grok mode validation, data/jobs/state paths, and `isProjectTrusted`-gated config loading.
 - `extensions/oracle/browser.ts` & `auth.ts`: Resolves bundled platform `agent-browser` from `node_modules`, runs `doctor --json`, wraps `execFile` + `AbortSignal`, and runs `/oracle-auth` under an `O_EXCL` provider lock saving `0600` storage state + User-Agent metadata.
 - `extensions/oracle/archive.ts`: Streaming `modern-tar/fs` + `node:zlib` (`createZstdCompress` / `createGzip`) archiver with `.gitignore`/nested-repo rules, secret/state exclusions, `realpath` root-boundary checks, and `topDirectories` size diagnostics.
 - `extensions/oracle/jobs.ts` & `worker.ts`: Atomic `job.json`, OS start-token PID verification (`/proc/<pid>/stat` on Linux, `ps -o lstart=` on macOS), `link()` worker locks, `SIGTERM`→`SIGKILL` cancel, event-driven `JobWatcher`, and detached worker concurrency/thread serialization (bundled to `worker.mjs` for npm packages).

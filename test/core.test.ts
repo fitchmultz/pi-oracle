@@ -30,24 +30,20 @@ import {
   normalizeProvider,
 } from "../extensions/oracle/config.ts";
 
-test("config normalizes providers, ChatGPT tiers (including legacy aliases), and Grok modes", () => {
+test("config normalizes providers and Grok modes, and only accepts canonical ChatGPT tiers", () => {
   assert.equal(normalizeProvider("ChatGPT"), "chatgpt");
   assert.equal(normalizeProvider("openai"), "chatgpt");
   assert.equal(normalizeProvider("x.ai"), "grok");
   assert.equal(normalizeProvider(undefined, "grok"), "grok");
   assert.throws(() => normalizeProvider("claude"), /Unknown provider/);
 
-  assert.equal(normalizeChatGptTier("instant"), "instant");
-  assert.equal(normalizeChatGptTier("instant_auto_switch"), "instant");
-  assert.equal(normalizeChatGptTier("thinking_light"), "medium");
-  assert.equal(normalizeChatGptTier("thinking_standard"), "medium");
-  assert.equal(normalizeChatGptTier("Thinking - Extended"), "high");
-  assert.equal(normalizeChatGptTier("thinking_heavy"), "extra_high");
-  assert.equal(normalizeChatGptTier("Extra High"), "extra_high");
-  assert.equal(normalizeChatGptTier("pro_standard"), "pro");
-  assert.equal(normalizeChatGptTier("pro_extended"), "pro");
-  assert.equal(normalizeChatGptTier("GPT-6 Pro"), "pro");
-  assert.throws(() => normalizeChatGptTier("turbo_max"), /Unknown ChatGPT tier/);
+  for (const tier of ["instant", "medium", "high", "extra_high", "pro"]) {
+    assert.equal(normalizeChatGptTier(tier), tier);
+  }
+  for (const alias of ["instant_auto_switch", "thinking_light", "thinking_standard",
+    "thinking_extended", "thinking_heavy", "pro_extended", "pro_standard", "turbo_max"]) {
+    assert.throws(() => normalizeChatGptTier(alias), /Unknown ChatGPT tier/);
+  }
 
   assert.equal(normalizeGrokMode("auto"), "auto");
   assert.equal(normalizeGrokMode("Fast"), "fast");
@@ -57,7 +53,7 @@ test("config normalizes providers, ChatGPT tiers (including legacy aliases), and
   assert.throws(() => normalizeGrokMode("ultra"), /Unknown Grok mode/);
 });
 
-test("config merges global and trusted project overrides and falls back to legacy extensions/oracle.json", async (t) => {
+test("config only reads canonical global and trusted project config paths", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-cfg-test-"));
   const agentDir = join(root, "agent");
   const projectDir = join(root, "project");
@@ -65,13 +61,17 @@ test("config merges global and trusted project overrides and falls back to legac
   await mkdir(join(projectDir, ".pi"), { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  // Legacy global config path with old preset name works seamlessly.
+  await mkdir(join(projectDir, ".pi", "extensions"), { recursive: true });
+  await writeFile(join(agentDir, "extensions", "oracle.json"), "ignored legacy file");
+  await writeFile(join(projectDir, ".pi", "extensions", "oracle.json"), "ignored legacy file");
+  assert.deepEqual(loadOracleConfig(projectDir, { agentDir, projectTrusted: true }), DEFAULT_ORACLE_CONFIG);
+
   await writeFile(
-    join(agentDir, "extensions", "oracle.json"),
+    join(agentDir, "oracle.json"),
     JSON.stringify({
-      defaults: { provider: "chatgpt", preset: "thinking_heavy", grokMode: "heavy" },
+      defaults: { provider: "chatgpt", chatgptTier: "extra_high", grokMode: "heavy" },
       browser: { runMode: "headed", maxConcurrentJobs: 3 },
-      auth: { bootstrapTimeoutMs: 120_000 },
+      auth: { timeoutMs: 120_000 },
     }),
   );
 

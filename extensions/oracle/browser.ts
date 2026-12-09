@@ -307,9 +307,6 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
   if (process.platform === "darwin" && process.arch === "arm64") {
     return { packageName: "@agent-browser/cli-darwin-arm64", binaryName: "agent-browser" };
   }
-  if (process.platform === "darwin" && process.arch === "x64") {
-    return { packageName: "@agent-browser/cli-darwin-x64", binaryName: "agent-browser" };
-  }
   if (process.platform === "linux") {
     const archKey = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : undefined;
     if (!archKey) return undefined;

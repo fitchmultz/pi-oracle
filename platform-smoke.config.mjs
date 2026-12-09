@@ -28,7 +28,6 @@ export default {
       cerebras: ["CEREBRAS_API_KEY"],
       fireworks: ["FIREWORKS_API_KEY"],
       together: ["TOGETHER_API_KEY"],
-      openrouter: ["OPENROUTER_API_KEY"],
       ai_gateway: ["AI_GATEWAY_API_KEY"],
       mistral: ["MISTRAL_API_KEY"],
       minimax: ["MINIMAX_API_KEY"],

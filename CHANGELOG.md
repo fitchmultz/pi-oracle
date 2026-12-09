@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Oracle tools return structured results to codemode. Long replies include a preview and the path to the full response (PEA-243).
+
+- Move Oracle settings to `~/.pi/agent/oracle.json` or the trusted project’s `.pi/oracle.json`. Set ChatGPT power with `chatgptTier` in config and `tier` in tool calls; use `instant`, `medium`, `high`, `extra_high`, or `pro` (PEA-243).
+
 ## 0.7.46 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->

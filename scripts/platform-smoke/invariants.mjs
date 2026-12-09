@@ -250,7 +250,6 @@ function runFakeLeaseSuites({ dir, modelAgent }) {
 }
 
 function testLeaseStopFailureSurfacesAndRescansEvidence() {
-  if (process.platform === "win32") return;
   const dir = mkdtempSync(join(tmpdir(), "pi-oracle-stop-invariants-"));
   const savedStopFailure = process.env.FAKE_STOP_FAILURE;
   const savedStopSecret = process.env.FAKE_STOP_SECRET;
@@ -318,7 +317,7 @@ function testLeaseStopFailureSurfacesAndRescansEvidence() {
 function testPackageExclusion() {
   // --ignore-scripts keeps this invariant runnable on dependency-free release-platform checkouts
   // (where devDependencies like esbuild are not installed); pack:check still runs prepack with deps.
-  const result = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: repoRoot, encoding: "utf8", shell: process.platform === "win32" });
+  const result = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: repoRoot, encoding: "utf8" });
   assert.equal(result.status, 0, `npm pack dry-run failed: ${result.stderr}`);
   // npm 11 returns an array; npm 12 keys the same records by package name.
   const [pack] = Object.values(JSON.parse(result.stdout));
