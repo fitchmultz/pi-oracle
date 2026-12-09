@@ -2,6 +2,8 @@
 
 `pi-oracle` drives `chatgpt.com` and `grok.com` asynchronously through bundled `agent-browser` sessions.
 
+OpenRouter is intentionally unsupported by repository policy. The real-smoke harness rejects it before starting Pi or forwarding credentials.
+
 ## Module Layout
 
 - `extensions/oracle/index.ts`: Registers 5 tools (`oracle_preflight`, `oracle_submit`, `oracle_status`, `oracle_read`, `oracle_cancel`), 5 slash commands (`/oracle-auth`, `/oracle-status`, `/oracle-read`, `/oracle-cancel`, `/oracle-clean`) with fuzzy completions, TUI renderers, and session wake-ups; `prompts/oracle.md` and `prompts/oracle-followup.md` supply `/oracle` and `/oracle-followup`.

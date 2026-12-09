@@ -374,4 +374,11 @@ testPackageExclusion();
 testSourceSmokeExplicitlyDebugOnly();
 testCanonicalWorkflowConfig();
 testRealSmokeExpensiveAgentPathsAreOptIn();
+withEnv({ PI_ORACLE_REAL_TEST_PROVIDER: "openrouter", PI_ORACLE_REAL_TEST_MODEL_AGENT: "0", PI_HOST_CLI: "/nonexistent/pi" }, () => {
+  for (const command of ["doctor", "run"]) {
+    const result = runNode(["scripts/oracle-real-smoke.mjs", command, "--mode", "source"]);
+    assert.equal(result.status, 1, `${command}: expected OpenRouter rejection`);
+    assert.match(result.stderr, /OpenRouter is unsupported by pi-oracle repository policy/);
+  }
+});
 console.log("platform-smoke invariant checks passed");

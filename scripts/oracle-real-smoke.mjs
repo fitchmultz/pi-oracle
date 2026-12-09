@@ -108,8 +108,16 @@ function apiKeyNameForProvider(provider) {
   }[provider];
 }
 
-async function doctor() {
+function smokeProvider() {
   const provider = env("PI_ORACLE_REAL_TEST_PROVIDER") ?? DEFAULT_PROVIDER;
+  if (provider.toLowerCase() === "openrouter") {
+    throw new Error("OpenRouter is unsupported by pi-oracle repository policy. Set PI_ORACLE_REAL_TEST_PROVIDER to a supported Pi provider.");
+  }
+  return provider;
+}
+
+async function doctor() {
+  const provider = smokeProvider();
   const model = env("PI_ORACLE_REAL_TEST_MODEL") ?? DEFAULT_MODEL;
   const failures = [];
   const warnings = [];
@@ -364,7 +372,7 @@ async function runPiAgent({ prepared, agentDir, sessionDir, jobsDir, prompt, out
 }
 
 async function run(mode = "packed") {
-  const provider = env("PI_ORACLE_REAL_TEST_PROVIDER") ?? DEFAULT_PROVIDER;
+  const provider = smokeProvider();
   const model = env("PI_ORACLE_REAL_TEST_MODEL") ?? DEFAULT_MODEL;
   const timeoutMs = positiveTimeoutMs(env("PI_ORACLE_REAL_TEST_TIMEOUT_MS"), "PI_ORACLE_REAL_TEST_TIMEOUT_MS");
   const artifactRoot = resolve(env("PI_ORACLE_REAL_TEST_ARTIFACT_ROOT") ?? ".artifacts/real-smoke");
