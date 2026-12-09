@@ -912,9 +912,9 @@ export default function oracleExtension(pi: ExtensionAPI): void {
 
       const response = existsSync(job.responsePath) ? readFileSync(job.responsePath, "utf8").trim() : "";
       const preview = truncateHead(response);
-      // Keep a prefix even when the first line alone exceeds Pi's byte budget.
+      // Keep a prefix even when the first line alone exceeds Pi's byte budget (1 UTF-16 code unit <= 3 UTF-8 bytes).
       const responseText = preview.firstLineExceedsLimit
-        ? truncateLine(response, DEFAULT_MAX_BYTES / 4).text
+        ? truncateLine(response, Math.floor(DEFAULT_MAX_BYTES / 3)).text
         : preview.content;
       const payload = toJsonObject({
         jobId: job.id,
