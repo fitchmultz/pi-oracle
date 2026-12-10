@@ -352,7 +352,7 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     assert.equal(existsSync(otherArchive), false);
 
     // Queue admission rejects submissions once maxConcurrentJobs live queued jobs already exist.
-    const selfToken = getProcessStartToken(process.pid);
+    const selfToken = await getProcessStartToken(process.pid);
     const { job: heavyRunning, jobDir: heavyDir } = await createJobRecord({
       provider: "chatgpt",
       tier: "instant",

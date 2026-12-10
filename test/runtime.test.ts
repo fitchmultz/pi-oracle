@@ -7,9 +7,10 @@ import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import test from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
+import test, { type TestContext } from "node:test";
+import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   authenticateProvider,
   getAuthLockPath,
@@ -46,6 +47,24 @@ import { runWorkerJob } from "../extensions/oracle/worker.ts";
 import type { ProviderDriver } from "../extensions/oracle/providers/types.ts";
 
 const WORKER_SCRIPT = fileURLToPath(new URL("../extensions/oracle/worker.ts", import.meta.url));
+
+function mockWindowsStartToken(t: TestContext, lookup: () => Promise<string>) {
+  t.mock.property(process, "platform", "win32");
+  const query = t.mock.fn(async (_file: string, _args: string[], _options: { timeout: number }) => ({
+    stdout: await lookup(),
+    stderr: "",
+  }));
+  t.mock.property(childProcess as { execFile: unknown }, "execFile", Object.assign(
+    () => { throw new Error("Expected promisified execFile"); },
+    { [promisify.custom]: query },
+  ));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return query;
+}
 
 test("auth helpers read saved state/meta, enforce exclusive auth lock, and classify transient errors", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-auth-rt-"));
@@ -107,11 +126,11 @@ test("jobs verify process start token (PID reuse safety), handle missing-PID rec
   });
 
   // Real current process token matches; wrong token is rejected as recycled PID.
-  const selfToken = getProcessStartToken(process.pid);
+  const selfToken = await getProcessStartToken(process.pid);
   assert.ok(selfToken);
-  assert.equal(isTrackedProcessAlive(process.pid, selfToken), true);
-  assert.equal(isTrackedProcessAlive(process.pid, "stale-wrong-token"), false);
-  assert.equal(isTrackedProcessAlive(process.pid, undefined), false);
+  assert.equal(await isTrackedProcessAlive(process.pid, selfToken), true);
+  assert.equal(await isTrackedProcessAlive(process.pid, "stale-wrong-token"), false);
+  assert.equal(await isTrackedProcessAlive(process.pid, undefined), false);
 
   // Conversation key normalization derives IDs from chatUrl when conversationId is absent.
   assert.equal(normalizeConversationKey("https://chatgpt.com/c/abc-999?ref=1"), "abc-999");
@@ -295,7 +314,7 @@ test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles err
   assert.equal(watcher.isWatching, false);
 
   // Tracking a running job wakes via fs.watch when job.json transitions to complete and stops watching immediately.
-  const selfToken = getProcessStartToken(process.pid);
+  const selfToken = await getProcessStartToken(process.pid);
   const { job: liveJob, jobDir: liveDir } = await createJobRecord({
     provider: "grok",
     mode: "fast",
@@ -352,7 +371,7 @@ test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles err
       // Already dead.
     }
   });
-  const dummyToken = getProcessStartToken(dummyWorker.pid);
+  const dummyToken = await getProcessStartToken(dummyWorker.pid);
   const { job: killedJob, jobDir: killedDir } = await createJobRecord({
     provider: "chatgpt",
     tier: "instant",
@@ -402,25 +421,28 @@ test("Windows keeps jobs and locks for live PIDs whose creation time is unavaila
   const previousJobs = process.env.PI_ORACLE_JOBS_DIR;
   process.env.PI_ORACLE_JOBS_DIR = join(root, "jobs");
   t.after(async () => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
     if (previousJobs === undefined) delete process.env.PI_ORACLE_JOBS_DIR;
     else process.env.PI_ORACLE_JOBS_DIR = previousJobs;
     await rm(root, { recursive: true, force: true });
   });
-  t.mock.property(process, "platform", "win32");
   let creationTime: string | undefined = "639000000000000001";
-  const query = t.mock.method(childProcess, "execFileSync", () => {
+  const query = mockWindowsStartToken(t, async () => {
+    await setImmediate();
     if (creationTime === undefined) throw new Error("creation-time query failed");
     return `${creationTime}\r\n`;
   });
-  syncBuiltinESMExports();
 
-  const startToken = getProcessStartToken(process.pid);
+  const pendingToken = getProcessStartToken(process.pid);
+  assert.ok(pendingToken instanceof Promise);
+  const startToken = await pendingToken;
   assert.equal(startToken, "win32:639000000000000001");
-  assert.match(query.mock.calls[0]!.arguments[0] as string, /\\powershell\.exe$/i);
-  assert.equal(isTrackedProcessAlive(process.pid, startToken), true);
-  assert.equal(isTrackedProcessAlive(process.pid, "win32:639000000000000000"), false);
+  const [file, , options] = query.mock.calls[0]!.arguments;
+  assert.match(file, /\\powershell\.exe$/i);
+  assert.equal(options.timeout, 3_000);
+  const pendingLiveness = isTrackedProcessAlive(process.pid, startToken);
+  assert.ok(pendingLiveness instanceof Promise);
+  assert.equal(await pendingLiveness, true);
+  assert.equal(await isTrackedProcessAlive(process.pid, "win32:639000000000000000"), false);
   creationTime = undefined;
 
   const { job, jobDir } = await createJobRecord({
@@ -430,8 +452,8 @@ test("Windows keeps jobs and locks for live PIDs whose creation time is unavaila
   for (const token of [startToken, undefined]) {
     const running: OracleJob = { ...job, status: "running", workerPid: process.pid, workerStartToken: token };
     await writeJsonAtomic(getJobJsonPath(jobDir), running);
-    assert.equal(isJobWorkerAlive(running), true);
-    assert.equal(isTrackedProcessAlive(process.pid, token), false);
+    assert.equal(await isJobWorkerAlive(running), true);
+    assert.equal(await isTrackedProcessAlive(process.pid, token), false);
     assert.equal((await reconcileDeadWorker(running)).status, "running");
     await assert.rejects(cancelJob(job.id), /process identity could not be verified/);
     assert.equal(readJob(job.id)?.status, "running");
@@ -444,6 +466,69 @@ test("Windows keeps jobs and locks for live PIDs whose creation time is unavaila
     assert.equal((await reconcileDeadWorker(withLockOnly)).status, "running");
   }
 });
+
+for (const recover of [true, false]) {
+  test(recover
+    ? "Windows worker launch retries identity and publishes it before starting the child"
+    : "Windows worker launch kills the waiting child without publishing an unverified PID", async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "oracle-win-launch-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { job, jobDir } = await createJobRecord({
+      provider: "chatgpt", cwd: root, prompt: "Windows launch", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+    });
+    const worker = join(root, "worker.mjs");
+    const started = join(jobDir, "started");
+    await writeFile(worker, `
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      process.once("message", (message) => {
+        if (message === "start") {
+          writeFileSync(join(process.argv[2], "started"), readFileSync(join(process.argv[2], "job.json")));
+        }
+        process.exit();
+      });
+      process.once("disconnect", () => process.exit(2));
+    `);
+
+    const pidsDuringLookup: (number | undefined)[] = [];
+    const ticks = "639000000000000001";
+    mockWindowsStartToken(t, async () => {
+      pidsDuringLookup.push(readJob(job.id, root)?.workerPid);
+      if (pidsDuringLookup.length === 1 || !recover) throw new Error("creation-time query failed");
+      return `${ticks}\r\n`;
+    });
+    const spawnReal = spawn;
+    let child: ReturnType<typeof spawn> | undefined;
+    let exited: Promise<unknown[]> | undefined;
+    t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+      child = spawnReal(...args);
+      exited = once(child, "exit");
+      return child;
+    });
+    syncBuiltinESMExports();
+    t.after(() => { child?.kill(); });
+
+    const launching = spawnDetachedWorker(worker, jobDir, { agentDir: root });
+    if (recover) {
+      const launched = await launching;
+      child?.ref();
+      assert.deepEqual(pidsDuringLookup, [undefined, undefined]);
+      assert.equal(launched.startToken, `win32:${ticks}`);
+      assert.deepEqual(await exited, [0, null]);
+      const published = JSON.parse(await readFile(started, "utf8")) as OracleJob;
+      assert.equal(published.workerPid, launched.pid);
+      assert.equal(published.workerStartToken, launched.startToken);
+    } else {
+      await assert.rejects(launching, /Could not establish Windows worker process identity/);
+      child?.ref();
+      assert.deepEqual(pidsDuringLookup, [undefined, undefined, undefined]);
+      assert.deepEqual(await exited, [null, "SIGTERM"]);
+      assert.equal(existsSync(started), false);
+      assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
+    }
+    assert.equal(child?.connected, false);
+  });
+}
 
 test("a detached worker's completion survives a slow launcher record write", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-launch-race-"));
@@ -500,7 +585,7 @@ test("a follow-up waiting for its conversation does not take an unrelated job's 
   const running = await createJobRecord({ ...shared, id: "aaaa-running", chatUrl });
   const followUp = await createJobRecord({ ...shared, id: "bbbb-follow-up", chatUrl });
   const independent = await createJobRecord({ ...shared, id: "cccc-independent" });
-  const identity = { workerPid: process.pid, workerStartToken: getProcessStartToken(process.pid) };
+  const identity = { workerPid: process.pid, workerStartToken: await getProcessStartToken(process.pid) };
   await writeJsonAtomic(getJobJsonPath(running.jobDir), { ...running.job, ...identity, status: "running" });
   await writeJsonAtomic(getJobJsonPath(followUp.jobDir), { ...followUp.job, ...identity });
 
