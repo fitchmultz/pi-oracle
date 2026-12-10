@@ -222,8 +222,9 @@ function inspectTrustedAgentBrowserConfig(
 }
 
 function isAgentBrowserIdleTimeout(value: string | undefined): boolean {
-  // v0.45.0 accepts raw milliseconds or s/m/h, with checked u64 conversion.
-  const match = /^(\+?\d+)([smh])?$/.exec(value?.trim() ?? "");
+  // v0.45.0 trims with Rust str::trim() (Unicode White_Space, including U+0085) and parses u64 ms or s/m/h.
+  const trimmed = value?.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") ?? "";
+  const match = /^(\+?\d+)([smh])?$/.exec(trimmed);
   if (!match) return false;
   const [, amount, unit] = match;
   const multiplier = unit === "h" ? 3_600_000n : unit === "m" ? 60_000n : unit === "s" ? 1_000n : 1n;

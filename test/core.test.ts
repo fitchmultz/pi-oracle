@@ -237,8 +237,8 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   assert.equal(projected.AGENT_BROWSER_SESSION, undefined);
   assert.equal(projected.AGENT_BROWSER_DEFAULT_TIMEOUT, undefined);
   assert.equal(projected.AGENT_BROWSER_IDLE_TIMEOUT_MS, trusted.idleTimeout);
-  const withValidTimeout = agentBrowserEnv({ ...env, AGENT_BROWSER_IDLE_TIMEOUT_MS: "2s" }, options);
-  assert.equal(withValidTimeout.AGENT_BROWSER_IDLE_TIMEOUT_MS, "2s");
+  const withValidTimeout = agentBrowserEnv({ ...env, AGENT_BROWSER_IDLE_TIMEOUT_MS: "\u00852s" }, options);
+  assert.equal(withValidTimeout.AGENT_BROWSER_IDLE_TIMEOUT_MS, "\u00852s");
   const mixed = await runAgentBrowser(args, options);
 
   // Oracle also accepts an object when projecting a mixed file into CLI arguments.
