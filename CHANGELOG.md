@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.50 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Preserve Windows worker ownership and trusted browser settings (#125) ([a7be4a4](https://github.com/fitchmultz/pi-oracle/commit/a7be4a4555211862f3a47d5b00e99f3416267ce3))
+
+### What's Changed
+* Preserve Windows worker ownership and trusted browser settings by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/125
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.49...v0.7.50
+
 ## 0.7.49 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
