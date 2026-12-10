@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.53 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Fix Oracle worker start tokens and Windows cancellation (#128) ([e22b067](https://github.com/fitchmultz/pi-oracle/commit/e22b06749874d1f00bc992fb677dd9091e90218c))
+
+### What's Changed
+* Fix Oracle worker start tokens and Windows cancellation by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/128
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.52...v0.7.53
+
 ## 0.7.52 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
