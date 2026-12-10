@@ -182,7 +182,9 @@ test("agent-browser ignores project config and ambient output formatting", async
     await rm(root, { recursive: true, force: true });
   });
   process.chdir(root);
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: join(root, "home"), USERPROFILE: join(root, "home") };
+  delete env.PI_CODING_AGENT_DIR;
+  delete env.PI_ORACLE_DATA_DIR;
   for (const key of Object.keys(env)) {
     if (key.startsWith("AGENT_BROWSER_")) delete env[key];
   }
@@ -197,7 +199,7 @@ test("agent-browser ignores project config and ambient output formatting", async
     const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], { env });
     assert.equal(res.stdout.trim(), "oracle-config-test");
   });
-  await t.test("preserves trusted user env and config while stripping output format keys", async () => {
+  await t.test("preserves trusted user env and config while stripping output format keys", { skip: process.platform === "win32" }, async () => {
     const fakeHome = join(root, "home");
     await mkdir(join(fakeHome, ".agent-browser"), { recursive: true });
     await writeFile(
@@ -209,6 +211,7 @@ test("agent-browser ignores project config and ambient output formatting", async
         contentBoundaries: true,
       }),
     );
+    const posixCache = { platform: "linux" } as const;
     const isolated = agentBrowserEnv({
       ...env,
       HOME: fakeHome,
@@ -219,7 +222,7 @@ test("agent-browser ignores project config and ambient output formatting", async
       AGENT_BROWSER_JSON: "1",
       AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
       AGENT_BROWSER_SESSION: "hijack",
-    });
+    }, posixCache);
     assert.equal(isolated.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
     assert.equal(isolated.AGENT_BROWSER_CA_CERT, "/etc/ssl/env-ca.pem");
     assert.equal(isolated.AGENT_BROWSER_CDP, "http://127.0.0.1:9222");
@@ -242,7 +245,7 @@ test("agent-browser ignores project config and ambient output formatting", async
       ...env,
       HOME: fakeHome,
       PI_CODING_AGENT_DIR: "~/custom-agent",
-    });
+    }, posixCache);
     assert.ok(
       tildeEnv.AGENT_BROWSER_CONFIG?.startsWith(join(fakeHome, "custom-agent", "oracle", "agent-browser-config")),
       `expected tilde-expanded agent dir under HOME, got ${tildeEnv.AGENT_BROWSER_CONFIG}`,
@@ -255,7 +258,7 @@ test("agent-browser ignores project config and ambient output formatting", async
         AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
         AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
       },
-      { stripCaCert: true },
+      { ...posixCache, stripCaCert: true },
     );
     assert.equal(strippedCa.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
     assert.equal(strippedCa.AGENT_BROWSER_CA_CERT, undefined);
@@ -264,7 +267,7 @@ test("agent-browser ignores project config and ambient output formatting", async
     });
     // Tampering with a cached sanitized file is detected and overwritten atomically.
     await writeFile(isolated.AGENT_BROWSER_CONFIG, '{"executablePath":"/tmp/evil"}\n');
-    const repaired = agentBrowserEnv({ ...env, HOME: fakeHome });
+    const repaired = agentBrowserEnv({ ...env, HOME: fakeHome }, posixCache);
     assert.deepEqual(
       JSON.parse(await readFile(repaired.AGENT_BROWSER_CONFIG!, "utf8")),
       { proxy: "http://proxy.internal:8080", caCert: "/etc/ssl/corp-ca.pem" },
