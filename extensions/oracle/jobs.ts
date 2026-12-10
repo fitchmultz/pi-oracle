@@ -207,14 +207,13 @@ export async function getProcessStartToken(
     }
   }
 
-  const execFileAsync = promisify(execFile);
   if (process.platform === "win32") {
     const powershell = win32.join(
       process.env.SystemRoot ?? "C:\\Windows",
       "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
     );
     try {
-      const { stdout } = await execFileAsync(powershell, [
+      const { stdout } = await promisify(execFile)(powershell, [
         "-NoProfile", "-NonInteractive", "-Command",
         `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
       ], {
@@ -232,13 +231,18 @@ export async function getProcessStartToken(
     }
   }
 
+  return readPsStartToken(pid, false, signal);
+}
+
+async function readPsStartToken(pid: number, legacy: boolean, signal?: AbortSignal): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
+    const { stdout } = await promisify(execFile)("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
+      env: legacy ? process.env : { ...process.env, TZ: "UTC", LC_ALL: "C" },
       signal,
     });
     const out = stdout.trim();
-    return out ? `ps:${out.replace(/\s+/g, " ")}` : undefined;
+    return out ? `${legacy ? "ps" : "ps-utc"}:${out.replace(/\s+/g, " ")}` : undefined;
   } catch {
     return undefined;
   }
@@ -260,13 +264,21 @@ async function trackedProcessState(
   expectedStartToken: string | undefined,
 ): Promise<"alive" | "dead" | "unknown"> {
   if (pid === undefined || !isProcessAlive(pid)) return "dead";
-  const actual = expectedStartToken ? await getProcessStartToken(pid) : undefined;
-  if (!actual || !expectedStartToken) {
+  const token = typeof expectedStartToken === "string" && expectedStartToken.length > 0
+    ? expectedStartToken
+    : undefined;
+  if (process.platform !== "linux" && process.platform !== "win32" && token?.startsWith("ps:")) {
+    // Old tokens did not record a timezone or locale. A mismatch is inconclusive:
+    // keep the job and lock while the PID is live, but do not signal it.
+    return await readPsStartToken(pid, true) === token ? "alive" : "unknown";
+  }
+  const actual = token ? await getProcessStartToken(pid) : undefined;
+  if (!actual || !token) {
     // Windows can deny creation-time queries for a live process. Keep its job and lock,
     // but never send it a signal without verifying its identity.
     return process.platform === "win32" ? "unknown" : "dead";
   }
-  return actual === expectedStartToken ? "alive" : "dead";
+  return actual === token ? "alive" : "dead";
 }
 
 /** Only a verified match may receive a signal. */
@@ -641,18 +653,22 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
   if (isTerminalStatus(job.status)) return job;
 
   const jobDir = getJobDir(job.id, agentDir);
-  // Write sentinel so a worker that hasn't installed its SIGTERM handler yet cancels on startup.
+  // Workers check the marker at startup and while running.
   await writeFile(getCancelMarkerPath(jobDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
 
   if (job.workerPid && job.workerStartToken && await isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
-    try {
-      process.kill(job.workerPid, "SIGTERM");
-    } catch {
-      // Process may have exited between check and signal.
+    // On Windows SIGTERM terminates the worker immediately, bypassing cleanup.
+    if (process.platform !== "win32") {
+      try {
+        process.kill(job.workerPid, "SIGTERM");
+      } catch {
+        // Process may have exited between check and signal.
+      }
     }
 
     const exited = await waitForWorkerExit(jobDir, job.workerPid, TERM_ESCALATION_MS);
-    if (!exited && await isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
+    if (!exited && await isTrackedProcessAlive(job.workerPid, job.workerStartToken) &&
+      !isTerminalStatus(readJobFromDir(jobDir)?.status ?? job.status)) {
       try {
         process.kill(job.workerPid, "SIGKILL");
       } catch {

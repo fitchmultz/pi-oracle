@@ -161,13 +161,13 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   };
 
   const controller = new AbortController();
-  let cancelledBySignal = false;
-  const onSignal = () => {
-    cancelledBySignal = true;
-    controller.abort();
+  const abort = () => controller.abort();
+  const checkCancelMarker = () => {
+    if (isJobCancelRequested(jobDir)) abort();
   };
-  process.once("SIGTERM", onSignal);
-  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", abort);
+  process.once("SIGINT", abort);
+  const cancelPoll = setInterval(checkCancelMarker, 100).unref();
 
   const persist = async (patch: Partial<OracleJob>): Promise<void> => {
     job = { ...job, ...patch, updatedAt: new Date().toISOString() };
@@ -199,6 +199,7 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
 
     const prompt = await readFile(job.promptPath, "utf8");
     const driver = options.driver ?? (await loadProviderDriver(job.provider, process.env.PI_ORACLE_DRIVER_MODULE));
+    controller.signal.throwIfAborted();
 
     const spec = getProviderSpec(job.provider);
     if (!options.skipAuthStateCheck && !hasProviderAuthState(job.provider)) {
@@ -256,6 +257,8 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
       log,
     });
 
+    checkCancelMarker();
+    controller.signal.throwIfAborted();
     await writeTextAtomic(job.responsePath, `${result.responseText.trim()}\n`);
     const mergedWarnings = [...warnings, ...(result.artifactWarnings ?? [])];
     const finalChatUrl = result.chatUrl ?? job.chatUrl;
@@ -274,7 +277,7 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     await log(`Completed cleanly (${result.responseText.length} chars, ${result.artifacts.length} artifacts).`);
     return job;
   } catch (error) {
-    const cancelled = cancelledBySignal || controller.signal.aborted || isJobCancelRequested(jobDir);
+    const cancelled = controller.signal.aborted || isJobCancelRequested(jobDir);
     const message = cancelled
       ? "Cancelled by user."
       : error instanceof Error
@@ -291,8 +294,9 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     });
     return job;
   } finally {
-    process.off("SIGTERM", onSignal);
-    process.off("SIGINT", onSignal);
+    clearInterval(cancelPoll);
+    process.off("SIGTERM", abort);
+    process.off("SIGINT", abort);
     if (session) {
       await session.close().catch(() => undefined);
     }
