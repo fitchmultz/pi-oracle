@@ -7,19 +7,18 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { expandHomePath } from "./config.ts";
 
 const require = createRequire(import.meta.url);
-const execFileAsync = promisify(execFile);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
@@ -170,72 +169,19 @@ function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
   return join(resolvedAgentDir, "oracle", "agent-browser-config");
 }
 
-interface BrowserCommandScope {
-  signal: AbortSignal;
-  remainingMs: () => number;
-}
-
-interface WindowsAclOptions {
-  signal?: AbortSignal;
-  timeout: number;
-}
-
-async function secureWindowsConfigDir(dir: string, { signal, timeout }: WindowsAclOptions): Promise<void> {
-  const systemRoot = process.env.SystemRoot;
-  if (!systemRoot || !isAbsolute(systemRoot)) throw new Error("Cannot locate Windows system tools.");
-
-  // Replace the whole DACL: removing inheritance alone can retain explicit grants on a reused cache.
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $path = $env:PI_ORACLE_ACL_PATH
-    $dir = Get-Item -LiteralPath $path -Force
-    if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-      throw 'Oracle config cache path is not a regular directory.'
-    }
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = Get-Acl -LiteralPath $path
-    if (-not $acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($user)) {
-      throw 'Oracle config cache directory is not owned by the current user.'
-    }
-    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$($user.Value))", [Security.AccessControl.AccessControlSections]::Access)
-    Set-Acl -LiteralPath $path -AclObject $acl
-  `;
-  await execFileAsync(
-    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-    {
-      env: { ...process.env, PI_ORACLE_ACL_PATH: dir },
-      windowsHide: true,
-      signal,
-      timeout,
-    },
-  );
-}
-
 interface BrowserConfigOptions {
   stripCaCert?: boolean;
   platform?: NodeJS.Platform;
-  secureWindowsDir?: (dir: string, options: WindowsAclOptions) => Promise<void>;
+  profileDir?: string;
 }
 
-async function isOwnedPrivateDir(
-  dirPath: string,
-  platform: NodeJS.Platform,
-  secureWindowsDir: NonNullable<BrowserConfigOptions["secureWindowsDir"]>,
-  scope?: BrowserCommandScope,
-): Promise<boolean> {
+function isOwnedPrivateDir(dirPath: string, platform: NodeJS.Platform): boolean {
   const stat = lstatSync(dirPath);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     return false;
   }
-  if (platform === "win32") {
-    await secureWindowsDir(dirPath, {
-      signal: scope?.signal,
-      timeout: scope?.remainingMs() ?? DEFAULT_COMMAND_TIMEOUT_MS,
-    });
-    scope?.remainingMs();
-    return true;
-  }
+  // On Windows, the %USERPROFILE% NTFS ACL supplies per-user access isolation; Node lacks POSIX uid/mode.
+  if (platform === "win32") return relative(dirPath, realpathSync(dirPath)) === "";
   if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
     return false;
   }
@@ -265,11 +211,10 @@ export function resolveAuthProfileDir(
   return profileDir;
 }
 
-async function resolveTrustedAgentBrowserConfigPath(
+function resolveTrustedAgentBrowserConfigPath(
   baseEnv: NodeJS.ProcessEnv,
-  { stripCaCert = false, platform = process.platform, secureWindowsDir = secureWindowsConfigDir }: BrowserConfigOptions,
-  scope?: BrowserCommandScope,
-): Promise<string> {
+  { stripCaCert = false, platform = process.platform, profileDir = homedir() }: BrowserConfigOptions,
+): string {
   const filtered = readTrustedAgentBrowserConfig(baseEnv, stripCaCert);
   if (!filtered) {
     return AGENT_BROWSER_CONFIG_PATH;
@@ -277,19 +222,20 @@ async function resolveTrustedAgentBrowserConfigPath(
   try {
     const serialized = `${JSON.stringify(filtered)}\n`;
     const digest = createHash("sha256").update(serialized).digest("hex").slice(0, 16);
-    const cacheDir = resolveSanitizedConfigDir(baseEnv);
+    const cacheDir = platform === "win32"
+      ? join(realpathSync(profileDir), ".pi", "agent", "oracle", "agent-browser-config")
+      : resolveSanitizedConfigDir(baseEnv);
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    if (!(await isOwnedPrivateDir(cacheDir, platform, secureWindowsDir, scope))) {
+    if (!isOwnedPrivateDir(cacheDir, platform)) {
       return AGENT_BROWSER_CONFIG_PATH;
     }
     const target = join(cacheDir, `config-${digest}.json`);
-    // On Windows, replace old files so the new file inherits only the hardened directory ACL.
-    if (platform !== "win32" && existsSync(target)) {
+    if (existsSync(target)) {
       const targetStat = lstatSync(target);
       if (
         targetStat.isFile() &&
         !targetStat.isSymbolicLink() &&
-        (typeof process.getuid !== "function" || targetStat.uid === process.getuid()) &&
+        (platform === "win32" || typeof process.getuid !== "function" || targetStat.uid === process.getuid()) &&
         readFileSync(target, "utf8") === serialized
       ) {
         return target;
@@ -305,17 +251,14 @@ async function resolveTrustedAgentBrowserConfigPath(
     }
     return target;
   } catch {
-    // A cancellation or expired command budget is not an ordinary ACL failure.
-    scope?.remainingMs();
     return AGENT_BROWSER_CONFIG_PATH;
   }
 }
 
-export async function agentBrowserEnv(
+export function agentBrowserEnv(
   baseEnv: NodeJS.ProcessEnv,
   options: BrowserConfigOptions = {},
-  scope?: BrowserCommandScope,
-): Promise<NodeJS.ProcessEnv> {
+): NodeJS.ProcessEnv {
   const stripCaCert = options.stripCaCert ?? false;
   const env = scrubBrowserSubprocessEnv(baseEnv);
   for (const key of SCRUBBED_AGENT_BROWSER_ENV_KEYS) {
@@ -326,7 +269,7 @@ export async function agentBrowserEnv(
   }
   // Pin an explicit config file so agent-browser never loads untrusted repo ./agent-browser.json,
   // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
-  env.AGENT_BROWSER_CONFIG = await resolveTrustedAgentBrowserConfigPath(baseEnv, options, scope);
+  env.AGENT_BROWSER_CONFIG = resolveTrustedAgentBrowserConfigPath(baseEnv, options);
   return env;
 }
 
@@ -347,7 +290,6 @@ export interface ExecOptions {
   signal?: AbortSignal;
   allowFailure?: boolean;
   env?: NodeJS.ProcessEnv;
-  config?: Omit<BrowserConfigOptions, "stripCaCert">;
 }
 
 export interface BrowserLaunchOptions {
@@ -460,11 +402,9 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
 
   remainingMs();
   const { command, prefixArgs } = resolveAgentBrowserCommand();
-  const env = await agentBrowserEnv(
-    options.env ?? process.env,
-    { ...options.config, stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args) },
-    { signal, remainingMs },
-  );
+  const env = agentBrowserEnv(options.env ?? process.env, {
+    stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args),
+  });
   remainingMs();
 
   return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
