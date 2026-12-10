@@ -194,9 +194,8 @@ test("Windows trusted browser config preserves user settings without writing an 
   const stub = join(root, "capture-args.mjs");
   await writeFile(
     stub,
-    `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.AGENT_BROWSER_PROXY, config: process.env.AGENT_BROWSER_CONFIG }));\n`,
+    "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.AGENT_BROWSER_PROXY, config: process.env.AGENT_BROWSER_CONFIG }));\n",
   );
-  await chmod(stub, 0o755);
   const prevOverride = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
   process.env.PI_ORACLE_AGENT_BROWSER_BIN = stub;
   try {

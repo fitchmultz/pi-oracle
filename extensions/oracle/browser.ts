@@ -526,6 +526,9 @@ export function resolveAgentBrowserCommand(): AgentBrowserCommand {
   const override =
     process.env.PI_ORACLE_AGENT_BROWSER_BIN?.trim() || process.env.AGENT_BROWSER_PATH?.trim();
   if (override) {
+    if (/\.(?:m|c)?js$/iu.test(override)) {
+      return { command: process.execPath, prefixArgs: [override], source: "env" };
+    }
     return { command: override, prefixArgs: [], source: "env" };
   }
   if (cachedCommand) return cachedCommand;
