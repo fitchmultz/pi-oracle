@@ -592,13 +592,30 @@ test("cancelJob polls worker liveness without re-querying Windows start tokens e
     await rm(root, { recursive: true, force: true });
   });
 
-  const worker = spawn(process.execPath, [
-    "-e",
-    "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 250)); setInterval(() => {}, 1000);",
-  ], { stdio: "ignore" });
-  t.after(() => { try { worker.kill("SIGKILL"); } catch {} });
-  await once(worker, "spawn");
-  assert.ok(worker.pid);
+  const fixturePid = 987_654;
+  let signaledTerm = false;
+  let zeroProbesAfterTerm = 0;
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid !== fixturePid) return realKill(pid, signal);
+    if (signal === "SIGTERM") {
+      signaledTerm = true;
+      return true;
+    }
+    if (signal === 0) {
+      if (signaledTerm) {
+        zeroProbesAfterTerm += 1;
+        // Keep the fixture alive across multiple 100ms waitForWorkerExit ticks, then exit.
+        if (zeroProbesAfterTerm >= 3) {
+          const err = new Error("No such process") as NodeJS.ErrnoException;
+          err.code = "ESRCH";
+          throw err;
+        }
+      }
+      return true;
+    }
+    throw new Error(`Unexpected signal ${String(signal)} to fixture PID`);
+  });
 
   const ticks = "639000000000000002";
   const query = mockWindowsStartToken(t, async () => `${ticks}\r\n`);
@@ -608,12 +625,14 @@ test("cancelJob polls worker liveness without re-querying Windows start tokens e
   await writeJsonAtomic(getJobJsonPath(jobDir), {
     ...job,
     status: "running",
-    workerPid: worker.pid,
+    workerPid: fixturePid,
     workerStartToken: `win32:${ticks}`,
   } satisfies OracleJob);
 
   const cancelled = await cancelJob(job.id);
   assert.equal(cancelled.status, "cancelled");
+  assert.equal(signaledTerm, true);
+  assert.ok(zeroProbesAfterTerm >= 3, `expected multiple 100ms liveness probes, got ${zeroProbesAfterTerm}`);
   // Checked once before SIGTERM; exit polling uses isProcessAlive with zero subprocess calls.
   assert.equal(query.mock.calls.length, 1);
 });
