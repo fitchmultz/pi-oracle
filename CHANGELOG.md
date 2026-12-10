@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.52 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Poll worker exit with isProcessAlive instead of per-tick start-token queries (#127) ([ae2da75](https://github.com/fitchmultz/pi-oracle/commit/ae2da75f11ecfaee51a419a380ad4242d67f5c04))
+
+### What's Changed
+* Poll worker exit with isProcessAlive instead of per-tick start-token queries by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/127
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.51...v0.7.52
+
 ## 0.7.51 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
