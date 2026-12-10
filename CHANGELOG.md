@@ -2,9 +2,33 @@
 
 ## Unreleased
 
+## 0.7.48 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
 - npm no longer blocks installation on unlisted operating systems.
 
 - Install on Windows with best-effort support. Oracle can find the bundled Windows agent-browser executable.
+<!-- npm-release:unreleased:end -->
+
+<!-- npm-release:carried:start -->
+- Oracle tools return structured results to codemode. Long replies include a preview and the path to the full response (PEA-243).
+
+- Move Oracle settings to `~/.pi/agent/oracle.json` or the trusted project’s `.pi/oracle.json`. Set ChatGPT power with `chatgptTier` in config and `tier` in tool calls; use `instant`, `medium`, `high`, `extra_high`, or `pro` (PEA-243).
+<!-- npm-release:carried:end -->
+
+- Supersedes unpublished 0.7.47 from 24bd8a3bf0969e56280143fa72107413b05eb74e. Includes all changes since v0.7.46; the original release records remain unchanged.
+
+- Simplify the Windows browser cache and remove the npm OS allowlist (#123) ([b9fbc91](https://github.com/fitchmultz/pi-oracle/commit/b9fbc9142570ed318a896f6faf7dd4600286e55b))
+
+### What's Changed
+* Return structured Oracle results in codemode (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/119
+* Use exact UTF-8 byte bound per UTF-16 code unit for single-line previews (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/120
+* Use TextEncoder.encodeInto for exact UTF-8 single-line preview budget (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/121
+* Allow installation and browser discovery on Windows by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/122
+* Simplify the Windows browser cache and remove the npm OS allowlist by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/123
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.46...v0.7.48
 
 ## 0.7.47 - 2026-12-09
 
