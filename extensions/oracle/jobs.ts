@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { link, lstat, mkdir, rename, rm, watch, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { scrubBrowserSubprocessEnv } from "./browser.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -184,8 +184,8 @@ export async function releaseJobNotificationClaim(jobDir: string): Promise<void>
 
 /**
  * Returns an OS-derived start-time token for `pid` so stale/reused PIDs are never
- * mistaken for an Oracle worker. Uses /proc/<pid>/stat on Linux (no subprocess)
- * and `ps -p <pid> -o lstart=` on macOS.
+ * mistaken for an Oracle worker. Uses /proc/<pid>/stat on Linux (no subprocess),
+ * `ps -p <pid> -o lstart=` on macOS, and creation time on Windows.
  */
 export function getProcessStartToken(pid: number): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
@@ -198,6 +198,28 @@ export function getProcessStartToken(pid: number): string | undefined {
       // Field 22 (starttime) is index 19 after the comm field.
       const startTicks = fields[19];
       return startTicks ? `linux:${startTicks}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (process.platform === "win32") {
+    const powershell = win32.join(
+      process.env.SystemRoot ?? "C:\\Windows",
+      "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+    );
+    try {
+      const ticks = execFileSync(powershell, [
+        "-NoProfile", "-NonInteractive", "-Command",
+        `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+      ], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 1500,
+        maxBuffer: 4096,
+        windowsHide: true,
+      }).trim();
+      return /^\d+$/.test(ticks) ? `win32:${ticks}` : undefined;
     } catch {
       return undefined;
     }
@@ -220,19 +242,28 @@ export function isProcessAlive(pid: number | undefined): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === "EPERM" || (process.platform === "win32" && code === "EACCES");
   }
 }
 
-/**
- * Checks whether the tracked process is still alive AND still the exact same OS process
- * (rejecting recycled PIDs whose start token changed or cannot be verified).
- */
+function trackedProcessState(
+  pid: number | undefined,
+  expectedStartToken: string | undefined,
+): "alive" | "dead" | "unknown" {
+  if (pid === undefined || !isProcessAlive(pid)) return "dead";
+  const actual = expectedStartToken ? getProcessStartToken(pid) : undefined;
+  if (!actual || !expectedStartToken) {
+    // Windows can deny creation-time queries for a live process. Keep its job and lock,
+    // but never send it a signal without verifying its identity.
+    return process.platform === "win32" ? "unknown" : "dead";
+  }
+  return actual === expectedStartToken ? "alive" : "dead";
+}
+
+/** Only a verified match may receive a signal. */
 export function isTrackedProcessAlive(pid: number | undefined, expectedStartToken: string | undefined): boolean {
-  if (!pid || !expectedStartToken) return false;
-  if (!isProcessAlive(pid)) return false;
-  const actual = getProcessStartToken(pid);
-  return actual !== undefined && actual === expectedStartToken;
+  return trackedProcessState(pid, expectedStartToken) === "alive";
 }
 
 export async function acquireExclusiveProcessLock(lockPath: string): Promise<ProcessLockInfo | undefined> {
@@ -265,7 +296,7 @@ export async function acquireExclusiveProcessLock(lockPath: string): Promise<Pro
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
         const existing = readLock(lockPath);
-        if (existing && isTrackedProcessAlive(existing.pid, existing.startToken)) {
+        if (existing && trackedProcessState(existing.pid, existing.startToken) !== "dead") {
           return undefined;
         }
 
@@ -278,7 +309,7 @@ export async function acquireExclusiveProcessLock(lockPath: string): Promise<Pro
         } catch (reclaimErr) {
           if ((reclaimErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw reclaimErr;
           const reclaimer = readLock(reclaimPath);
-          if (!reclaimer || !isTrackedProcessAlive(reclaimer.pid, reclaimer.startToken)) {
+          if (!reclaimer || trackedProcessState(reclaimer.pid, reclaimer.startToken) === "dead") {
             await rm(reclaimPath, { force: true }).catch(() => undefined);
           }
           continue;
@@ -286,7 +317,7 @@ export async function acquireExclusiveProcessLock(lockPath: string): Promise<Pro
 
         try {
           const recheck = readLock(lockPath);
-          if (recheck && isTrackedProcessAlive(recheck.pid, recheck.startToken)) {
+          if (recheck && trackedProcessState(recheck.pid, recheck.startToken) !== "dead") {
             return undefined;
           }
           await rm(lockPath, { force: true });
@@ -456,12 +487,12 @@ export async function spawnDetachedWorker(
   const child = spawn(process.execPath, [workerScriptPath, jobDir, "--wait-for-launch"], {
     detached: true,
     stdio: ["ignore", "ignore", "ignore", "ipc"],
-    env: {
-      ...scrubBrowserSubprocessEnv(process.env),
+    env: scrubBrowserSubprocessEnv({
+      ...process.env,
       ...(options.agentDir ? { PI_CODING_AGENT_DIR: options.agentDir } : {}),
       ...options.env,
       PI_ORACLE_WORKER_NONCE: nonce,
-    },
+    }),
   });
   try {
     await once(child, "spawn");
@@ -491,14 +522,14 @@ export async function spawnDetachedWorker(
 }
 
 export function isJobWorkerAlive(job: OracleJob): boolean {
-  return isTrackedProcessAlive(job.workerPid, job.workerStartToken);
+  return trackedProcessState(job.workerPid, job.workerStartToken) !== "dead";
 }
 
 export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Promise<OracleJob> {
   if (isTerminalStatus(job.status)) return job;
   const jobDir = getJobDir(job.id, agentDir);
 
-  if (job.workerPid && isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
+  if (isJobWorkerAlive(job)) {
     return job;
   }
 
@@ -506,7 +537,7 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
   const latest = readJobFromDir(jobDir);
   if (!latest) return job;
   if (isTerminalStatus(latest.status)) return latest;
-  if (latest.workerPid && isTrackedProcessAlive(latest.workerPid, latest.workerStartToken)) {
+  if (isJobWorkerAlive(latest)) {
     return latest;
   }
   if (
@@ -520,7 +551,7 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
   if (existsSync(lockPath)) {
     try {
       const lock = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<ProcessLockInfo>;
-      if (isTrackedProcessAlive(lock.pid, lock.startToken)) return latest;
+      if (trackedProcessState(lock.pid, lock.startToken) !== "dead") return latest;
     } catch {
       // Stale/corrupt lock.
     }
@@ -554,10 +585,10 @@ async function waitForWorkerExit(
   while (Date.now() < deadline) {
     const latest = readJobFromDir(jobDir);
     if (latest && isTerminalStatus(latest.status)) return true;
-    if (!isTrackedProcessAlive(pid, startToken)) return true;
+    if (trackedProcessState(pid, startToken) === "dead") return true;
     await sleep(100);
   }
-  return !isTrackedProcessAlive(pid, startToken);
+  return trackedProcessState(pid, startToken) === "dead";
 }
 
 export async function cancelJob(jobId: string, agentDir?: string): Promise<OracleJob> {
@@ -585,16 +616,17 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
       }
       await waitForWorkerExit(jobDir, job.workerPid, job.workerStartToken, 2_000);
     }
-
-    const latest = readJobFromDir(jobDir);
-    if (latest && isTerminalStatus(latest.status)) return latest;
-    if (latest && isTrackedProcessAlive(latest.workerPid, latest.workerStartToken)) {
-      throw new Error(`Worker process ${latest.workerPid} for job ${job.id.slice(0, 8)} did not exit after cancellation.`);
-    }
   }
 
   const latest = readJobFromDir(jobDir) ?? job;
   if (isTerminalStatus(latest.status)) return latest;
+  const state = trackedProcessState(latest.workerPid, latest.workerStartToken);
+  if (state === "alive") {
+    throw new Error(`Worker process ${latest.workerPid} for job ${job.id.slice(0, 8)} did not exit after cancellation.`);
+  }
+  if (state === "unknown") {
+    throw new Error("Cancellation requested, but the worker's process identity could not be verified.");
+  }
 
   await removeRetainedArchive(latest);
   const now = new Date().toISOString();

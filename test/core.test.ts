@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import { unpackTar } from "modern-tar";
@@ -19,6 +22,7 @@ import {
   resetAgentBrowserCommandCache,
   resolveAgentBrowserCommand,
   runAgentBrowser,
+  scrubBrowserSubprocessEnv,
 } from "../extensions/oracle/browser.ts";
 import {
   DEFAULT_ORACLE_CONFIG,
@@ -147,89 +151,113 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.equal(parseEvalOutput("undefined"), undefined);
 });
 
-test("Windows trusted browser config preserves user settings without writing an unverified cache copy", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "oracle-windows-browser-config-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const profile = join(root, "profile");
+test("Windows env scrubbing ignores case and preserves the trusted config path", () => {
+  const env = {
+    agent_browser_json: "1",
+    Agent_Browser_Session: "hijack",
+    agent_browser_ca_cert: "ca.pem",
+    sweet_cookie_chrome_safe_storage_password: "secret",
+    agent_browser_config: "trusted.json",
+    Path: "trusted-path",
+  };
+  assert.deepEqual(scrubBrowserSubprocessEnv(env, "win32"), {
+    AGENT_BROWSER_CA_CERT: "ca.pem",
+    AGENT_BROWSER_CONFIG: "trusted.json",
+    PATH: "trusted-path",
+  });
+  assert.deepEqual(scrubBrowserSubprocessEnv(env, "linux"), env);
+
+  const launched = agentBrowserEnv(env, { platform: "win32", stripCaCert: true });
+  assert.equal(launched.AGENT_BROWSER_CA_CERT, undefined);
+  assert.equal(launched.PATH, "trusted-path");
+});
+
+test("agent-browser sees equivalent Windows settings from clean and mixed trusted config", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "obr-"));
+  const calls: Array<Record<string, unknown>> = [];
+  // The real CLI parses both configurations and sends its effective settings to this
+  // local daemon fixture. No Chrome or network navigation is needed.
+  const daemon = createServer((socket) => {
+    createInterface({ input: socket }).once("line", (line) => {
+      const { id, ...command } = JSON.parse(line);
+      calls.push(command);
+      socket.end(JSON.stringify({ id, success: true, data: { title: "Fixture", url: command.url } }) + "\n");
+    });
+  });
+  t.after(async () => {
+    if (daemon.listening) await new Promise<void>((close) => daemon.close(() => close()));
+    await rm(root, { recursive: true, force: true });
+  });
+  if (process.platform === "win32") {
+    daemon.listen(0, "127.0.0.1");
+  } else {
+    daemon.listen(join(root, "oracle.sock"));
+  }
+  await once(daemon, "listening");
+  const address = daemon.address();
+  if (address && typeof address === "object") await writeFile(join(root, "oracle.port"), String(address.port));
+  await writeFile(join(root, "oracle.version"), "0.45.0");
+  await writeFile(join(root, "oracle.config"), '{"debug":false}');
+
   const dataDir = join(root, "oracle-data");
-  await mkdir(join(profile, ".agent-browser"), { recursive: true });
   await mkdir(dataDir);
-  const configPath = join(profile, ".agent-browser", "config.json");
-  await writeFile(configPath, JSON.stringify({ proxy: "http://proxy.internal:8080" }));
-  const baseEnv = { HOME: profile, PI_ORACLE_DATA_DIR: dataDir, PI_CODING_AGENT_DIR: dataDir };
-  const options = { platform: "win32" } as const;
+  const configPath = join(root, "config.json");
+  const headers = { Authorization: "Bearer fixture" };
+  const trusted = {
+    proxy: "http://proxy.example:8080",
+    executablePath: "C:\\Program Files\\Chrome\\chrome.exe",
+    headers: JSON.stringify(headers),
+    capture: ["flow"],
+    idleTimeout: "30m",
+    ignoreHttpsErrors: true,
+    defaultTimeout: 1234, // Env-only; must remain ignored in both files.
+    inputMode: "smooth", // CLI-only.
+  };
+  const env = {
+    ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}),
+    HOME: root,
+    PI_ORACLE_DATA_DIR: dataDir,
+    agent_browser_config: configPath,
+    AGENT_BROWSER_SOCKET_DIR: root,
+    agent_browser_ignore_https_errors: "false",
+    AGENT_BROWSER_IDLE_TIMEOUT_MS: "bogus",
+    agent_browser_json: "1",
+    Agent_Browser_Session: "hijack",
+  };
+  const options = { platform: "win32", env, timeoutMs: 5000 } as const;
+  const args = ["--session", "oracle", "open", "https://example.com/"];
+  await writeFile(configPath, JSON.stringify(trusted));
+  assert.equal(agentBrowserEnv(env, options).AGENT_BROWSER_CONFIG, configPath);
+  const direct = await runAgentBrowser(args, options);
 
-  // Clean config without scrubbed keys is referenced directly in place with zero cache writes.
-  const direct = agentBrowserEnv(baseEnv, options);
-  assert.equal(direct.AGENT_BROWSER_CONFIG, configPath);
-  assert.deepEqual(await readdir(dataDir), []);
-
-  // Mixed config with scrubbed keys pins bundled defaults and projects trusted settings via env + CLI flags without disk writes.
-  await writeFile(
-    configPath,
-    JSON.stringify({
-      proxy: "http://proxy.internal:8080",
-      executablePath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      headers: { Authorization: "Bearer corp-token" },
-      idleTimeout: "30m",
-      inputMode: "smooth",
-      json: true,
-      session: "hijack",
-    }),
-  );
-  const projected = agentBrowserEnv(baseEnv, options);
+  await writeFile(configPath, JSON.stringify({ ...trusted, json: true }));
+  const projected = agentBrowserEnv(env, options);
   assert.equal(projected.AGENT_BROWSER_CONFIG, agentBrowserEnv({ HOME: dataDir }).AGENT_BROWSER_CONFIG);
-  assert.equal(projected.AGENT_BROWSER_PROXY, "http://proxy.internal:8080");
-  assert.equal(projected.AGENT_BROWSER_EXECUTABLE_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
   assert.equal(projected.AGENT_BROWSER_JSON, undefined);
   assert.equal(projected.AGENT_BROWSER_SESSION, undefined);
-  assert.deepEqual(await readdir(dataDir), []);
+  assert.equal(projected.AGENT_BROWSER_DEFAULT_TIMEOUT, undefined);
+  assert.equal(projected.AGENT_BROWSER_IDLE_TIMEOUT_MS, trusted.idleTimeout);
+  const withValidTimeout = agentBrowserEnv({ ...env, AGENT_BROWSER_IDLE_TIMEOUT_MS: "\u00852s" }, options);
+  assert.equal(withValidTimeout.AGENT_BROWSER_IDLE_TIMEOUT_MS, "\u00852s");
+  const mixed = await runAgentBrowser(args, options);
 
-  // Consumer-level launch preserves headers, idleTimeout, and inputMode via CLI flags while stripping json.
-  const launched = await runAgentBrowser(["--session", "oracle-win-headers-test", "session"], {
-    env: baseEnv,
-    platform: "win32",
-  });
-  assert.equal(launched.stdout.trim(), "oracle-win-headers-test");
-  const stub = join(root, "capture-args.mjs");
-  await writeFile(
-    stub,
-    "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.AGENT_BROWSER_PROXY, config: process.env.AGENT_BROWSER_CONFIG }));\n",
-  );
-  const prevOverride = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
-  process.env.PI_ORACLE_AGENT_BROWSER_BIN = stub;
-  try {
-    resetAgentBrowserCommandCache();
-    const captured = JSON.parse(
-      (await runAgentBrowser(["open", "https://chatgpt.com"], { env: baseEnv, platform: "win32" })).stdout,
-    ) as { argv: string[]; proxy: string; config: string };
-    assert.deepEqual(captured.argv, [
-      "--headers",
-      '{"Authorization":"Bearer corp-token"}',
-      "--idle-timeout",
-      "30m",
-      "--input-mode",
-      "smooth",
-      "open",
-      "https://chatgpt.com",
-    ]);
-    assert.equal(captured.proxy, "http://proxy.internal:8080");
-    assert.equal(captured.config, agentBrowserEnv({ HOME: dataDir }).AGENT_BROWSER_CONFIG);
-  } finally {
-    if (prevOverride === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
-    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevOverride;
-    resetAgentBrowserCommandCache();
-  }
-  assert.deepEqual(await readdir(dataDir), []);
+  // Oracle also accepts an object when projecting a mixed file into CLI arguments.
+  await writeFile(configPath, JSON.stringify({ ...trusted, headers, json: true }));
+  await runAgentBrowser(args, options);
 
-  const agentBrowserPkg = JSON.parse(
-    await readFile(new URL("../node_modules/agent-browser/package.json", import.meta.url), "utf8"),
-  ) as { version: string };
-  assert.match(
-    agentBrowserPkg.version,
-    /^0\.45\./u,
-    "audit WINDOWS_TRUSTED_CONFIG_ENV_MAP and projectWindowsCliConfigArgs against cli/src/flags.rs when upgrading agent-browser",
-  );
+  assert.match(direct.stdout, /Fixture/);
+  assert.equal(mixed.stdout, direct.stdout);
+  assert.equal(calls.length, 3);
+  const expected = calls[0]!;
+  assert.deepEqual(expected.headers, headers);
+  const settings = expected.settings as Record<string, unknown>;
+  assert.deepEqual(settings.capture, ["flow"]);
+  assert.equal(settings.proxy, trusted.proxy);
+  assert.equal(settings["executable-path"], trusted.executablePath);
+  assert.equal(settings["idle-timeout"], "1800000");
+  assert.equal(settings["ignore-https-errors"], true);
+  assert.deepEqual(calls, [expected, expected, expected]);
+  assert.deepEqual(await readdir(dataDir), []);
 });
 
 test("agent-browser ignores project config and ambient output formatting", async (t) => {
