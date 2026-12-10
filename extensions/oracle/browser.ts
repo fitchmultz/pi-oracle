@@ -23,18 +23,12 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
 
-const SCRUBBED_BROWSER_ENV_KEYS = [
+const SCRUBBED_BROWSER_ENV_KEYS = new Set([
   "SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD",
   "SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD",
   "SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD",
-] as const;
-
-// Only scrub output-format, boundary, session-routing, and action-policy keys that corrupt
-// Oracle's stdout parsing or conflict with Oracle's own isolated session arguments.
-// Trusted user configuration (proxy, CA certs, CDP/provider, encryption keys, executablePath, etc.)
-// is preserved.
-const SCRUBBED_AGENT_BROWSER_ENV_KEYS = [
-  "AGENT_BROWSER_CONFIG",
+  // Keep the trusted config path for the worker; only agentBrowserLaunchConfig reads and pins it.
+  // Drop ambient output, session-routing, and policy overrides that conflict with Oracle.
   "AGENT_BROWSER_JSON",
   "AGENT_BROWSER_ANNOTATE",
   "AGENT_BROWSER_DEBUG",
@@ -57,7 +51,7 @@ const SCRUBBED_AGENT_BROWSER_ENV_KEYS = [
   "AGENT_BROWSER_ACTION_POLICY",
   "AGENT_BROWSER_CONFIRM_ACTIONS",
   "AGENT_BROWSER_CONFIRM_INTERACTIVE",
-] as const;
+]);
 
 const SCRUBBED_AGENT_BROWSER_CONFIG_KEYS = new Set([
   "json",
@@ -111,6 +105,8 @@ const GLOBAL_FLAGS_WITH_VALUE = new Set([
   "--ca-cert",
   "--cdp",
   "--provider",
+  "--headers",
+  "--input-mode",
   "-p",
 ]);
 
@@ -130,64 +126,59 @@ function isCrossPlatformCaCertCommand(args: readonly string[]): boolean {
 
 export function scrubBrowserSubprocessEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
-  const next: NodeJS.ProcessEnv = { ...baseEnv };
-  for (const key of SCRUBBED_BROWSER_ENV_KEYS) {
-    delete next[key];
+  const next: NodeJS.ProcessEnv = {};
+  const keys = Object.keys(baseEnv);
+  // Like Node's Windows spawn, keep the first defined key in lexicographic order.
+  if (platform === "win32") keys.sort();
+  for (const key of keys) {
+    const name = platform === "win32" ? key.toUpperCase() : key;
+    const value = baseEnv[key];
+    if (value !== undefined && !SCRUBBED_BROWSER_ENV_KEYS.has(name) && !Object.hasOwn(next, name)) {
+      next[name] = value;
+    }
   }
   return next;
 }
 
-const WINDOWS_TRUSTED_CONFIG_ENV_MAP: Readonly<Record<string, string>> = {
+// agent-browser v0.45.0: only fields in cli/src/flags.rs Config with an env equivalent.
+const WINDOWS_TRUSTED_CONFIG_STRING_ENV = {
   namespace: "AGENT_BROWSER_NAMESPACE",
   executablePath: "AGENT_BROWSER_EXECUTABLE_PATH",
   proxy: "AGENT_BROWSER_PROXY",
   proxyBypass: "AGENT_BROWSER_PROXY_BYPASS",
-  proxyUsername: "AGENT_BROWSER_PROXY_USERNAME",
-  proxyPassword: "AGENT_BROWSER_PROXY_PASSWORD",
   userAgent: "AGENT_BROWSER_USER_AGENT",
   downloadPath: "AGENT_BROWSER_DOWNLOAD_PATH",
   engine: "AGENT_BROWSER_ENGINE",
-  idleTimeoutMs: "AGENT_BROWSER_IDLE_TIMEOUT_MS",
+  idleTimeout: "AGENT_BROWSER_IDLE_TIMEOUT_MS",
   device: "AGENT_BROWSER_IOS_DEVICE",
-  iosDevice: "AGENT_BROWSER_IOS_DEVICE",
-  iosUdid: "AGENT_BROWSER_IOS_UDID",
+  args: "AGENT_BROWSER_ARGS",
+  provider: "AGENT_BROWSER_PROVIDER",
+  cdp: "AGENT_BROWSER_CDP",
+  cdpHeaders: "AGENT_BROWSER_CDP_HEADERS",
+  model: "AI_GATEWAY_MODEL",
+  screenshotDir: "AGENT_BROWSER_SCREENSHOT_DIR",
+  screenshotFormat: "AGENT_BROWSER_SCREENSHOT_FORMAT",
+};
+
+// For these fields the CLI ORs the config boolean with the ambient env boolean.
+const WINDOWS_TRUSTED_CONFIG_TRUE_ENV = {
   allowFileAccess: "AGENT_BROWSER_ALLOW_FILE_ACCESS",
   ignoreHttpsErrors: "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
   webgpu: "AGENT_BROWSER_WEBGPU",
-  noXvfb: "AGENT_BROWSER_NO_XVFB",
-  noVersionCheck: "AGENT_BROWSER_NO_VERSION_CHECK",
   pinTab: "AGENT_BROWSER_PIN_TAB",
   noAutoDialog: "AGENT_BROWSER_NO_AUTO_DIALOG",
   noWebmcp: "AGENT_BROWSER_NO_WEBMCP",
-  defaultTimeout: "AGENT_BROWSER_DEFAULT_TIMEOUT",
-  plugins: "AGENT_BROWSER_PLUGINS",
-  args: "AGENT_BROWSER_ARGS",
+  autoConnect: "AGENT_BROWSER_AUTO_CONNECT",
+};
+
+const WINDOWS_TRUSTED_CONFIG_LIST_ENV = {
   extensions: "AGENT_BROWSER_EXTENSIONS",
   enable: "AGENT_BROWSER_ENABLE",
   initScripts: "AGENT_BROWSER_INIT_SCRIPTS",
-  provider: "AGENT_BROWSER_PROVIDER",
-  autoConnect: "AGENT_BROWSER_AUTO_CONNECT",
-  cdp: "AGENT_BROWSER_CDP",
-  cdpHeaders: "AGENT_BROWSER_CDP_HEADERS",
   capture: "AGENT_BROWSER_CAPTURE",
-  model: "AI_GATEWAY_MODEL",
-  encryptionKey: "AGENT_BROWSER_ENCRYPTION_KEY",
-  useSystemCa: "AGENT_BROWSER_USE_SYSTEM_CA",
-  caCert: "AGENT_BROWSER_CA_CERT",
-  clearCaCert: "AGENT_BROWSER_CLEAR_CA_CERT",
-  screenshotDir: "AGENT_BROWSER_SCREENSHOT_DIR",
-  screenshotQuality: "AGENT_BROWSER_SCREENSHOT_QUALITY",
-  screenshotFormat: "AGENT_BROWSER_SCREENSHOT_FORMAT",
-  flowsDir: "AGENT_BROWSER_FLOWS_DIR",
-  stateExpireDays: "AGENT_BROWSER_STATE_EXPIRE_DAYS",
-  streamPort: "AGENT_BROWSER_STREAM_PORT",
-  streamQuality: "AGENT_BROWSER_STREAM_QUALITY",
-  streamMaxWidth: "AGENT_BROWSER_STREAM_MAX_WIDTH",
-  streamMaxHeight: "AGENT_BROWSER_STREAM_MAX_HEIGHT",
 };
-
-const COMMA_JOINED_ARRAY_CONFIG_KEYS = new Set(["extensions", "initScripts", "enable"]);
 
 interface InspectedTrustedConfig {
   candidatePath: string;
@@ -210,7 +201,7 @@ function inspectTrustedAgentBrowserConfig(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return undefined;
     }
-    const filtered: Record<string, unknown> = {};
+    const filtered: Record<string, unknown> = Object.create(null);
     let removedKeys = false;
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (
@@ -231,36 +222,45 @@ function inspectTrustedAgentBrowserConfig(
   }
 }
 
-function serializeTrustedConfigValue(key: string, value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (Array.isArray(value)) {
-    if (key === "args" && value.every((item) => typeof item === "string")) {
-      return value.join("\n");
-    }
-    if (COMMA_JOINED_ARRAY_CONFIG_KEYS.has(key) && value.every((item) => typeof item === "string")) {
-      return value.join(",");
-    }
-    return JSON.stringify(value);
-  }
-  if (value && typeof value === "object") {
-    return JSON.stringify(value);
-  }
-  return undefined;
-}
-
 function applyTrustedConfigToEnv(
   env: NodeJS.ProcessEnv,
   filtered: Readonly<Record<string, unknown>>,
 ): void {
-  for (const [key, value] of Object.entries(filtered)) {
-    const envKey = WINDOWS_TRUSTED_CONFIG_ENV_MAP[key];
-    if (!envKey || env[envKey] !== undefined) continue;
-    const serialized = serializeTrustedConfigValue(key, value);
-    if (serialized !== undefined) {
-      env[envKey] = serialized;
+  for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_STRING_ENV)) {
+    const value = filtered[key];
+    if (typeof value === "string") env[envKey] ??= value;
+  }
+  for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_TRUE_ENV)) {
+    if (filtered[key] === true) env[envKey] = "true";
+  }
+  for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_LIST_ENV)) {
+    const value = filtered[key];
+    const existing = env[envKey];
+    // Unlike capture, extensions, enable, and initScripts fall back to config for an empty env list.
+    if (existing !== undefined && (key === "capture" || existing.split(",").some((item) => item.trim()))) {
+      continue;
     }
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) env[envKey] = value.join(",");
+  }
+  if (Array.isArray(filtered.plugins)) {
+    env.AGENT_BROWSER_PLUGINS ??= JSON.stringify(filtered.plugins);
+  }
+  const quality = filtered.screenshotQuality;
+  if (typeof quality === "number" && Number.isInteger(quality) && quality >= 0 && quality <= 0xffffffff) {
+    env.AGENT_BROWSER_SCREENSHOT_QUALITY ??= String(quality);
+  }
+  if (typeof filtered.useSystemCa === "boolean") {
+    env.AGENT_BROWSER_USE_SYSTEM_CA ??= String(filtered.useSystemCa);
+  }
+  // A real env CA setting overrides both config CA settings. Otherwise use config's CA
+  // before its clearCaCert, as the CLI does.
+  const clear = env.AGENT_BROWSER_CLEAR_CA_CERT;
+  if (typeof filtered.caCert === "string" &&
+    (clear === undefined || ["0", "false", "no", ""].includes(clear.toLowerCase()))) {
+    env.AGENT_BROWSER_CA_CERT ??= filtered.caCert;
+  }
+  if (typeof filtered.clearCaCert === "boolean") {
+    env.AGENT_BROWSER_CLEAR_CA_CERT ??= String(filtered.clearCaCert);
   }
 }
 
@@ -362,7 +362,7 @@ function hasCliFlag(args: readonly string[], flag: string): boolean {
     const arg = args[i]!;
     if (arg === "--") return false;
     if (arg === flag || arg.startsWith(`${flag}=`)) return true;
-    if (GLOBAL_FLAGS_WITH_VALUE.has(arg) || arg === "--headers" || arg === "--input-mode") {
+    if (GLOBAL_FLAGS_WITH_VALUE.has(arg)) {
       i += 1;
     }
   }
@@ -373,33 +373,13 @@ function projectWindowsCliConfigArgs(
   args: readonly string[],
   filtered: Readonly<Record<string, unknown>>,
 ): string[] {
-  const projected: string[] = [];
   const headers = filtered.headers;
-  if (
-    headers &&
-    typeof headers === "object" &&
-    !Array.isArray(headers) &&
-    !hasCliFlag(args, "--headers")
-  ) {
-    projected.push("--headers", JSON.stringify(headers));
+  if (hasCliFlag(args, "--headers")) return [];
+  if (typeof headers === "string") return ["--headers", headers];
+  if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+    return ["--headers", JSON.stringify(headers)];
   }
-  const idleTimeout = filtered.idleTimeout;
-  if (
-    ((typeof idleTimeout === "string" && idleTimeout.trim().length > 0) ||
-      (typeof idleTimeout === "number" && Number.isFinite(idleTimeout))) &&
-    !hasCliFlag(args, "--idle-timeout")
-  ) {
-    projected.push("--idle-timeout", String(idleTimeout));
-  }
-  const inputMode = filtered.inputMode;
-  if (
-    typeof inputMode === "string" &&
-    inputMode.trim().length > 0 &&
-    !hasCliFlag(args, "--input-mode")
-  ) {
-    projected.push("--input-mode", inputMode);
-  }
-  return projected;
+  return [];
 }
 
 export function agentBrowserLaunchConfig(
@@ -409,16 +389,11 @@ export function agentBrowserLaunchConfig(
 ): { env: NodeJS.ProcessEnv; extraArgs: string[] } {
   const stripCaCert = options.stripCaCert ?? false;
   const platform = options.platform ?? process.platform;
-  const env = scrubBrowserSubprocessEnv(baseEnv);
-  for (const key of SCRUBBED_AGENT_BROWSER_ENV_KEYS) {
-    delete env[key];
-  }
-  if (stripCaCert) {
-    delete env.AGENT_BROWSER_CA_CERT;
-  }
+  const env = scrubBrowserSubprocessEnv(baseEnv, platform);
   // Pin an explicit config file so agent-browser never loads untrusted repo ./agent-browser.json,
   // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
-  const inspected = inspectTrustedAgentBrowserConfig(baseEnv, stripCaCert);
+  const inspected = inspectTrustedAgentBrowserConfig(env, stripCaCert);
+  if (stripCaCert) delete env.AGENT_BROWSER_CA_CERT;
   if (!inspected) {
     env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
     return { env, extraArgs: [] };
