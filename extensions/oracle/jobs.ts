@@ -623,17 +623,16 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
 async function waitForWorkerExit(
   jobDir: string,
   pid: number,
-  startToken: string,
   timeoutMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const latest = readJobFromDir(jobDir);
     if (latest && isTerminalStatus(latest.status)) return true;
-    if (await trackedProcessState(pid, startToken) === "dead") return true;
+    if (!isProcessAlive(pid)) return true;
     await sleep(100);
   }
-  return await trackedProcessState(pid, startToken) === "dead";
+  return !isProcessAlive(pid);
 }
 
 export async function cancelJob(jobId: string, agentDir?: string): Promise<OracleJob> {
@@ -652,14 +651,14 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
       // Process may have exited between check and signal.
     }
 
-    const exited = await waitForWorkerExit(jobDir, job.workerPid, job.workerStartToken, TERM_ESCALATION_MS);
+    const exited = await waitForWorkerExit(jobDir, job.workerPid, TERM_ESCALATION_MS);
     if (!exited && await isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
       try {
         process.kill(job.workerPid, "SIGKILL");
       } catch {
         // Ignore race.
       }
-      await waitForWorkerExit(jobDir, job.workerPid, job.workerStartToken, 2_000);
+      await waitForWorkerExit(jobDir, job.workerPid, 2_000);
     }
   }
 
