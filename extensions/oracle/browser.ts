@@ -13,9 +13,13 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { expandHomePath } from "./config.ts";
+
 const require = createRequire(import.meta.url);
+const execFileAsync = promisify(execFile);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
@@ -155,12 +159,6 @@ function readTrustedAgentBrowserConfig(
   }
 }
 
-function expandHomePath(value: string, home: string): string {
-  if (value === "~") return home;
-  if (value.startsWith("~/")) return join(home, value.slice(2));
-  return value;
-}
-
 function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
   const home = baseEnv.HOME?.trim() || homedir();
   const dataOverride = baseEnv.PI_ORACLE_DATA_DIR?.trim();
@@ -172,10 +170,71 @@ function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
   return join(resolvedAgentDir, "oracle", "agent-browser-config");
 }
 
-function isOwnedPrivateDir(dirPath: string): boolean {
+interface BrowserCommandScope {
+  signal: AbortSignal;
+  remainingMs: () => number;
+}
+
+interface WindowsAclOptions {
+  signal?: AbortSignal;
+  timeout: number;
+}
+
+async function secureWindowsConfigDir(dir: string, { signal, timeout }: WindowsAclOptions): Promise<void> {
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot || !isAbsolute(systemRoot)) throw new Error("Cannot locate Windows system tools.");
+
+  // Replace the whole DACL: removing inheritance alone can retain explicit grants on a reused cache.
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $path = $env:PI_ORACLE_ACL_PATH
+    $dir = Get-Item -LiteralPath $path -Force
+    if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'Oracle config cache path is not a regular directory.'
+    }
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = Get-Acl -LiteralPath $path
+    if (-not $acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($user)) {
+      throw 'Oracle config cache directory is not owned by the current user.'
+    }
+    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$($user.Value))", [Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -LiteralPath $path -AclObject $acl
+  `;
+  await execFileAsync(
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    {
+      env: { ...process.env, PI_ORACLE_ACL_PATH: dir },
+      windowsHide: true,
+      signal,
+      timeout,
+    },
+  );
+}
+
+interface BrowserConfigOptions {
+  stripCaCert?: boolean;
+  platform?: NodeJS.Platform;
+  secureWindowsDir?: (dir: string, options: WindowsAclOptions) => Promise<void>;
+}
+
+async function isOwnedPrivateDir(
+  dirPath: string,
+  platform: NodeJS.Platform,
+  secureWindowsDir: NonNullable<BrowserConfigOptions["secureWindowsDir"]>,
+  scope?: BrowserCommandScope,
+): Promise<boolean> {
   const stat = lstatSync(dirPath);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     return false;
+  }
+  if (platform === "win32") {
+    await secureWindowsDir(dirPath, {
+      signal: scope?.signal,
+      timeout: scope?.remainingMs() ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    });
+    scope?.remainingMs();
+    return true;
   }
   if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
     return false;
@@ -206,7 +265,11 @@ export function resolveAuthProfileDir(
   return profileDir;
 }
 
-function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv, stripCaCert = false): string {
+async function resolveTrustedAgentBrowserConfigPath(
+  baseEnv: NodeJS.ProcessEnv,
+  { stripCaCert = false, platform = process.platform, secureWindowsDir = secureWindowsConfigDir }: BrowserConfigOptions,
+  scope?: BrowserCommandScope,
+): Promise<string> {
   const filtered = readTrustedAgentBrowserConfig(baseEnv, stripCaCert);
   if (!filtered) {
     return AGENT_BROWSER_CONFIG_PATH;
@@ -216,11 +279,12 @@ function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv, stripC
     const digest = createHash("sha256").update(serialized).digest("hex").slice(0, 16);
     const cacheDir = resolveSanitizedConfigDir(baseEnv);
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    if (!isOwnedPrivateDir(cacheDir)) {
+    if (!(await isOwnedPrivateDir(cacheDir, platform, secureWindowsDir, scope))) {
       return AGENT_BROWSER_CONFIG_PATH;
     }
     const target = join(cacheDir, `config-${digest}.json`);
-    if (existsSync(target)) {
+    // On Windows, replace old files so the new file inherits only the hardened directory ACL.
+    if (platform !== "win32" && existsSync(target)) {
       const targetStat = lstatSync(target);
       if (
         targetStat.isFile() &&
@@ -241,14 +305,17 @@ function resolveTrustedAgentBrowserConfigPath(baseEnv: NodeJS.ProcessEnv, stripC
     }
     return target;
   } catch {
+    // A cancellation or expired command budget is not an ordinary ACL failure.
+    scope?.remainingMs();
     return AGENT_BROWSER_CONFIG_PATH;
   }
 }
 
-export function agentBrowserEnv(
+export async function agentBrowserEnv(
   baseEnv: NodeJS.ProcessEnv,
-  options: { stripCaCert?: boolean } = {},
-): NodeJS.ProcessEnv {
+  options: BrowserConfigOptions = {},
+  scope?: BrowserCommandScope,
+): Promise<NodeJS.ProcessEnv> {
   const stripCaCert = options.stripCaCert ?? false;
   const env = scrubBrowserSubprocessEnv(baseEnv);
   for (const key of SCRUBBED_AGENT_BROWSER_ENV_KEYS) {
@@ -259,7 +326,7 @@ export function agentBrowserEnv(
   }
   // Pin an explicit config file so agent-browser never loads untrusted repo ./agent-browser.json,
   // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
-  env.AGENT_BROWSER_CONFIG = resolveTrustedAgentBrowserConfigPath(baseEnv, stripCaCert);
+  env.AGENT_BROWSER_CONFIG = await resolveTrustedAgentBrowserConfigPath(baseEnv, options, scope);
   return env;
 }
 
@@ -280,6 +347,7 @@ export interface ExecOptions {
   signal?: AbortSignal;
   allowFailure?: boolean;
   env?: NodeJS.ProcessEnv;
+  config?: Omit<BrowserConfigOptions, "stripCaCert">;
 }
 
 export interface BrowserLaunchOptions {
@@ -304,6 +372,9 @@ function isExecutableFile(filePath: string): boolean {
 }
 
 function platformNativePackage(): { packageName: string; binaryName: string } | undefined {
+  if (process.platform === "win32" && process.arch === "x64") {
+    return { packageName: "@agent-browser/cli-win32-x64-msvc", binaryName: "agent-browser.exe" };
+  }
   if (process.platform === "darwin" && process.arch === "arm64") {
     return { packageName: "@agent-browser/cli-darwin-arm64", binaryName: "agent-browser" };
   }
@@ -361,7 +432,11 @@ export function resolveAgentBrowserCommand(): AgentBrowserCommand {
     // Fall back to PATH lookup if package resolution fails in unusual runtimes.
   }
 
-  cachedCommand = { command: "agent-browser", prefixArgs: [], source: "path" };
+  cachedCommand = {
+    command: process.platform === "win32" ? "agent-browser.exe" : "agent-browser",
+    prefixArgs: [],
+    source: "path",
+  };
   return cachedCommand;
 }
 
@@ -370,18 +445,30 @@ export function resetAgentBrowserCommandCache(): void {
 }
 
 export async function runAgentBrowser(args: string[], options: ExecOptions = {}): Promise<ExecResult> {
-  const { command, prefixArgs } = resolveAgentBrowserCommand();
   const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  const deadline = performance.now() + timeoutMs;
+  const timeoutSignal = AbortSignal.timeout(Math.ceil(timeoutMs));
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  const remainingMs = () => {
+    if (options.signal?.aborted) throw new Error(`agent-browser aborted (${args[0] ?? "command"})`);
+    const remaining = deadline - performance.now();
+    if (timeoutSignal.aborted || remaining <= 0) {
+      throw new Error(`agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`);
+    }
+    return Math.ceil(remaining);
+  };
+
+  remainingMs();
+  const { command, prefixArgs } = resolveAgentBrowserCommand();
+  const env = await agentBrowserEnv(
+    options.env ?? process.env,
+    { ...options.config, stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args) },
+    { signal, remainingMs },
+  );
+  remainingMs();
 
   return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
-    if (options.signal?.aborted) {
-      rejectPromise(new Error(`agent-browser aborted (${args[0] ?? "command"})`));
-      return;
-    }
-
     let settled = false;
-    let timedOut = false;
-    let aborted = false;
     let killEscalation: NodeJS.Timeout | undefined;
 
     const child = execFile(
@@ -390,21 +477,18 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
-        env: agentBrowserEnv(options.env ?? process.env, {
-          stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args),
-        }),
+        windowsHide: true,
+        env,
       },
       (error, stdout, stderr) => {
         if (settled) return;
         settled = true;
         cleanup();
 
-        if (aborted) {
-          rejectPromise(new Error(`agent-browser aborted (${args[0] ?? "command"})`));
-          return;
-        }
-        if (timedOut) {
-          rejectPromise(new Error(`agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`));
+        try {
+          remainingMs();
+        } catch (error) {
+          rejectPromise(error);
           return;
         }
         if (!error) {
@@ -441,22 +525,11 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
       killEscalation.unref();
     };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateChild();
-    }, timeoutMs);
-    timer.unref();
-
-    const onAbort = () => {
-      aborted = true;
-      terminateChild();
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    signal.addEventListener("abort", terminateChild, { once: true });
 
     const cleanup = () => {
-      clearTimeout(timer);
       if (killEscalation) clearTimeout(killEscalation);
-      options.signal?.removeEventListener("abort", onAbort);
+      signal.removeEventListener("abort", terminateChild);
     };
   });
 }

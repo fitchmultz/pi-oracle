@@ -1,5 +1,7 @@
 # pi-oracle Architecture & Design
 
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) is supported on a best-effort basis and is not tested in CI. Please file an issue or open a PR if you hit a Windows bug.
+
 `pi-oracle` drives `chatgpt.com` and `grok.com` asynchronously through bundled `agent-browser` sessions.
 
 OpenRouter is intentionally unsupported by repository policy. The real-smoke harness rejects it before starting Pi or forwarding credentials.

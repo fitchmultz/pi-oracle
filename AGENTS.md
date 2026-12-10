@@ -1,5 +1,7 @@
 # pi-oracle
 
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) is supported on a best-effort basis and is not tested in CI. Please file an issue or open a PR if you hit a Windows bug.
+
 See `README.md` for commands/config, `docs/ORACLE_DESIGN.md` for module layout and security invariants, and `docs/platform-smoke.md` for Crabbox smoke gates.
 
 ## Workspace & runtime safety

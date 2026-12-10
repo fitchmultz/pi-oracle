@@ -95,7 +95,8 @@
   },
   "os": [
     "darwin",
-    "linux"
+    "linux",
+    "win32"
   ],
   "packageManager": "npm@11.21.0",
   "peerDependenciesMeta": {
