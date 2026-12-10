@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { readdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import { unpackTar } from "modern-tar";
@@ -145,6 +146,39 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.deepEqual(parseEvalOutput('"{\\"ok\\":true,\\"count\\":2}"'), { ok: true, count: 2 });
   assert.equal(parseEvalOutput('"plain text"'), "plain text");
   assert.equal(parseEvalOutput("undefined"), undefined);
+});
+
+test("Windows trusted browser config uses the private cache only after ACL hardening", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-windows-browser-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const dataDir = join(root, "oracle-data");
+  const cacheDir = join(dataDir, "agent-browser-config");
+  await mkdir(join(home, ".agent-browser"), { recursive: true });
+  const config = { proxy: "http://proxy.internal:8080" };
+  await writeFile(join(home, ".agent-browser", "config.json"), JSON.stringify(config));
+  const baseEnv = { HOME: home, PI_ORACLE_DATA_DIR: dataDir };
+
+  const blocked = agentBrowserEnv(baseEnv, {
+    platform: "win32",
+    secureWindowsDir(dir) {
+      assert.equal(dir, cacheDir);
+      throw new Error("ACL setup failed");
+    },
+  });
+  assert.equal(blocked.AGENT_BROWSER_CONFIG, agentBrowserEnv({ HOME: root }).AGENT_BROWSER_CONFIG);
+  assert.deepEqual(await readdir(cacheDir), []);
+
+  const allowed = agentBrowserEnv(baseEnv, {
+    platform: "win32",
+    secureWindowsDir(dir) {
+      assert.equal(dir, cacheDir);
+      assert.deepEqual(readdirSync(dir), []);
+    },
+  });
+  assert.ok(allowed.AGENT_BROWSER_CONFIG);
+  assert.equal(dirname(allowed.AGENT_BROWSER_CONFIG), cacheDir);
+  assert.deepEqual(JSON.parse(await readFile(allowed.AGENT_BROWSER_CONFIG, "utf8")), config);
 });
 
 test("agent-browser ignores project config and ambient output formatting", async (t) => {
