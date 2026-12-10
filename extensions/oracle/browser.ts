@@ -139,6 +139,7 @@ export function scrubBrowserSubprocessEnv(
 }
 
 const WINDOWS_TRUSTED_CONFIG_ENV_MAP: Readonly<Record<string, string>> = {
+  namespace: "AGENT_BROWSER_NAMESPACE",
   executablePath: "AGENT_BROWSER_EXECUTABLE_PATH",
   proxy: "AGENT_BROWSER_PROXY",
   proxyBypass: "AGENT_BROWSER_PROXY_BYPASS",
@@ -147,8 +148,8 @@ const WINDOWS_TRUSTED_CONFIG_ENV_MAP: Readonly<Record<string, string>> = {
   userAgent: "AGENT_BROWSER_USER_AGENT",
   downloadPath: "AGENT_BROWSER_DOWNLOAD_PATH",
   engine: "AGENT_BROWSER_ENGINE",
-  idleTimeout: "AGENT_BROWSER_IDLE_TIMEOUT_MS",
   idleTimeoutMs: "AGENT_BROWSER_IDLE_TIMEOUT_MS",
+  device: "AGENT_BROWSER_IOS_DEVICE",
   iosDevice: "AGENT_BROWSER_IOS_DEVICE",
   iosUdid: "AGENT_BROWSER_IOS_UDID",
   allowFileAccess: "AGENT_BROWSER_ALLOW_FILE_ACCESS",
@@ -169,6 +170,8 @@ const WINDOWS_TRUSTED_CONFIG_ENV_MAP: Readonly<Record<string, string>> = {
   autoConnect: "AGENT_BROWSER_AUTO_CONNECT",
   cdp: "AGENT_BROWSER_CDP",
   cdpHeaders: "AGENT_BROWSER_CDP_HEADERS",
+  capture: "AGENT_BROWSER_CAPTURE",
+  model: "AI_GATEWAY_MODEL",
   encryptionKey: "AGENT_BROWSER_ENCRYPTION_KEY",
   useSystemCa: "AGENT_BROWSER_USE_SYSTEM_CA",
   caCert: "AGENT_BROWSER_CA_CERT",
@@ -354,10 +357,56 @@ function resolvePosixTrustedConfigPath(
   }
 }
 
-export function agentBrowserEnv(
+function hasCliFlag(args: readonly string[], flag: string): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return false;
+    if (arg === flag || arg.startsWith(`${flag}=`)) return true;
+    if (GLOBAL_FLAGS_WITH_VALUE.has(arg) || arg === "--headers" || arg === "--input-mode") {
+      i += 1;
+    }
+  }
+  return false;
+}
+
+function projectWindowsCliConfigArgs(
+  args: readonly string[],
+  filtered: Readonly<Record<string, unknown>>,
+): string[] {
+  const projected: string[] = [];
+  const headers = filtered.headers;
+  if (
+    headers &&
+    typeof headers === "object" &&
+    !Array.isArray(headers) &&
+    !hasCliFlag(args, "--headers")
+  ) {
+    projected.push("--headers", JSON.stringify(headers));
+  }
+  const idleTimeout = filtered.idleTimeout;
+  if (
+    ((typeof idleTimeout === "string" && idleTimeout.trim().length > 0) ||
+      (typeof idleTimeout === "number" && Number.isFinite(idleTimeout))) &&
+    !hasCliFlag(args, "--idle-timeout")
+  ) {
+    projected.push("--idle-timeout", String(idleTimeout));
+  }
+  const inputMode = filtered.inputMode;
+  if (
+    typeof inputMode === "string" &&
+    inputMode.trim().length > 0 &&
+    !hasCliFlag(args, "--input-mode")
+  ) {
+    projected.push("--input-mode", inputMode);
+  }
+  return projected;
+}
+
+export function agentBrowserLaunchConfig(
   baseEnv: NodeJS.ProcessEnv,
+  args: readonly string[],
   options: BrowserConfigOptions = {},
-): NodeJS.ProcessEnv {
+): { env: NodeJS.ProcessEnv; extraArgs: string[] } {
   const stripCaCert = options.stripCaCert ?? false;
   const platform = options.platform ?? process.platform;
   const env = scrubBrowserSubprocessEnv(baseEnv);
@@ -372,20 +421,29 @@ export function agentBrowserEnv(
   const inspected = inspectTrustedAgentBrowserConfig(baseEnv, stripCaCert);
   if (!inspected) {
     env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
-  } else if (platform === "win32") {
+    return { env, extraArgs: [] };
+  }
+  if (platform === "win32") {
     // Node on Windows does not enforce or verify 0700/0600 DACLs via fs modes, so never write a
     // sanitized config copy to disk on Windows. Reuse the user's file in place when no keys were
-    // scrubbed; otherwise pin bundled defaults and forward trusted settings in memory via env.
+    // scrubbed; otherwise pin bundled defaults and forward trusted settings in memory via env and CLI flags.
     if (!inspected.removedKeys) {
       env.AGENT_BROWSER_CONFIG = inspected.candidatePath;
-    } else {
-      applyTrustedConfigToEnv(env, inspected.filtered);
-      env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+      return { env, extraArgs: [] };
     }
-  } else {
-    env.AGENT_BROWSER_CONFIG = resolvePosixTrustedConfigPath(baseEnv, inspected);
+    applyTrustedConfigToEnv(env, inspected.filtered);
+    env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+    return { env, extraArgs: projectWindowsCliConfigArgs(args, inspected.filtered) };
   }
-  return env;
+  env.AGENT_BROWSER_CONFIG = resolvePosixTrustedConfigPath(baseEnv, inspected);
+  return { env, extraArgs: [] };
+}
+
+export function agentBrowserEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: BrowserConfigOptions = {},
+): NodeJS.ProcessEnv {
+  return agentBrowserLaunchConfig(baseEnv, [], options).env;
 }
 
 export interface AgentBrowserCommand {
@@ -405,6 +463,7 @@ export interface ExecOptions {
   signal?: AbortSignal;
   allowFailure?: boolean;
   env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
 }
 
 export interface BrowserLaunchOptions {
@@ -532,8 +591,10 @@ export async function runAgentBrowser(
 
   remainingMs();
   const { command, prefixArgs } = resolveAgentBrowserCommand();
-  const env = agentBrowserEnv(options.env ?? process.env, {
-    stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args),
+  const effectivePlatform = options.platform ?? process.platform;
+  const { env, extraArgs } = agentBrowserLaunchConfig(options.env ?? process.env, args, {
+    stripCaCert: effectivePlatform !== "linux" && !isCrossPlatformCaCertCommand(args),
+    platform: effectivePlatform,
   });
   remainingMs();
 
@@ -543,7 +604,7 @@ export async function runAgentBrowser(
 
     const child = execFile(
       command,
-      [...prefixArgs, ...args],
+      [...prefixArgs, ...extraArgs, ...args],
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,

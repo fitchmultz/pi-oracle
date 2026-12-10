@@ -164,12 +164,15 @@ test("Windows trusted browser config preserves user settings without writing an 
   assert.equal(direct.AGENT_BROWSER_CONFIG, configPath);
   assert.deepEqual(await readdir(dataDir), []);
 
-  // Mixed config with scrubbed keys pins bundled defaults and projects trusted settings via env without disk writes.
+  // Mixed config with scrubbed keys pins bundled defaults and projects trusted settings via env + CLI flags without disk writes.
   await writeFile(
     configPath,
     JSON.stringify({
       proxy: "http://proxy.internal:8080",
       executablePath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      headers: { Authorization: "Bearer corp-token" },
+      idleTimeout: "30m",
+      inputMode: "smooth",
       json: true,
       session: "hijack",
     }),
@@ -181,6 +184,53 @@ test("Windows trusted browser config preserves user settings without writing an 
   assert.equal(projected.AGENT_BROWSER_JSON, undefined);
   assert.equal(projected.AGENT_BROWSER_SESSION, undefined);
   assert.deepEqual(await readdir(dataDir), []);
+
+  // Consumer-level launch preserves headers, idleTimeout, and inputMode via CLI flags while stripping json.
+  const launched = await runAgentBrowser(["--session", "oracle-win-headers-test", "session"], {
+    env: baseEnv,
+    platform: "win32",
+  });
+  assert.equal(launched.stdout.trim(), "oracle-win-headers-test");
+  const stub = join(root, "capture-args.mjs");
+  await writeFile(
+    stub,
+    `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ argv: process.argv.slice(2), proxy: process.env.AGENT_BROWSER_PROXY, config: process.env.AGENT_BROWSER_CONFIG }));\n`,
+  );
+  await chmod(stub, 0o755);
+  const prevOverride = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = stub;
+  try {
+    resetAgentBrowserCommandCache();
+    const captured = JSON.parse(
+      (await runAgentBrowser(["open", "https://chatgpt.com"], { env: baseEnv, platform: "win32" })).stdout,
+    ) as { argv: string[]; proxy: string; config: string };
+    assert.deepEqual(captured.argv, [
+      "--headers",
+      '{"Authorization":"Bearer corp-token"}',
+      "--idle-timeout",
+      "30m",
+      "--input-mode",
+      "smooth",
+      "open",
+      "https://chatgpt.com",
+    ]);
+    assert.equal(captured.proxy, "http://proxy.internal:8080");
+    assert.equal(captured.config, agentBrowserEnv({ HOME: dataDir }).AGENT_BROWSER_CONFIG);
+  } finally {
+    if (prevOverride === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevOverride;
+    resetAgentBrowserCommandCache();
+  }
+  assert.deepEqual(await readdir(dataDir), []);
+
+  const agentBrowserPkg = JSON.parse(
+    await readFile(new URL("../node_modules/agent-browser/package.json", import.meta.url), "utf8"),
+  ) as { version: string };
+  assert.match(
+    agentBrowserPkg.version,
+    /^0\.45\./u,
+    "audit WINDOWS_TRUSTED_CONFIG_ENV_MAP and projectWindowsCliConfigArgs against cli/src/flags.rs when upgrading agent-browser",
+  );
 });
 
 test("agent-browser ignores project config and ambient output formatting", async (t) => {
