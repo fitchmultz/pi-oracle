@@ -48,10 +48,10 @@ import type { ProviderDriver } from "../extensions/oracle/providers/types.ts";
 
 const WORKER_SCRIPT = fileURLToPath(new URL("../extensions/oracle/worker.ts", import.meta.url));
 
-function mockWindowsStartToken(t: TestContext, lookup: () => Promise<string>) {
+function mockWindowsStartToken(t: TestContext, lookup: (options: { timeout: number; signal?: AbortSignal }) => Promise<string>) {
   t.mock.property(process, "platform", "win32");
-  const query = t.mock.fn(async (_file: string, _args: string[], _options: { timeout: number }) => ({
-    stdout: await lookup(),
+  const query = t.mock.fn(async (_file: string, _args: string[], options: { timeout: number; signal?: AbortSignal }) => ({
+    stdout: await lookup(options),
     stderr: "",
   }));
   t.mock.property(childProcess as { execFile: unknown }, "execFile", Object.assign(
@@ -529,6 +529,58 @@ for (const recover of [true, false]) {
     assert.equal(child?.connected, false);
   });
 }
+
+test("Windows worker launch aborts without releasing the waiting child when submission signal fires", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-win-abort-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "Windows abort", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+  });
+  const worker = join(root, "worker.mjs");
+  const started = join(jobDir, "started");
+  await writeFile(worker, `
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    process.once("message", (message) => {
+      if (message === "start") writeFileSync(join(process.argv[2], "started"), "started");
+      process.exit();
+    });
+    process.once("disconnect", () => process.exit(2));
+  `);
+
+  const controller = new AbortController();
+  let resolveLookup!: (value: string) => void;
+  const lookupStarted = new Promise<void>((resolve) => {
+    mockWindowsStartToken(t, async ({ signal }) => {
+      assert.equal(signal, controller.signal);
+      resolve();
+      return await new Promise<string>((done) => { resolveLookup = done; });
+    });
+  });
+
+  const spawnReal = spawn;
+  let child: ReturnType<typeof spawn> | undefined;
+  let exited: Promise<unknown[]> | undefined;
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    child = spawnReal(...args);
+    exited = once(child, "exit");
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { child?.kill(); });
+
+  const launching = spawnDetachedWorker(worker, jobDir, { agentDir: root, signal: controller.signal });
+  await lookupStarted;
+  controller.abort();
+  resolveLookup("639000000000000001\r\n");
+
+  await assert.rejects(launching, (error: unknown) => error instanceof Error && error.name === "AbortError");
+  child?.ref();
+  assert.deepEqual(await exited, [null, "SIGTERM"]);
+  assert.equal(existsSync(started), false);
+  assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
+  assert.equal(child?.connected, false);
+});
 
 test("a detached worker's completion survives a slow launcher record write", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-launch-race-"));

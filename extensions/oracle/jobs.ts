@@ -188,11 +188,14 @@ export async function releaseJobNotificationClaim(jobDir: string): Promise<void>
  * mistaken for an Oracle worker. Uses /proc/<pid>/stat on Linux (no subprocess),
  * `ps -p <pid> -o lstart=` on macOS, and creation time on Windows.
  */
-export async function getProcessStartToken(pid: number): Promise<string | undefined> {
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+export async function getProcessStartToken(
+  pid: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (!Number.isInteger(pid) || pid <= 0 || signal?.aborted) return undefined;
   if (process.platform === "linux") {
     try {
-      const statText = await readFile(`/proc/${pid}/stat`, "utf8");
+      const statText = await readFile(`/proc/${pid}/stat`, { encoding: "utf8", signal });
       const closeParen = statText.lastIndexOf(")");
       if (closeParen === -1) return undefined;
       const fields = statText.slice(closeParen + 2).trim().split(/\s+/);
@@ -220,6 +223,7 @@ export async function getProcessStartToken(pid: number): Promise<string | undefi
         timeout: 3_000,
         maxBuffer: 4096,
         windowsHide: true,
+        signal,
       });
       const ticks = stdout.trim();
       return /^\d+$/.test(ticks) ? `win32:${ticks}` : undefined;
@@ -231,6 +235,7 @@ export async function getProcessStartToken(pid: number): Promise<string | undefi
   try {
     const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
+      signal,
     });
     const out = stdout.trim();
     return out ? `ps:${out.replace(/\s+/g, " ")}` : undefined;
@@ -492,8 +497,9 @@ export async function createJobRecord(input: CreateJobInput): Promise<{ job: Ora
 export async function spawnDetachedWorker(
   workerScriptPath: string,
   jobDir: string,
-  options: { agentDir?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { agentDir?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
 ): Promise<{ pid: number; startToken?: string; nonce: string }> {
+  options.signal?.throwIfAborted();
   const nonce = randomUUID();
   const child = spawn(process.execPath, [workerScriptPath, jobDir, "--wait-for-launch"], {
     detached: true,
@@ -505,22 +511,25 @@ export async function spawnDetachedWorker(
       PI_ORACLE_WORKER_NONCE: nonce,
     }),
   });
+  let started = false;
   try {
-    await once(child, "spawn");
+    await once(child, "spawn", { signal: options.signal });
     const pid = child.pid;
     if (!pid) throw new Error(`Failed to spawn detached Oracle worker for ${jobDir}`);
 
-    let startToken = await getProcessStartToken(pid);
+    let startToken = await getProcessStartToken(pid, options.signal);
     if (process.platform === "win32") {
       for (let retry = 0; !startToken && retry < 2; retry += 1) {
-        await sleep(150);
-        startToken = await getProcessStartToken(pid);
+        options.signal?.throwIfAborted();
+        await sleep(150, undefined, { signal: options.signal });
+        startToken = await getProcessStartToken(pid, options.signal);
       }
+      options.signal?.throwIfAborted();
       if (!startToken) {
-        child.kill();
         throw new Error("Could not establish Windows worker process identity.");
       }
     }
+    options.signal?.throwIfAborted();
     const current = readJobFromDir(jobDir);
     if (current?.status === "queued" && !current.workerPid) {
       await writeJsonAtomic(getJobJsonPath(jobDir), {
@@ -531,11 +540,16 @@ export async function spawnDetachedWorker(
         updatedAt: new Date().toISOString(),
       } satisfies OracleJob);
     }
+    options.signal?.throwIfAborted();
     // The worker cannot claim the record until its launcher publishes the initial identity.
     await new Promise<void>((resolveStart, rejectStart) => {
       child.send("start", (error) => error ? rejectStart(error) : resolveStart());
     });
+    started = true;
     return { pid, startToken, nonce };
+  } catch (error) {
+    if (!started) child.kill();
+    throw error;
   } finally {
     if (child.connected) child.disconnect();
     child.unref();

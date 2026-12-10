@@ -735,9 +735,12 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
           return abortedResponse();
         }
-        spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir);
+        spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir, { signal });
       } catch (error) {
         await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+        if (signal?.aborted) {
+          return abortedResponse();
+        }
         const err = {
           code: "dispatch_failed",
           message: `Could not dispatch Oracle worker: ${error instanceof Error ? error.message : String(error)}`,
