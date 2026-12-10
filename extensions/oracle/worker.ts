@@ -125,6 +125,7 @@ async function loadProviderDriver(provider: OracleJob["provider"], overrideModul
 export interface RunWorkerOptions {
   driver?: ProviderDriver;
   skipAuthStateCheck?: boolean;
+  watchDirectory?: typeof watchDir;
 }
 
 export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {}): Promise<OracleJob> {
@@ -161,18 +162,34 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   };
 
   const controller = new AbortController();
-  const abort = () => controller.abort();
+  let cancelFallbackPoll: NodeJS.Timeout | undefined;
+  const stopCancelFallback = () => {
+    if (cancelFallbackPoll !== undefined) {
+      clearInterval(cancelFallbackPoll);
+      cancelFallbackPoll = undefined;
+    }
+  };
+  const abort = () => {
+    stopCancelFallback();
+    controller.abort();
+  };
   const checkCancelMarker = () => {
     if (isJobCancelRequested(jobDir)) abort();
   };
   const cancelWatchController = new AbortController();
+  const startCancelFallback = () => {
+    checkCancelMarker();
+    if (cancelWatchController.signal.aborted || controller.signal.aborted || cancelFallbackPoll !== undefined) return;
+    cancelFallbackPoll = setInterval(checkCancelMarker, 100).unref();
+  };
   process.once("SIGTERM", abort);
   process.once("SIGINT", abort);
+  const watchJobDir = options.watchDirectory ?? watchDir;
   let cancelWatcher: AsyncIterable<unknown> | undefined;
   try {
-    cancelWatcher = watchDir(jobDir, { signal: cancelWatchController.signal, persistent: false });
+    cancelWatcher = watchJobDir(jobDir, { signal: cancelWatchController.signal, persistent: false });
   } catch {
-    // Ignore watcher errors (e.g. EMFILE/ENOSPC); SIGTERM and pre-phase marker checks remain active.
+    startCancelFallback();
   }
   checkCancelMarker();
   if (cancelWatcher && !controller.signal.aborted) {
@@ -182,8 +199,9 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
           checkCancelMarker();
           if (controller.signal.aborted) break;
         }
+        startCancelFallback();
       } catch {
-        // Expected when cancelWatchController aborts on worker exit.
+        startCancelFallback();
       }
     })();
   }
@@ -314,6 +332,7 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     return job;
   } finally {
     cancelWatchController.abort();
+    stopCancelFallback();
     process.off("SIGTERM", abort);
     process.off("SIGINT", abort);
     if (session) {
