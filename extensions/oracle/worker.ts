@@ -1,6 +1,6 @@
 import { on } from "node:events";
 import { existsSync, realpathSync, watch } from "node:fs";
-import { appendFile, readFile, rm } from "node:fs/promises";
+import { appendFile, readFile, rm, watch as watchDir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
@@ -125,6 +125,7 @@ async function loadProviderDriver(provider: OracleJob["provider"], overrideModul
 export interface RunWorkerOptions {
   driver?: ProviderDriver;
   skipAuthStateCheck?: boolean;
+  watchDirectory?: typeof watchDir;
 }
 
 export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {}): Promise<OracleJob> {
@@ -161,13 +162,49 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   };
 
   const controller = new AbortController();
-  const abort = () => controller.abort();
+  let cancelFallbackPoll: NodeJS.Timeout | undefined;
+  const stopCancelFallback = () => {
+    if (cancelFallbackPoll !== undefined) {
+      clearInterval(cancelFallbackPoll);
+      cancelFallbackPoll = undefined;
+    }
+  };
+  const abort = () => {
+    stopCancelFallback();
+    controller.abort();
+  };
   const checkCancelMarker = () => {
     if (isJobCancelRequested(jobDir)) abort();
   };
+  const cancelWatchController = new AbortController();
+  const startCancelFallback = () => {
+    checkCancelMarker();
+    if (cancelWatchController.signal.aborted || controller.signal.aborted || cancelFallbackPoll !== undefined) return;
+    cancelFallbackPoll = setInterval(checkCancelMarker, 100).unref();
+  };
   process.once("SIGTERM", abort);
   process.once("SIGINT", abort);
-  const cancelPoll = setInterval(checkCancelMarker, 100).unref();
+  const watchJobDir = options.watchDirectory ?? watchDir;
+  let cancelWatcher: AsyncIterable<unknown> | undefined;
+  try {
+    cancelWatcher = watchJobDir(jobDir, { signal: cancelWatchController.signal, persistent: false });
+  } catch {
+    startCancelFallback();
+  }
+  checkCancelMarker();
+  if (cancelWatcher && !controller.signal.aborted) {
+    void (async () => {
+      try {
+        for await (const _ of cancelWatcher) {
+          checkCancelMarker();
+          if (controller.signal.aborted) break;
+        }
+        startCancelFallback();
+      } catch {
+        startCancelFallback();
+      }
+    })();
+  }
 
   const persist = async (patch: Partial<OracleJob>): Promise<void> => {
     job = { ...job, ...patch, updatedAt: new Date().toISOString() };
@@ -294,7 +331,8 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     });
     return job;
   } finally {
-    clearInterval(cancelPoll);
+    cancelWatchController.abort();
+    stopCancelFallback();
     process.off("SIGTERM", abort);
     process.off("SIGINT", abort);
     if (session) {

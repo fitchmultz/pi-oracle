@@ -44,7 +44,7 @@ import {
   writeJsonAtomic,
   type OracleJob,
 } from "../extensions/oracle/jobs.ts";
-import { runWorkerJob } from "../extensions/oracle/worker.ts";
+import { runWorkerJob, type RunWorkerOptions } from "../extensions/oracle/worker.ts";
 import type { ProviderDriver } from "../extensions/oracle/providers/types.ts";
 
 const WORKER_SCRIPT = fileURLToPath(new URL("../extensions/oracle/worker.ts", import.meta.url));
@@ -664,6 +664,44 @@ test("a running worker aborts and releases its browser and lock after the cancel
         assert.equal(signal.aborted, false);
         await writeFile(getCancelMarkerPath(jobDir), "");
         // Keep the test bounded even if the worker never notices the marker.
+        await sleep(2_000, undefined, { signal }).catch((error: unknown) => {
+          if (!signal.aborted) throw error;
+        });
+        observedAbort = signal.aborted;
+        return { responseText: "cancelled response must not be written", artifacts: [] };
+      },
+    },
+  });
+  assert.equal(observedAbort, true);
+  assert.equal(worker.status, "cancelled");
+  assert.equal(readJob(job.id)?.status, "cancelled");
+  assert.equal(existsSync(job.responsePath), false);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(existsSync(getWorkerLockPath(jobDir)), false);
+});
+
+test("a running worker still aborts on the cancel marker when directory watching fails", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-cancel-watch-fail-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const close = t.mock.method(BrowserSession.prototype, "close", async () => {});
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "cancel when watch fails", config: DEFAULT_ORACLE_CONFIG,
+  });
+  let observedAbort = false;
+  const worker = await runWorkerJob(jobDir, {
+    skipAuthStateCheck: true,
+    watchDirectory: (() => ({
+      async *[Symbol.asyncIterator]() {
+        throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+      },
+    })) as unknown as RunWorkerOptions["watchDirectory"],
+    driver: {
+      async run({ signal }) {
+        assert.equal(signal.aborted, false);
+        await sleep(25);
+        await writeFile(getCancelMarkerPath(jobDir), "");
         await sleep(2_000, undefined, { signal }).catch((error: unknown) => {
           if (!signal.aborted) throw error;
         });
