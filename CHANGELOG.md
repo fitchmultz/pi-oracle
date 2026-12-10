@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Install on Windows with best-effort support. Oracle can find the bundled Windows agent-browser executable.
+
 ## 0.7.47 - 2026-12-09
 
 <!-- npm-release:unreleased:start -->

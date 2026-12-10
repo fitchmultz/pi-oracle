@@ -2,15 +2,20 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
-/** Matches Pi's CONFIG_DIR_NAME and getAgentDir() without pulling host peer deps into the standalone worker bundle. */
 const CONFIG_DIR_NAME = ".pi";
+
+export function expandHomePath(value: string, home: string): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) {
+    return join(home, value.slice(2));
+  }
+  return value;
+}
+
+/** Matches Pi's agent directory without importing host peers into the standalone worker. */
 function getAgentDir(): string {
   const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (fromEnv) {
-    if (fromEnv === "~") return homedir();
-    if (fromEnv.startsWith("~/")) return resolve(join(homedir(), fromEnv.slice(2)));
-    return resolve(fromEnv);
-  }
+  if (fromEnv) return resolve(expandHomePath(fromEnv, homedir()));
   return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
 

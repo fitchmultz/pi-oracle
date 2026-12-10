@@ -15,6 +15,8 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { expandHomePath } from "./config.ts";
+
 const require = createRequire(import.meta.url);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
@@ -153,12 +155,6 @@ function readTrustedAgentBrowserConfig(
   } catch {
     return undefined;
   }
-}
-
-function expandHomePath(value: string, home: string): string {
-  if (value === "~") return home;
-  if (value.startsWith("~/")) return join(home, value.slice(2));
-  return value;
 }
 
 function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
@@ -304,6 +300,9 @@ function isExecutableFile(filePath: string): boolean {
 }
 
 function platformNativePackage(): { packageName: string; binaryName: string } | undefined {
+  if (process.platform === "win32" && process.arch === "x64") {
+    return { packageName: "@agent-browser/cli-win32-x64-msvc", binaryName: "agent-browser.exe" };
+  }
   if (process.platform === "darwin" && process.arch === "arm64") {
     return { packageName: "@agent-browser/cli-darwin-arm64", binaryName: "agent-browser" };
   }
@@ -361,7 +360,11 @@ export function resolveAgentBrowserCommand(): AgentBrowserCommand {
     // Fall back to PATH lookup if package resolution fails in unusual runtimes.
   }
 
-  cachedCommand = { command: "agent-browser", prefixArgs: [], source: "path" };
+  cachedCommand = {
+    command: process.platform === "win32" ? "agent-browser.exe" : "agent-browser",
+    prefixArgs: [],
+    source: "path",
+  };
   return cachedCommand;
 }
 
@@ -390,6 +393,7 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
         env: agentBrowserEnv(options.env ?? process.env, {
           stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args),
         }),
