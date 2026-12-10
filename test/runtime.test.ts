@@ -456,6 +456,17 @@ test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles err
   assert.equal(scrubbed.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD, undefined);
 });
 
+test("malformed non-string startToken on a live PID reclaims stale locks instead of throwing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-malformed-token-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lockPath = join(root, "worker.lock");
+  await writeFile(lockPath, JSON.stringify({ pid: process.pid, startToken: 12345, nonce: "corrupt" }));
+  const acquired = await acquireExclusiveProcessLock(lockPath);
+  assert.ok(acquired);
+  assert.equal(acquired.pid, process.pid);
+  assert.notEqual(acquired.nonce, "corrupt");
+});
+
 test("Windows keeps jobs and locks for live PIDs whose creation time is unavailable", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-win-identity-"));
   const previousJobs = process.env.PI_ORACLE_JOBS_DIR;

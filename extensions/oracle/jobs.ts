@@ -264,18 +264,21 @@ async function trackedProcessState(
   expectedStartToken: string | undefined,
 ): Promise<"alive" | "dead" | "unknown"> {
   if (pid === undefined || !isProcessAlive(pid)) return "dead";
-  if (process.platform !== "linux" && process.platform !== "win32" && expectedStartToken?.startsWith("ps:")) {
+  const token = typeof expectedStartToken === "string" && expectedStartToken.length > 0
+    ? expectedStartToken
+    : undefined;
+  if (process.platform !== "linux" && process.platform !== "win32" && token?.startsWith("ps:")) {
     // Old tokens did not record a timezone or locale. A mismatch is inconclusive:
     // keep the job and lock while the PID is live, but do not signal it.
-    return await readPsStartToken(pid, true) === expectedStartToken ? "alive" : "unknown";
+    return await readPsStartToken(pid, true) === token ? "alive" : "unknown";
   }
-  const actual = expectedStartToken ? await getProcessStartToken(pid) : undefined;
-  if (!actual || !expectedStartToken) {
+  const actual = token ? await getProcessStartToken(pid) : undefined;
+  if (!actual || !token) {
     // Windows can deny creation-time queries for a live process. Keep its job and lock,
     // but never send it a signal without verifying its identity.
     return process.platform === "win32" ? "unknown" : "dead";
   }
-  return actual === expectedStartToken ? "alive" : "dead";
+  return actual === token ? "alive" : "dead";
 }
 
 /** Only a verified match may receive a signal. */
