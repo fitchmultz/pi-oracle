@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import { unpackTar } from "modern-tar";
@@ -147,31 +147,40 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.equal(parseEvalOutput("undefined"), undefined);
 });
 
-test("Windows trusted browser config stays under the user profile without POSIX mode checks", async (t) => {
+test("Windows trusted browser config preserves user settings without writing an unverified cache copy", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-windows-browser-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const profile = join(root, "profile");
-  const cacheDir = join(profile, ".pi", "agent", "oracle", "agent-browser-config");
-  const shared = join(root, "shared");
+  const dataDir = join(root, "oracle-data");
   await mkdir(join(profile, ".agent-browser"), { recursive: true });
-  await mkdir(cacheDir, { recursive: true });
-  await chmod(cacheDir, 0o755);
-  await mkdir(shared);
-  const config = { proxy: "http://proxy.internal:8080" };
-  await writeFile(join(profile, ".agent-browser", "config.json"), JSON.stringify(config));
-  const baseEnv = { HOME: profile, PI_ORACLE_DATA_DIR: shared, PI_CODING_AGENT_DIR: shared };
-  const options = { platform: "win32", profileDir: profile } as const;
+  await mkdir(dataDir);
+  const configPath = join(profile, ".agent-browser", "config.json");
+  await writeFile(configPath, JSON.stringify({ proxy: "http://proxy.internal:8080" }));
+  const baseEnv = { HOME: profile, PI_ORACLE_DATA_DIR: dataDir, PI_CODING_AGENT_DIR: dataDir };
+  const options = { platform: "win32" } as const;
 
-  const path = agentBrowserEnv(baseEnv, options).AGENT_BROWSER_CONFIG;
-  assert.ok(path);
-  assert.equal(dirname(path), await realpath(cacheDir));
-  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), config);
+  // Clean config without scrubbed keys is referenced directly in place with zero cache writes.
+  const direct = agentBrowserEnv(baseEnv, options);
+  assert.equal(direct.AGENT_BROWSER_CONFIG, configPath);
+  assert.deepEqual(await readdir(dataDir), []);
 
-  await rm(cacheDir, { recursive: true });
-  await symlink(shared, cacheDir, "junction");
-  const blocked = agentBrowserEnv(baseEnv, options).AGENT_BROWSER_CONFIG;
-  assert.equal(blocked, agentBrowserEnv({ HOME: shared }).AGENT_BROWSER_CONFIG);
-  assert.deepEqual(await readdir(shared), []);
+  // Mixed config with scrubbed keys pins bundled defaults and projects trusted settings via env without disk writes.
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      proxy: "http://proxy.internal:8080",
+      executablePath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      json: true,
+      session: "hijack",
+    }),
+  );
+  const projected = agentBrowserEnv(baseEnv, options);
+  assert.equal(projected.AGENT_BROWSER_CONFIG, agentBrowserEnv({ HOME: dataDir }).AGENT_BROWSER_CONFIG);
+  assert.equal(projected.AGENT_BROWSER_PROXY, "http://proxy.internal:8080");
+  assert.equal(projected.AGENT_BROWSER_EXECUTABLE_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+  assert.equal(projected.AGENT_BROWSER_JSON, undefined);
+  assert.equal(projected.AGENT_BROWSER_SESSION, undefined);
+  assert.deepEqual(await readdir(dataDir), []);
 });
 
 test("agent-browser ignores project config and ambient output formatting", async (t) => {
