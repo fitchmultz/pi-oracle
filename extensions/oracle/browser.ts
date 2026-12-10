@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHomePath } from "./config.ts";
 
@@ -89,7 +89,13 @@ const CA_CERT_CONFIG_KEYS = new Set(["caCert", "clearCaCert"]);
 
 // agent-browser@0.45.0 accepts --ca-cert / config caCert across platforms only for these non-browser commands;
 // local browser launches only support --ca-cert on Linux.
-const CA_CERT_CROSS_PLATFORM_COMMANDS = new Set(["install", "doctor", "read", "upgrade", "session"]);
+const CA_CERT_CROSS_PLATFORM_COMMANDS = new Set([
+  "install",
+  "doctor",
+  "read",
+  "upgrade",
+  "session",
+]);
 
 const GLOBAL_FLAGS_WITH_VALUE = new Set([
   "--session",
@@ -123,7 +129,9 @@ function isCrossPlatformCaCertCommand(args: readonly string[]): boolean {
   return true;
 }
 
-export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function scrubBrowserSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = { ...baseEnv };
   for (const key of SCRUBBED_BROWSER_ENV_KEYS) {
     delete next[key];
@@ -148,7 +156,10 @@ function readTrustedAgentBrowserConfig(
     }
     const filtered: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key) && (!stripCaCert || !CA_CERT_CONFIG_KEYS.has(key))) {
+      if (
+        !SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key) &&
+        (!stripCaCert || !CA_CERT_CONFIG_KEYS.has(key))
+      ) {
         filtered[key] = value;
       }
     }
@@ -165,7 +176,9 @@ function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
     return join(resolve(expandHomePath(dataOverride, home)), "agent-browser-config");
   }
   const agentDir = baseEnv.PI_CODING_AGENT_DIR?.trim();
-  const resolvedAgentDir = agentDir ? resolve(expandHomePath(agentDir, home)) : join(home, ".pi", "agent");
+  const resolvedAgentDir = agentDir
+    ? resolve(expandHomePath(agentDir, home))
+    : join(home, ".pi", "agent");
   return join(resolvedAgentDir, "oracle", "agent-browser-config");
 }
 
@@ -175,7 +188,7 @@ interface BrowserConfigOptions {
   profileDir?: string;
 }
 
-function isOwnedPrivateDir(dirPath: string, platform: NodeJS.Platform): boolean {
+function isTrustedCacheDir(dirPath: string, platform: NodeJS.Platform): boolean {
   const stat = lstatSync(dirPath);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     return false;
@@ -213,7 +226,11 @@ export function resolveAuthProfileDir(
 
 function resolveTrustedAgentBrowserConfigPath(
   baseEnv: NodeJS.ProcessEnv,
-  { stripCaCert = false, platform = process.platform, profileDir = homedir() }: BrowserConfigOptions,
+  {
+    stripCaCert = false,
+    platform = process.platform,
+    profileDir = homedir(),
+  }: BrowserConfigOptions,
 ): string {
   const filtered = readTrustedAgentBrowserConfig(baseEnv, stripCaCert);
   if (!filtered) {
@@ -222,11 +239,20 @@ function resolveTrustedAgentBrowserConfigPath(
   try {
     const serialized = `${JSON.stringify(filtered)}\n`;
     const digest = createHash("sha256").update(serialized).digest("hex").slice(0, 16);
-    const cacheDir = platform === "win32"
-      ? join(realpathSync(profileDir), ".pi", "agent", "oracle", "agent-browser-config")
-      : resolveSanitizedConfigDir(baseEnv);
+    let cacheDir: string;
+    if (platform === "win32") {
+      if (!isAbsolute(profileDir)) return AGENT_BROWSER_CONFIG_PATH;
+      const resolvedProfile = resolve(profileDir);
+      const profileStat = lstatSync(resolvedProfile);
+      if (!profileStat.isDirectory() || profileStat.isSymbolicLink()) {
+        return AGENT_BROWSER_CONFIG_PATH;
+      }
+      cacheDir = join(realpathSync(resolvedProfile), ".pi", "agent", "oracle", "agent-browser-config");
+    } else {
+      cacheDir = resolveSanitizedConfigDir(baseEnv);
+    }
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    if (!isOwnedPrivateDir(cacheDir, platform)) {
+    if (!isTrustedCacheDir(cacheDir, platform)) {
       return AGENT_BROWSER_CONFIG_PATH;
     }
     const target = join(cacheDir, `config-${digest}.json`);
@@ -235,13 +261,18 @@ function resolveTrustedAgentBrowserConfigPath(
       if (
         targetStat.isFile() &&
         !targetStat.isSymbolicLink() &&
-        (platform === "win32" || typeof process.getuid !== "function" || targetStat.uid === process.getuid()) &&
+        (platform === "win32" ||
+          typeof process.getuid !== "function" ||
+          targetStat.uid === process.getuid()) &&
         readFileSync(target, "utf8") === serialized
       ) {
         return target;
       }
     }
-    const tmpFile = join(cacheDir, `.config-${digest}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+    const tmpFile = join(
+      cacheDir,
+      `.config-${digest}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`,
+    );
     try {
       writeFileSync(tmpFile, serialized, { mode: 0o600, flag: "wx" });
       renameSync(tmpFile, target);
@@ -325,10 +356,12 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
     if (!archKey) return undefined;
     let libc: "gnu" | "musl" = "gnu";
     try {
-      const procReport = process.report as {
-        excludeNetwork?: boolean;
-        getReport?: () => { header?: { glibcVersionRuntime?: string } };
-      } | undefined;
+      const procReport = process.report as
+        | {
+            excludeNetwork?: boolean;
+            getReport?: () => { header?: { glibcVersionRuntime?: string } };
+          }
+        | undefined;
       if (procReport) procReport.excludeNetwork = true;
       const report = procReport?.getReport?.();
       if (!report?.header?.glibcVersionRuntime) {
@@ -338,13 +371,17 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
     } catch {
       libc = "gnu";
     }
-    return { packageName: `@agent-browser/cli-linux-${archKey}-${libc}`, binaryName: "agent-browser" };
+    return {
+      packageName: `@agent-browser/cli-linux-${archKey}-${libc}`,
+      binaryName: "agent-browser",
+    };
   }
   return undefined;
 }
 
 export function resolveAgentBrowserCommand(): AgentBrowserCommand {
-  const override = process.env.PI_ORACLE_AGENT_BROWSER_BIN?.trim() || process.env.AGENT_BROWSER_PATH?.trim();
+  const override =
+    process.env.PI_ORACLE_AGENT_BROWSER_BIN?.trim() || process.env.AGENT_BROWSER_PATH?.trim();
   if (override) {
     return { command: override, prefixArgs: [], source: "env" };
   }
@@ -367,7 +404,11 @@ export function resolveAgentBrowserCommand(): AgentBrowserCommand {
   try {
     const launcherPath = require.resolve("agent-browser/bin/agent-browser.js");
     if (existsSync(launcherPath)) {
-      cachedCommand = { command: process.execPath, prefixArgs: [launcherPath], source: "bundled-js" };
+      cachedCommand = {
+        command: process.execPath,
+        prefixArgs: [launcherPath],
+        source: "bundled-js",
+      };
       return cachedCommand;
     }
   } catch {
@@ -386,7 +427,10 @@ export function resetAgentBrowserCommandCache(): void {
   cachedCommand = undefined;
 }
 
-export async function runAgentBrowser(args: string[], options: ExecOptions = {}): Promise<ExecResult> {
+export async function runAgentBrowser(
+  args: string[],
+  options: ExecOptions = {},
+): Promise<ExecResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   const deadline = performance.now() + timeoutMs;
   const timeoutSignal = AbortSignal.timeout(Math.ceil(timeoutMs));
@@ -395,7 +439,9 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
     if (options.signal?.aborted) throw new Error(`agent-browser aborted (${args[0] ?? "command"})`);
     const remaining = deadline - performance.now();
     if (timeoutSignal.aborted || remaining <= 0) {
-      throw new Error(`agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`);
+      throw new Error(
+        `agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`,
+      );
     }
     return Math.ceil(remaining);
   };
@@ -497,13 +543,20 @@ interface DoctorReport {
   checks?: DoctorCheck[];
 }
 
-export async function ensureChromeInstalled(options: { autoInstall?: boolean; signal?: AbortSignal } = {}): Promise<void> {
-  const doctor = await runAgentBrowser(["doctor", "--json"], { allowFailure: true, signal: options.signal });
+export async function ensureChromeInstalled(
+  options: { autoInstall?: boolean; signal?: AbortSignal } = {},
+): Promise<void> {
+  const doctor = await runAgentBrowser(["doctor", "--json"], {
+    allowFailure: true,
+    signal: options.signal,
+  });
   let hasChrome = false;
   try {
     const report = JSON.parse(doctor.stdout) as DoctorReport;
     if (Array.isArray(report.checks)) {
-      hasChrome = report.checks.some((check) => check.id === "chrome.installed" && check.status === "pass");
+      hasChrome = report.checks.some(
+        (check) => check.id === "chrome.installed" && check.status === "pass",
+      );
     }
   } catch {
     hasChrome = doctor.code === 0;
@@ -512,10 +565,15 @@ export async function ensureChromeInstalled(options: { autoInstall?: boolean; si
   if (hasChrome) return;
 
   if (options.autoInstall === false) {
-    throw new Error("No local Chrome/Chromium browser found. Run `agent-browser install` or set browser.executablePath.");
+    throw new Error(
+      "No local Chrome/Chromium browser found. Run `agent-browser install` or set browser.executablePath.",
+    );
   }
 
-  await runAgentBrowser(["install"], { signal: options.signal, timeoutMs: INSTALL_COMMAND_TIMEOUT_MS });
+  await runAgentBrowser(["install"], {
+    signal: options.signal,
+    timeoutMs: INSTALL_COMMAND_TIMEOUT_MS,
+  });
 }
 
 export class BrowserSession {
@@ -577,11 +635,17 @@ export class BrowserSession {
   }
 
   async fillRole(role: string, name: string, text: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "fill", "--name", name, text], opts);
+    await runAgentBrowser(
+      [...this.sessionArgs(), "find", "role", role, "fill", "--name", name, text],
+      opts,
+    );
   }
 
   async clickRole(role: string, name: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "click", "--name", name], opts);
+    await runAgentBrowser(
+      [...this.sessionArgs(), "find", "role", role, "click", "--name", name],
+      opts,
+    );
   }
 
   async press(key: string, opts?: ExecOptions): Promise<void> {
