@@ -1,6 +1,6 @@
 import { on } from "node:events";
 import { existsSync, realpathSync, watch } from "node:fs";
-import { appendFile, readFile, rm } from "node:fs/promises";
+import { appendFile, readFile, rm, watch as watchDir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
@@ -165,9 +165,28 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   const checkCancelMarker = () => {
     if (isJobCancelRequested(jobDir)) abort();
   };
+  const cancelWatchController = new AbortController();
   process.once("SIGTERM", abort);
   process.once("SIGINT", abort);
-  const cancelPoll = setInterval(checkCancelMarker, 100).unref();
+  let cancelWatcher: AsyncIterable<unknown> | undefined;
+  try {
+    cancelWatcher = watchDir(jobDir, { signal: cancelWatchController.signal, persistent: false });
+  } catch {
+    // Ignore watcher errors (e.g. EMFILE/ENOSPC); SIGTERM and pre-phase marker checks remain active.
+  }
+  checkCancelMarker();
+  if (cancelWatcher && !controller.signal.aborted) {
+    void (async () => {
+      try {
+        for await (const _ of cancelWatcher) {
+          checkCancelMarker();
+          if (controller.signal.aborted) break;
+        }
+      } catch {
+        // Expected when cancelWatchController aborts on worker exit.
+      }
+    })();
+  }
 
   const persist = async (patch: Partial<OracleJob>): Promise<void> => {
     job = { ...job, ...patch, updatedAt: new Date().toISOString() };
@@ -294,7 +313,7 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     });
     return job;
   } finally {
-    clearInterval(cancelPoll);
+    cancelWatchController.abort();
     process.off("SIGTERM", abort);
     process.off("SIGINT", abort);
     if (session) {

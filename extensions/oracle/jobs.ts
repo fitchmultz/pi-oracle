@@ -255,7 +255,7 @@ export function isProcessAlive(pid: number | undefined): boolean {
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    return code === "EPERM" || (process.platform === "win32" && code === "EACCES");
+    return code === "EPERM";
   }
 }
 
