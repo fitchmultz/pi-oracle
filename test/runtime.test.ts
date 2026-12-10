@@ -18,7 +18,7 @@ import {
   isTransientNavigationError,
   readProviderAuthMeta,
 } from "../extensions/oracle/auth.ts";
-import { resetAgentBrowserCommandCache, runAgentBrowser, scrubBrowserSubprocessEnv } from "../extensions/oracle/browser.ts";
+import { BrowserSession, resetAgentBrowserCommandCache, runAgentBrowser, scrubBrowserSubprocessEnv } from "../extensions/oracle/browser.ts";
 import { DEFAULT_ORACLE_CONFIG, getOracleStateMetaPath, getOracleStatePath } from "../extensions/oracle/config.ts";
 import {
   JobWatcher,
@@ -27,6 +27,7 @@ import {
   claimJobNotification,
   cleanJobDir,
   createJobRecord,
+  getCancelMarkerPath,
   getJobJsonPath,
   getProcessStartToken,
   getWorkerLockPath,
@@ -65,6 +66,45 @@ function mockWindowsStartToken(t: TestContext, lookup: (options: { timeout: numb
   });
   return query;
 }
+
+function setTestEnv(t: TestContext, name: string, value: string) {
+  const previous = process.env[name];
+  process.env[name] = value;
+  t.after(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+}
+
+test("process start tokens are identical across time zones", async (t) => {
+  setTestEnv(t, "TZ", "UTC");
+  const utc = await getProcessStartToken(process.pid);
+  assert.ok(utc);
+  process.env.TZ = "America/Los_Angeles";
+  assert.equal(await getProcessStartToken(process.pid), utc);
+
+  if (process.platform !== "linux" && process.platform !== "win32") {
+    assert.match(utc, /^ps-utc:/);
+    const { stdout } = await promisify(childProcess.execFile)("ps", ["-p", String(process.pid), "-o", "lstart="], {
+      encoding: "utf8",
+    });
+    const legacy = `ps:${stdout.trim().replace(/\s+/g, " ")}`;
+    assert.equal(await isTrackedProcessAlive(process.pid, legacy), true);
+
+    process.env.TZ = "UTC";
+    assert.equal(await isTrackedProcessAlive(process.pid, utc), true);
+    assert.equal(await isTrackedProcessAlive(process.pid, legacy), false, "ambiguous legacy token must not authorize signaling");
+    const root = await mkdtemp(join(tmpdir(), "oracle-legacy-token-"));
+    setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { job, jobDir } = await createJobRecord({
+      provider: "chatgpt", cwd: root, prompt: "legacy tracking", config: DEFAULT_ORACLE_CONFIG,
+    });
+    const running: OracleJob = { ...job, status: "running", workerPid: process.pid, workerStartToken: legacy };
+    await writeJsonAtomic(getJobJsonPath(jobDir), running);
+    assert.equal((await reconcileDeadWorker(running)).status, "running");
+  }
+});
 
 test("auth helpers read saved state/meta, enforce exclusive auth lock, and classify transient errors", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-auth-rt-"));
@@ -582,59 +622,93 @@ test("Windows worker launch aborts without releasing the waiting child when subm
   assert.equal(child?.connected, false);
 });
 
-test("cancelJob polls worker liveness without re-querying Windows start tokens every 100ms", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "oracle-win-cancel-poll-"));
-  const previousJobs = process.env.PI_ORACLE_JOBS_DIR;
-  process.env.PI_ORACLE_JOBS_DIR = join(root, "jobs");
-  t.after(async () => {
-    if (previousJobs === undefined) delete process.env.PI_ORACLE_JOBS_DIR;
-    else process.env.PI_ORACLE_JOBS_DIR = previousJobs;
-    await rm(root, { recursive: true, force: true });
-  });
-
-  const fixturePid = 987_654;
-  let signaledTerm = false;
-  let zeroProbesAfterTerm = 0;
-  const realKill = process.kill.bind(process);
-  t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
-    if (pid !== fixturePid) return realKill(pid, signal);
-    if (signal === "SIGTERM") {
-      signaledTerm = true;
-      return true;
-    }
-    if (signal === 0) {
-      if (signaledTerm) {
-        zeroProbesAfterTerm += 1;
-        // Keep the fixture alive across multiple 100ms waitForWorkerExit ticks, then exit.
-        if (zeroProbesAfterTerm >= 3) {
-          const err = new Error("No such process") as NodeJS.ErrnoException;
-          err.code = "ESRCH";
-          throw err;
-        }
-      }
-      return true;
-    }
-    throw new Error(`Unexpected signal ${String(signal)} to fixture PID`);
-  });
-
-  const ticks = "639000000000000002";
-  const query = mockWindowsStartToken(t, async () => `${ticks}\r\n`);
+test("a running worker aborts and releases its browser and lock after the cancel marker is written", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-cancel-marker-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const close = t.mock.method(BrowserSession.prototype, "close", async () => {});
   const { job, jobDir } = await createJobRecord({
-    provider: "chatgpt", cwd: root, prompt: "cancel poll", config: DEFAULT_ORACLE_CONFIG,
+    provider: "chatgpt", cwd: root, prompt: "cancel by marker", config: DEFAULT_ORACLE_CONFIG,
   });
-  await writeJsonAtomic(getJobJsonPath(jobDir), {
-    ...job,
-    status: "running",
-    workerPid: fixturePid,
-    workerStartToken: `win32:${ticks}`,
-  } satisfies OracleJob);
+  let observedAbort = false;
+  const worker = await runWorkerJob(jobDir, {
+    skipAuthStateCheck: true,
+    driver: {
+      async run({ signal }) {
+        assert.equal(readJob(job.id)?.status, "running");
+        assert.equal(signal.aborted, false);
+        await writeFile(getCancelMarkerPath(jobDir), "");
+        // Keep the test bounded even if the worker never notices the marker.
+        await sleep(2_000, undefined, { signal }).catch((error: unknown) => {
+          if (!signal.aborted) throw error;
+        });
+        observedAbort = signal.aborted;
+        return { responseText: "cancelled response must not be written", artifacts: [] };
+      },
+    },
+  });
+  assert.equal(observedAbort, true);
+  assert.equal(worker.status, "cancelled");
+  assert.equal(readJob(job.id)?.status, "cancelled");
+  assert.equal(existsSync(job.responsePath), false);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(existsSync(getWorkerLockPath(jobDir)), false);
+});
 
-  const cancelled = await cancelJob(job.id);
-  assert.equal(cancelled.status, "cancelled");
-  assert.equal(signaledTerm, true);
-  assert.ok(zeroProbesAfterTerm >= 3, `expected multiple 100ms liveness probes, got ${zeroProbesAfterTerm}`);
-  // Checked once before SIGTERM; exit polling uses isProcessAlive with zero subprocess calls.
-  assert.equal(query.mock.calls.length, 1);
+test("Windows cancelJob gives the worker time to exit and only escalates after rechecking identity", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-win-cancel-poll-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  for (const scenario of ["graceful exit", "force kill", "reused PID"] as const) {
+    await t.test(scenario, async (t) => {
+      const fixturePid = 987_654;
+      const ticks = "639000000000000002";
+      const events: string[] = [];
+      const query = mockWindowsStartToken(t, async () => {
+        if (scenario === "reused PID" && events.includes("identity")) return "639000000000000003\n";
+        events.push("identity");
+        return `${ticks}\r\n`;
+      });
+      const { job, jobDir } = await createJobRecord({
+        provider: "chatgpt", cwd: root, prompt: "cancel poll", config: DEFAULT_ORACLE_CONFIG,
+      });
+      await writeJsonAtomic(getJobJsonPath(jobDir), {
+        ...job,
+        status: "running",
+        workerPid: fixturePid,
+        workerStartToken: `win32:${ticks}`,
+      } satisfies OracleJob);
+
+      let now = Date.now();
+      let probes = 0;
+      t.mock.method(Date, "now", () => now);
+      const realKill = process.kill.bind(process);
+      t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+        if (pid !== fixturePid) return realKill(pid, signal);
+        if (signal !== 0) {
+          events.push(String(signal));
+          return true;
+        }
+        if (events.includes("identity") && ++probes === 3) {
+          assert.equal(existsSync(getCancelMarkerPath(jobDir)), true);
+          events.push("grace period");
+          if (scenario !== "graceful exit") now += 5_000;
+        }
+        if ((scenario === "graceful exit" && probes >= 3) || events.includes("SIGKILL")) {
+          throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+        }
+        return true;
+      });
+
+      assert.equal((await cancelJob(job.id)).status, "cancelled");
+      assert.deepEqual(events, scenario === "force kill"
+        ? ["identity", "grace period", "identity", "SIGKILL"]
+        : ["identity", "grace period"]);
+      assert.equal(query.mock.callCount(), scenario === "graceful exit" ? 1 : scenario === "force kill" ? 2 : 3);
+    });
+  }
 });
 
 test("a detached worker's completion survives a slow launcher record write", async (t) => {
