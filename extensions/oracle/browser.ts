@@ -151,7 +151,6 @@ const WINDOWS_TRUSTED_CONFIG_STRING_ENV = {
   userAgent: "AGENT_BROWSER_USER_AGENT",
   downloadPath: "AGENT_BROWSER_DOWNLOAD_PATH",
   engine: "AGENT_BROWSER_ENGINE",
-  idleTimeout: "AGENT_BROWSER_IDLE_TIMEOUT_MS",
   device: "AGENT_BROWSER_IOS_DEVICE",
   args: "AGENT_BROWSER_ARGS",
   provider: "AGENT_BROWSER_PROVIDER",
@@ -222,6 +221,15 @@ function inspectTrustedAgentBrowserConfig(
   }
 }
 
+function isAgentBrowserIdleTimeout(value: string | undefined): boolean {
+  // v0.45.0 accepts raw milliseconds or s/m/h, with checked u64 conversion.
+  const match = /^(\+?\d+)([smh])?$/.exec(value?.trim() ?? "");
+  if (!match) return false;
+  const [, amount, unit] = match;
+  const multiplier = unit === "h" ? 3_600_000n : unit === "m" ? 60_000n : unit === "s" ? 1_000n : 1n;
+  return BigInt(amount!) * multiplier <= 0xffff_ffff_ffff_ffffn;
+}
+
 function applyTrustedConfigToEnv(
   env: NodeJS.ProcessEnv,
   filtered: Readonly<Record<string, unknown>>,
@@ -229,6 +237,9 @@ function applyTrustedConfigToEnv(
   for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_STRING_ENV)) {
     const value = filtered[key];
     if (typeof value === "string") env[envKey] ??= value;
+  }
+  if (typeof filtered.idleTimeout === "string" && !isAgentBrowserIdleTimeout(env.AGENT_BROWSER_IDLE_TIMEOUT_MS)) {
+    env.AGENT_BROWSER_IDLE_TIMEOUT_MS = filtered.idleTimeout;
   }
   for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_TRUE_ENV)) {
     if (filtered[key] === true) env[envKey] = "true";
