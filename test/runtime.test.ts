@@ -457,6 +457,18 @@ test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles err
 });
 
 test("malformed non-string startToken on a live PID reclaims stale locks instead of throwing", async (t) => {
+  t.mock.property(process, "platform", "darwin");
+  const query = t.mock.fn(async () => ({ stdout: "Thu Dec 10 20:00:00 2026\n", stderr: "" }));
+  t.mock.property(childProcess as { execFile: unknown }, "execFile", Object.assign(
+    () => { throw new Error("Expected promisified execFile"); },
+    { [promisify.custom]: query },
+  ));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
   const root = await mkdtemp(join(tmpdir(), "oracle-malformed-token-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const lockPath = join(root, "worker.lock");
@@ -464,6 +476,7 @@ test("malformed non-string startToken on a live PID reclaims stale locks instead
   const acquired = await acquireExclusiveProcessLock(lockPath);
   assert.ok(acquired);
   assert.equal(acquired.pid, process.pid);
+  assert.equal(acquired.startToken, "ps-utc:Thu Dec 10 20:00:00 2026");
   assert.notEqual(acquired.nonce, "corrupt");
 });
 
