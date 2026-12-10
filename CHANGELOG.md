@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.51 - 2026-12-10
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Verify Oracle worker identity asynchronously before launch (#126) ([7ece5a3](https://github.com/fitchmultz/pi-oracle/commit/7ece5a32c66513ffa7279e1aa3759f5682dfb8ce))
+
+### What's Changed
+* Verify Oracle worker identity asynchronously before launch by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/126
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.50...v0.7.51
+
 ## 0.7.50 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
