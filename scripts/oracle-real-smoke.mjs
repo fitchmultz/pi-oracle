@@ -9,7 +9,6 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
-import { unpackTar } from "modern-tar";
 
 const DEFAULT_PROVIDER = "zai";
 const DEFAULT_MODEL = "glm-5.2";
@@ -237,6 +236,7 @@ function readSmokeJob(jobDir) {
 }
 
 async function tarList(archivePath) {
+  const { unpackTar } = await import("modern-tar");
   const raw = readFileSync(archivePath);
   const tarBytes = archivePath.endsWith(".tar.gz") ? gunzipSync(raw) : zstdDecompressSync(raw);
   const entries = await unpackTar(tarBytes);
