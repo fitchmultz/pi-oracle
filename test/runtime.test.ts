@@ -582,6 +582,42 @@ test("Windows worker launch aborts without releasing the waiting child when subm
   assert.equal(child?.connected, false);
 });
 
+test("cancelJob polls worker liveness without re-querying Windows start tokens every 100ms", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-win-cancel-poll-"));
+  const previousJobs = process.env.PI_ORACLE_JOBS_DIR;
+  process.env.PI_ORACLE_JOBS_DIR = join(root, "jobs");
+  t.after(async () => {
+    if (previousJobs === undefined) delete process.env.PI_ORACLE_JOBS_DIR;
+    else process.env.PI_ORACLE_JOBS_DIR = previousJobs;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const worker = spawn(process.execPath, [
+    "-e",
+    "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 250)); setInterval(() => {}, 1000);",
+  ], { stdio: "ignore" });
+  t.after(() => { try { worker.kill("SIGKILL"); } catch {} });
+  await once(worker, "spawn");
+  assert.ok(worker.pid);
+
+  const ticks = "639000000000000002";
+  const query = mockWindowsStartToken(t, async () => `${ticks}\r\n`);
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "cancel poll", config: DEFAULT_ORACLE_CONFIG,
+  });
+  await writeJsonAtomic(getJobJsonPath(jobDir), {
+    ...job,
+    status: "running",
+    workerPid: worker.pid,
+    workerStartToken: `win32:${ticks}`,
+  } satisfies OracleJob);
+
+  const cancelled = await cancelJob(job.id);
+  assert.equal(cancelled.status, "cancelled");
+  // Checked once before SIGTERM; exit polling uses isProcessAlive with zero subprocess calls.
+  assert.equal(query.mock.calls.length, 1);
+});
+
 test("a detached worker's completion survives a slow launcher record write", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-launch-race-"));
   const previousJobs = process.env.PI_ORACLE_JOBS_DIR;
