@@ -1,11 +1,12 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { link, lstat, mkdir, rename, rm, watch, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, rename, rm, watch, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, win32 } from "node:path";
 import { scrubBrowserSubprocessEnv } from "./browser.ts";
 import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import {
   getOracleJobsDir,
   type ChatGptTier,
@@ -187,11 +188,14 @@ export async function releaseJobNotificationClaim(jobDir: string): Promise<void>
  * mistaken for an Oracle worker. Uses /proc/<pid>/stat on Linux (no subprocess),
  * `ps -p <pid> -o lstart=` on macOS, and creation time on Windows.
  */
-export function getProcessStartToken(pid: number): string | undefined {
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+export async function getProcessStartToken(
+  pid: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (!Number.isInteger(pid) || pid <= 0 || signal?.aborted) return undefined;
   if (process.platform === "linux") {
     try {
-      const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const statText = await readFile(`/proc/${pid}/stat`, { encoding: "utf8", signal });
       const closeParen = statText.lastIndexOf(")");
       if (closeParen === -1) return undefined;
       const fields = statText.slice(closeParen + 2).trim().split(/\s+/);
@@ -203,22 +207,25 @@ export function getProcessStartToken(pid: number): string | undefined {
     }
   }
 
+  const execFileAsync = promisify(execFile);
   if (process.platform === "win32") {
     const powershell = win32.join(
       process.env.SystemRoot ?? "C:\\Windows",
       "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
     );
     try {
-      const ticks = execFileSync(powershell, [
+      const { stdout } = await execFileAsync(powershell, [
         "-NoProfile", "-NonInteractive", "-Command",
         `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
       ], {
         encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        timeout: 1500,
+        // Conservative, unmeasured bound for a cold PowerShell startup.
+        timeout: 3_000,
         maxBuffer: 4096,
         windowsHide: true,
-      }).trim();
+        signal,
+      });
+      const ticks = stdout.trim();
       return /^\d+$/.test(ticks) ? `win32:${ticks}` : undefined;
     } catch {
       return undefined;
@@ -226,10 +233,11 @@ export function getProcessStartToken(pid: number): string | undefined {
   }
 
   try {
-    const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+      signal,
+    });
+    const out = stdout.trim();
     return out ? `ps:${out.replace(/\s+/g, " ")}` : undefined;
   } catch {
     return undefined;
@@ -247,12 +255,12 @@ export function isProcessAlive(pid: number | undefined): boolean {
   }
 }
 
-function trackedProcessState(
+async function trackedProcessState(
   pid: number | undefined,
   expectedStartToken: string | undefined,
-): "alive" | "dead" | "unknown" {
+): Promise<"alive" | "dead" | "unknown"> {
   if (pid === undefined || !isProcessAlive(pid)) return "dead";
-  const actual = expectedStartToken ? getProcessStartToken(pid) : undefined;
+  const actual = expectedStartToken ? await getProcessStartToken(pid) : undefined;
   if (!actual || !expectedStartToken) {
     // Windows can deny creation-time queries for a live process. Keep its job and lock,
     // but never send it a signal without verifying its identity.
@@ -262,24 +270,24 @@ function trackedProcessState(
 }
 
 /** Only a verified match may receive a signal. */
-export function isTrackedProcessAlive(pid: number | undefined, expectedStartToken: string | undefined): boolean {
-  return trackedProcessState(pid, expectedStartToken) === "alive";
+export async function isTrackedProcessAlive(pid: number | undefined, expectedStartToken: string | undefined): Promise<boolean> {
+  return await trackedProcessState(pid, expectedStartToken) === "alive";
 }
 
 export async function acquireExclusiveProcessLock(lockPath: string): Promise<ProcessLockInfo | undefined> {
   await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
   const info: ProcessLockInfo = {
     pid: process.pid,
-    startToken: getProcessStartToken(process.pid),
+    startToken: await getProcessStartToken(process.pid),
     nonce: randomUUID(),
     acquiredAt: new Date().toISOString(),
   };
 
   const readLock = (path: string): Partial<ProcessLockInfo> | undefined => {
     try {
-      return JSON.parse(readFileSync(path, "utf8")) as Partial<ProcessLockInfo>;
-    } catch {
-      return undefined;
+      return (JSON.parse(readFileSync(path, "utf8")) as Partial<ProcessLockInfo> | null) ?? {};
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? undefined : {};
     }
   };
 
@@ -296,33 +304,41 @@ export async function acquireExclusiveProcessLock(lockPath: string): Promise<Pro
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
         const existing = readLock(lockPath);
-        if (existing && trackedProcessState(existing.pid, existing.startToken) !== "dead") {
+        if (existing && await trackedProcessState(existing.pid, existing.startToken) !== "dead") {
           return undefined;
         }
 
         // Serialize stale-lock reclaim via an atomic reclaim mutex so two reclaimers
         // can never unlink a newly-acquired lock.
-        let holdsReclaim = false;
         try {
           await link(tempPath, reclaimPath);
-          holdsReclaim = true;
         } catch (reclaimErr) {
           if ((reclaimErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw reclaimErr;
           const reclaimer = readLock(reclaimPath);
-          if (!reclaimer || trackedProcessState(reclaimer.pid, reclaimer.startToken) === "dead") {
-            await rm(reclaimPath, { force: true }).catch(() => undefined);
+          if (reclaimer && await trackedProcessState(reclaimer.pid, reclaimer.startToken) === "dead") {
+            const current = readLock(reclaimPath);
+            if (current && current.nonce === reclaimer.nonce) {
+              await rm(reclaimPath, { force: true }).catch(() => undefined);
+            }
           }
           continue;
         }
 
         try {
           const recheck = readLock(lockPath);
-          if (recheck && trackedProcessState(recheck.pid, recheck.startToken) !== "dead") {
-            return undefined;
+          if (recheck) {
+            if (await trackedProcessState(recheck.pid, recheck.startToken) !== "dead") return undefined;
+            await rm(lockPath, { force: true });
           }
-          await rm(lockPath, { force: true });
+          // Publish before dropping the reclaim mutex. If a normal acquirer won the
+          // gap between unlink and link, leave its new lock intact.
+          await link(tempPath, lockPath);
+          return info;
+        } catch (publishErr) {
+          if ((publishErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw publishErr;
+          return undefined;
         } finally {
-          if (holdsReclaim) await rm(reclaimPath, { force: true }).catch(() => undefined);
+          await rm(reclaimPath, { force: true }).catch(() => undefined);
         }
       }
     }
@@ -481,8 +497,9 @@ export async function createJobRecord(input: CreateJobInput): Promise<{ job: Ora
 export async function spawnDetachedWorker(
   workerScriptPath: string,
   jobDir: string,
-  options: { agentDir?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { agentDir?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
 ): Promise<{ pid: number; startToken?: string; nonce: string }> {
+  options.signal?.throwIfAborted();
   const nonce = randomUUID();
   const child = spawn(process.execPath, [workerScriptPath, jobDir, "--wait-for-launch"], {
     detached: true,
@@ -494,12 +511,25 @@ export async function spawnDetachedWorker(
       PI_ORACLE_WORKER_NONCE: nonce,
     }),
   });
+  let started = false;
   try {
-    await once(child, "spawn");
+    await once(child, "spawn", { signal: options.signal });
     const pid = child.pid;
     if (!pid) throw new Error(`Failed to spawn detached Oracle worker for ${jobDir}`);
 
-    const startToken = getProcessStartToken(pid);
+    let startToken = await getProcessStartToken(pid, options.signal);
+    if (process.platform === "win32") {
+      for (let retry = 0; !startToken && retry < 2; retry += 1) {
+        options.signal?.throwIfAborted();
+        await sleep(150, undefined, { signal: options.signal });
+        startToken = await getProcessStartToken(pid, options.signal);
+      }
+      options.signal?.throwIfAborted();
+      if (!startToken) {
+        throw new Error("Could not establish Windows worker process identity.");
+      }
+    }
+    options.signal?.throwIfAborted();
     const current = readJobFromDir(jobDir);
     if (current?.status === "queued" && !current.workerPid) {
       await writeJsonAtomic(getJobJsonPath(jobDir), {
@@ -510,26 +540,31 @@ export async function spawnDetachedWorker(
         updatedAt: new Date().toISOString(),
       } satisfies OracleJob);
     }
+    options.signal?.throwIfAborted();
     // The worker cannot claim the record until its launcher publishes the initial identity.
     await new Promise<void>((resolveStart, rejectStart) => {
       child.send("start", (error) => error ? rejectStart(error) : resolveStart());
     });
+    started = true;
     return { pid, startToken, nonce };
+  } catch (error) {
+    if (!started) child.kill();
+    throw error;
   } finally {
     if (child.connected) child.disconnect();
     child.unref();
   }
 }
 
-export function isJobWorkerAlive(job: OracleJob): boolean {
-  return trackedProcessState(job.workerPid, job.workerStartToken) !== "dead";
+export async function isJobWorkerAlive(job: OracleJob): Promise<boolean> {
+  return await trackedProcessState(job.workerPid, job.workerStartToken) !== "dead";
 }
 
 export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Promise<OracleJob> {
   if (isTerminalStatus(job.status)) return job;
   const jobDir = getJobDir(job.id, agentDir);
 
-  if (isJobWorkerAlive(job)) {
+  if (await isJobWorkerAlive(job)) {
     return job;
   }
 
@@ -537,7 +572,7 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
   const latest = readJobFromDir(jobDir);
   if (!latest) return job;
   if (isTerminalStatus(latest.status)) return latest;
-  if (isJobWorkerAlive(latest)) {
+  if (await isJobWorkerAlive(latest)) {
     return latest;
   }
   if (
@@ -551,23 +586,33 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
   if (existsSync(lockPath)) {
     try {
       const lock = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<ProcessLockInfo>;
-      if (trackedProcessState(lock.pid, lock.startToken) !== "dead") return latest;
+      if (await trackedProcessState(lock.pid, lock.startToken) !== "dead") return latest;
     } catch {
       // Stale/corrupt lock.
     }
   }
 
+  // Identity queries yield to other writers. Don't overwrite a completion or a new owner.
+  const current = readJobFromDir(jobDir);
+  if (!current) return latest;
+  if (
+    isTerminalStatus(current.status) ||
+    current.workerPid !== latest.workerPid ||
+    current.workerStartToken !== latest.workerStartToken ||
+    current.workerNonce !== latest.workerNonce
+  ) return current;
+
   const cancelled = isJobCancelRequested(jobDir);
   const now = new Date().toISOString();
   const next: OracleJob = {
-    ...latest,
+    ...current,
     status: cancelled ? "cancelled" : "failed",
     phase: cancelled ? "cancelled" : "failed",
     updatedAt: now,
     completedAt: now,
     error: cancelled
       ? "Cancelled by user."
-      : latest.workerPid
+      : current.workerPid
         ? "Worker process exited unexpectedly. Inspect logs/worker.log."
         : "Job never started a live worker process.",
   };
@@ -585,10 +630,10 @@ async function waitForWorkerExit(
   while (Date.now() < deadline) {
     const latest = readJobFromDir(jobDir);
     if (latest && isTerminalStatus(latest.status)) return true;
-    if (trackedProcessState(pid, startToken) === "dead") return true;
+    if (await trackedProcessState(pid, startToken) === "dead") return true;
     await sleep(100);
   }
-  return trackedProcessState(pid, startToken) === "dead";
+  return await trackedProcessState(pid, startToken) === "dead";
 }
 
 export async function cancelJob(jobId: string, agentDir?: string): Promise<OracleJob> {
@@ -600,7 +645,7 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
   // Write sentinel so a worker that hasn't installed its SIGTERM handler yet cancels on startup.
   await writeFile(getCancelMarkerPath(jobDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
 
-  if (job.workerPid && job.workerStartToken && isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
+  if (job.workerPid && job.workerStartToken && await isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
     try {
       process.kill(job.workerPid, "SIGTERM");
     } catch {
@@ -608,7 +653,7 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
     }
 
     const exited = await waitForWorkerExit(jobDir, job.workerPid, job.workerStartToken, TERM_ESCALATION_MS);
-    if (!exited && isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
+    if (!exited && await isTrackedProcessAlive(job.workerPid, job.workerStartToken)) {
       try {
         process.kill(job.workerPid, "SIGKILL");
       } catch {
@@ -620,7 +665,9 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
 
   const latest = readJobFromDir(jobDir) ?? job;
   if (isTerminalStatus(latest.status)) return latest;
-  const state = trackedProcessState(latest.workerPid, latest.workerStartToken);
+  const state = await trackedProcessState(latest.workerPid, latest.workerStartToken);
+  const current = readJobFromDir(jobDir) ?? latest;
+  if (isTerminalStatus(current.status)) return current;
   if (state === "alive") {
     throw new Error(`Worker process ${latest.workerPid} for job ${job.id.slice(0, 8)} did not exit after cancellation.`);
   }
@@ -628,10 +675,10 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
     throw new Error("Cancellation requested, but the worker's process identity could not be verified.");
   }
 
-  await removeRetainedArchive(latest);
+  await removeRetainedArchive(current);
   const now = new Date().toISOString();
   const next: OracleJob = {
-    ...latest,
+    ...current,
     status: "cancelled",
     phase: "cancelled",
     updatedAt: now,

@@ -184,11 +184,11 @@ function formatWakeupContent(job: OracleJob): string {
 
 const MAX_ARCHIVE_BYTES_PER_SLOT = Math.max(...ORACLE_PROVIDERS.map((provider) => getProviderSpec(provider).maxArchiveBytes));
 
-function checkQueueAdmission(
+async function checkQueueAdmission(
   config: OracleConfig,
   createsArchive: boolean,
   incomingArchiveBytes = 0,
-): { code: "queue_full" | "storage_full"; message: string } | undefined {
+): Promise<{ code: "queue_full" | "storage_full"; message: string } | undefined> {
   const maxQueuedJobs = Math.max(1, config.browser.maxConcurrentJobs);
   const maxRetainedBytes = maxQueuedJobs * MAX_ARCHIVE_BYTES_PER_SLOT;
   const allJobs = listJobs({ includeAllProjects: true });
@@ -196,7 +196,7 @@ function checkQueueAdmission(
   let queuedCount = 0;
   let retainedBytes = 0;
   for (const job of allJobs) {
-    if (isTerminalStatus(job.status) || !isJobWorkerAlive(job)) continue;
+    if (isTerminalStatus(job.status) || !await isJobWorkerAlive(job)) continue;
     if (job.status === "queued") queuedCount += 1;
     if (job.archivePath && !job.archiveDeletedAfterUpload && typeof job.archiveBytes === "number") {
       retainedBytes += job.archiveBytes;
@@ -638,7 +638,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
 
-      const preAdmission = checkQueueAdmission(config, requestedFiles.length > 0, 0);
+      const preAdmission = await checkQueueAdmission(config, requestedFiles.length > 0, 0);
       if (preAdmission) {
         return {
           content: [{ type: "text", text: preAdmission.message }],
@@ -699,7 +699,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         return abortedResponse();
       }
 
-      const postAdmission = checkQueueAdmission(config, requestedFiles.length > 0, archiveBytes ?? 0);
+      const postAdmission = await checkQueueAdmission(config, requestedFiles.length > 0, archiveBytes ?? 0);
       if (postAdmission) {
         await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
         return {
@@ -735,9 +735,12 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
           return abortedResponse();
         }
-        spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir);
+        spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir, { signal });
       } catch (error) {
         await rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
+        if (signal?.aborted) {
+          return abortedResponse();
+        }
         const err = {
           code: "dispatch_failed",
           message: `Could not dispatch Oracle worker: ${error instanceof Error ? error.message : String(error)}`,

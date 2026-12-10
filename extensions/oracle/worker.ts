@@ -44,10 +44,13 @@ function conversationKey(job: OracleJob): string | undefined {
   return id ? `${job.provider}:${id}` : undefined;
 }
 
-function hasCapacity(job: OracleJob): boolean {
-  const active = listJobs({ includeAllProjects: true }).filter((other) =>
-    other.id !== job.id && !isTerminalStatus(other.status) && isJobWorkerAlive(other),
-  );
+async function hasCapacity(job: OracleJob): Promise<boolean> {
+  const active: OracleJob[] = [];
+  for (const other of listJobs({ includeAllProjects: true })) {
+    if (other.id !== job.id && !isTerminalStatus(other.status) && await isJobWorkerAlive(other)) {
+      active.push(other);
+    }
+  }
   const running = active.filter((other) => other.status === "running");
   const busy = new Set(running.map(conversationKey).filter(Boolean));
   let occupied = running.length;
@@ -70,12 +73,12 @@ async function claimCapacitySlot(job: OracleJob, jobDir: string, signal: AbortSi
   const tryStart = async () => {
     signal.throwIfAborted();
     if (isJobCancelRequested(jobDir)) throw new Error("Cancelled before start.");
-    if (!hasCapacity(job)) return false;
+    if (!await hasCapacity(job)) return false;
     const lock = await acquireExclusiveProcessLock(lockPath);
     if (!lock) return false;
     try {
       // Every worker rechecks capacity and publishes "running" under the same lock.
-      if (!hasCapacity(job)) return false;
+      if (!await hasCapacity(job)) return false;
       signal.throwIfAborted();
       if (isJobCancelRequested(jobDir)) throw new Error("Cancelled before start.");
       await start();
@@ -142,8 +145,12 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     return latestBeforeClaim;
   }
 
-  const startToken = lock.startToken ?? getProcessStartToken(process.pid);
-  const nonce = process.env.PI_ORACLE_WORKER_NONCE?.trim() || lock.nonce;
+  const launchNonce = process.env.PI_ORACLE_WORKER_NONCE?.trim();
+  const launchedStartToken = launchNonce && latestBeforeClaim.workerNonce === launchNonce && latestBeforeClaim.workerPid === process.pid
+    ? latestBeforeClaim.workerStartToken
+    : undefined;
+  const startToken = lock.startToken ?? launchedStartToken ?? await getProcessStartToken(process.pid);
+  const nonce = launchNonce || lock.nonce;
 
   let job: OracleJob = {
     ...latestBeforeClaim,
