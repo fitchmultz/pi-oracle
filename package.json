@@ -93,11 +93,6 @@
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"
   },
-  "os": [
-    "darwin",
-    "linux",
-    "win32"
-  ],
   "packageManager": "npm@11.21.0",
   "peerDependenciesMeta": {
     "@earendil-works/pi-ai": {

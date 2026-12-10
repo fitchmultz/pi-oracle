@@ -13,13 +13,11 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { expandHomePath } from "./config.ts";
 
 const require = createRequire(import.meta.url);
-const execFileAsync = promisify(execFile);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const SIGKILL_ESCALATION_MS = 2_000;
@@ -90,7 +88,13 @@ const CA_CERT_CONFIG_KEYS = new Set(["caCert", "clearCaCert"]);
 
 // agent-browser@0.45.0 accepts --ca-cert / config caCert across platforms only for these non-browser commands;
 // local browser launches only support --ca-cert on Linux.
-const CA_CERT_CROSS_PLATFORM_COMMANDS = new Set(["install", "doctor", "read", "upgrade", "session"]);
+const CA_CERT_CROSS_PLATFORM_COMMANDS = new Set([
+  "install",
+  "doctor",
+  "read",
+  "upgrade",
+  "session",
+]);
 
 const GLOBAL_FLAGS_WITH_VALUE = new Set([
   "--session",
@@ -124,7 +128,9 @@ function isCrossPlatformCaCertCommand(args: readonly string[]): boolean {
   return true;
 }
 
-export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function scrubBrowserSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = { ...baseEnv };
   for (const key of SCRUBBED_BROWSER_ENV_KEYS) {
     delete next[key];
@@ -132,12 +138,69 @@ export function scrubBrowserSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.e
   return next;
 }
 
-function readTrustedAgentBrowserConfig(
+const WINDOWS_TRUSTED_CONFIG_ENV_MAP: Readonly<Record<string, string>> = {
+  namespace: "AGENT_BROWSER_NAMESPACE",
+  executablePath: "AGENT_BROWSER_EXECUTABLE_PATH",
+  proxy: "AGENT_BROWSER_PROXY",
+  proxyBypass: "AGENT_BROWSER_PROXY_BYPASS",
+  proxyUsername: "AGENT_BROWSER_PROXY_USERNAME",
+  proxyPassword: "AGENT_BROWSER_PROXY_PASSWORD",
+  userAgent: "AGENT_BROWSER_USER_AGENT",
+  downloadPath: "AGENT_BROWSER_DOWNLOAD_PATH",
+  engine: "AGENT_BROWSER_ENGINE",
+  idleTimeoutMs: "AGENT_BROWSER_IDLE_TIMEOUT_MS",
+  device: "AGENT_BROWSER_IOS_DEVICE",
+  iosDevice: "AGENT_BROWSER_IOS_DEVICE",
+  iosUdid: "AGENT_BROWSER_IOS_UDID",
+  allowFileAccess: "AGENT_BROWSER_ALLOW_FILE_ACCESS",
+  ignoreHttpsErrors: "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
+  webgpu: "AGENT_BROWSER_WEBGPU",
+  noXvfb: "AGENT_BROWSER_NO_XVFB",
+  noVersionCheck: "AGENT_BROWSER_NO_VERSION_CHECK",
+  pinTab: "AGENT_BROWSER_PIN_TAB",
+  noAutoDialog: "AGENT_BROWSER_NO_AUTO_DIALOG",
+  noWebmcp: "AGENT_BROWSER_NO_WEBMCP",
+  defaultTimeout: "AGENT_BROWSER_DEFAULT_TIMEOUT",
+  plugins: "AGENT_BROWSER_PLUGINS",
+  args: "AGENT_BROWSER_ARGS",
+  extensions: "AGENT_BROWSER_EXTENSIONS",
+  enable: "AGENT_BROWSER_ENABLE",
+  initScripts: "AGENT_BROWSER_INIT_SCRIPTS",
+  provider: "AGENT_BROWSER_PROVIDER",
+  autoConnect: "AGENT_BROWSER_AUTO_CONNECT",
+  cdp: "AGENT_BROWSER_CDP",
+  cdpHeaders: "AGENT_BROWSER_CDP_HEADERS",
+  capture: "AGENT_BROWSER_CAPTURE",
+  model: "AI_GATEWAY_MODEL",
+  encryptionKey: "AGENT_BROWSER_ENCRYPTION_KEY",
+  useSystemCa: "AGENT_BROWSER_USE_SYSTEM_CA",
+  caCert: "AGENT_BROWSER_CA_CERT",
+  clearCaCert: "AGENT_BROWSER_CLEAR_CA_CERT",
+  screenshotDir: "AGENT_BROWSER_SCREENSHOT_DIR",
+  screenshotQuality: "AGENT_BROWSER_SCREENSHOT_QUALITY",
+  screenshotFormat: "AGENT_BROWSER_SCREENSHOT_FORMAT",
+  flowsDir: "AGENT_BROWSER_FLOWS_DIR",
+  stateExpireDays: "AGENT_BROWSER_STATE_EXPIRE_DAYS",
+  streamPort: "AGENT_BROWSER_STREAM_PORT",
+  streamQuality: "AGENT_BROWSER_STREAM_QUALITY",
+  streamMaxWidth: "AGENT_BROWSER_STREAM_MAX_WIDTH",
+  streamMaxHeight: "AGENT_BROWSER_STREAM_MAX_HEIGHT",
+};
+
+const COMMA_JOINED_ARRAY_CONFIG_KEYS = new Set(["extensions", "initScripts", "enable"]);
+
+interface InspectedTrustedConfig {
+  candidatePath: string;
+  filtered: Record<string, unknown>;
+  removedKeys: boolean;
+}
+
+function inspectTrustedAgentBrowserConfig(
   baseEnv: NodeJS.ProcessEnv,
   stripCaCert = false,
-): Record<string, unknown> | undefined {
+): InspectedTrustedConfig | undefined {
   const explicitPath = baseEnv.AGENT_BROWSER_CONFIG?.trim();
-  const home = baseEnv.HOME?.trim() || homedir();
+  const home = baseEnv.HOME?.trim() || baseEnv.USERPROFILE?.trim() || homedir();
   const candidate = explicitPath || (home ? join(home, ".agent-browser", "config.json") : "");
   if (!candidate || !existsSync(candidate)) {
     return undefined;
@@ -148,14 +211,56 @@ function readTrustedAgentBrowserConfig(
       return undefined;
     }
     const filtered: Record<string, unknown> = {};
+    let removedKeys = false;
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key) && (!stripCaCert || !CA_CERT_CONFIG_KEYS.has(key))) {
+      if (
+        !SCRUBBED_AGENT_BROWSER_CONFIG_KEYS.has(key) &&
+        (!stripCaCert || !CA_CERT_CONFIG_KEYS.has(key))
+      ) {
         filtered[key] = value;
+      } else {
+        removedKeys = true;
       }
     }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
+    if (Object.keys(filtered).length === 0) {
+      return undefined;
+    }
+    return { candidatePath: resolve(candidate), filtered, removedKeys };
   } catch {
     return undefined;
+  }
+}
+
+function serializeTrustedConfigValue(key: string, value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (Array.isArray(value)) {
+    if (key === "args" && value.every((item) => typeof item === "string")) {
+      return value.join("\n");
+    }
+    if (COMMA_JOINED_ARRAY_CONFIG_KEYS.has(key) && value.every((item) => typeof item === "string")) {
+      return value.join(",");
+    }
+    return JSON.stringify(value);
+  }
+  if (value && typeof value === "object") {
+    return JSON.stringify(value);
+  }
+  return undefined;
+}
+
+function applyTrustedConfigToEnv(
+  env: NodeJS.ProcessEnv,
+  filtered: Readonly<Record<string, unknown>>,
+): void {
+  for (const [key, value] of Object.entries(filtered)) {
+    const envKey = WINDOWS_TRUSTED_CONFIG_ENV_MAP[key];
+    if (!envKey || env[envKey] !== undefined) continue;
+    const serialized = serializeTrustedConfigValue(key, value);
+    if (serialized !== undefined) {
+      env[envKey] = serialized;
+    }
   }
 }
 
@@ -166,75 +271,21 @@ function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
     return join(resolve(expandHomePath(dataOverride, home)), "agent-browser-config");
   }
   const agentDir = baseEnv.PI_CODING_AGENT_DIR?.trim();
-  const resolvedAgentDir = agentDir ? resolve(expandHomePath(agentDir, home)) : join(home, ".pi", "agent");
+  const resolvedAgentDir = agentDir
+    ? resolve(expandHomePath(agentDir, home))
+    : join(home, ".pi", "agent");
   return join(resolvedAgentDir, "oracle", "agent-browser-config");
 }
 
-interface BrowserCommandScope {
-  signal: AbortSignal;
-  remainingMs: () => number;
-}
-
-interface WindowsAclOptions {
-  signal?: AbortSignal;
-  timeout: number;
-}
-
-async function secureWindowsConfigDir(dir: string, { signal, timeout }: WindowsAclOptions): Promise<void> {
-  const systemRoot = process.env.SystemRoot;
-  if (!systemRoot || !isAbsolute(systemRoot)) throw new Error("Cannot locate Windows system tools.");
-
-  // Replace the whole DACL: removing inheritance alone can retain explicit grants on a reused cache.
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $path = $env:PI_ORACLE_ACL_PATH
-    $dir = Get-Item -LiteralPath $path -Force
-    if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-      throw 'Oracle config cache path is not a regular directory.'
-    }
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = Get-Acl -LiteralPath $path
-    if (-not $acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($user)) {
-      throw 'Oracle config cache directory is not owned by the current user.'
-    }
-    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$($user.Value))", [Security.AccessControl.AccessControlSections]::Access)
-    Set-Acl -LiteralPath $path -AclObject $acl
-  `;
-  await execFileAsync(
-    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-    {
-      env: { ...process.env, PI_ORACLE_ACL_PATH: dir },
-      windowsHide: true,
-      signal,
-      timeout,
-    },
-  );
-}
-
-interface BrowserConfigOptions {
+export interface BrowserConfigOptions {
   stripCaCert?: boolean;
   platform?: NodeJS.Platform;
-  secureWindowsDir?: (dir: string, options: WindowsAclOptions) => Promise<void>;
 }
 
-async function isOwnedPrivateDir(
-  dirPath: string,
-  platform: NodeJS.Platform,
-  secureWindowsDir: NonNullable<BrowserConfigOptions["secureWindowsDir"]>,
-  scope?: BrowserCommandScope,
-): Promise<boolean> {
+function isOwnedPrivateDir(dirPath: string): boolean {
   const stat = lstatSync(dirPath);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     return false;
-  }
-  if (platform === "win32") {
-    await secureWindowsDir(dirPath, {
-      signal: scope?.signal,
-      timeout: scope?.remainingMs() ?? DEFAULT_COMMAND_TIMEOUT_MS,
-    });
-    scope?.remainingMs();
-    return true;
   }
   if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
     return false;
@@ -246,8 +297,8 @@ export function hasTrustedAgentBrowserCaCert(baseEnv: NodeJS.ProcessEnv = proces
   if (baseEnv.AGENT_BROWSER_CA_CERT?.trim()) {
     return true;
   }
-  const config = readTrustedAgentBrowserConfig(baseEnv);
-  const caCert = config?.caCert;
+  const inspected = inspectTrustedAgentBrowserConfig(baseEnv);
+  const caCert = inspected?.filtered.caCert;
   return typeof caCert === "string" && caCert.trim().length > 0;
 }
 
@@ -265,26 +316,20 @@ export function resolveAuthProfileDir(
   return profileDir;
 }
 
-async function resolveTrustedAgentBrowserConfigPath(
+function resolvePosixTrustedConfigPath(
   baseEnv: NodeJS.ProcessEnv,
-  { stripCaCert = false, platform = process.platform, secureWindowsDir = secureWindowsConfigDir }: BrowserConfigOptions,
-  scope?: BrowserCommandScope,
-): Promise<string> {
-  const filtered = readTrustedAgentBrowserConfig(baseEnv, stripCaCert);
-  if (!filtered) {
-    return AGENT_BROWSER_CONFIG_PATH;
-  }
+  inspected: InspectedTrustedConfig,
+): string {
   try {
-    const serialized = `${JSON.stringify(filtered)}\n`;
+    const serialized = `${JSON.stringify(inspected.filtered)}\n`;
     const digest = createHash("sha256").update(serialized).digest("hex").slice(0, 16);
     const cacheDir = resolveSanitizedConfigDir(baseEnv);
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    if (!(await isOwnedPrivateDir(cacheDir, platform, secureWindowsDir, scope))) {
+    if (!isOwnedPrivateDir(cacheDir)) {
       return AGENT_BROWSER_CONFIG_PATH;
     }
     const target = join(cacheDir, `config-${digest}.json`);
-    // On Windows, replace old files so the new file inherits only the hardened directory ACL.
-    if (platform !== "win32" && existsSync(target)) {
+    if (existsSync(target)) {
       const targetStat = lstatSync(target);
       if (
         targetStat.isFile() &&
@@ -295,7 +340,10 @@ async function resolveTrustedAgentBrowserConfigPath(
         return target;
       }
     }
-    const tmpFile = join(cacheDir, `.config-${digest}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+    const tmpFile = join(
+      cacheDir,
+      `.config-${digest}-${process.pid}-${randomUUID().slice(0, 8)}.tmp`,
+    );
     try {
       writeFileSync(tmpFile, serialized, { mode: 0o600, flag: "wx" });
       renameSync(tmpFile, target);
@@ -305,18 +353,62 @@ async function resolveTrustedAgentBrowserConfigPath(
     }
     return target;
   } catch {
-    // A cancellation or expired command budget is not an ordinary ACL failure.
-    scope?.remainingMs();
     return AGENT_BROWSER_CONFIG_PATH;
   }
 }
 
-export async function agentBrowserEnv(
+function hasCliFlag(args: readonly string[], flag: string): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return false;
+    if (arg === flag || arg.startsWith(`${flag}=`)) return true;
+    if (GLOBAL_FLAGS_WITH_VALUE.has(arg) || arg === "--headers" || arg === "--input-mode") {
+      i += 1;
+    }
+  }
+  return false;
+}
+
+function projectWindowsCliConfigArgs(
+  args: readonly string[],
+  filtered: Readonly<Record<string, unknown>>,
+): string[] {
+  const projected: string[] = [];
+  const headers = filtered.headers;
+  if (
+    headers &&
+    typeof headers === "object" &&
+    !Array.isArray(headers) &&
+    !hasCliFlag(args, "--headers")
+  ) {
+    projected.push("--headers", JSON.stringify(headers));
+  }
+  const idleTimeout = filtered.idleTimeout;
+  if (
+    ((typeof idleTimeout === "string" && idleTimeout.trim().length > 0) ||
+      (typeof idleTimeout === "number" && Number.isFinite(idleTimeout))) &&
+    !hasCliFlag(args, "--idle-timeout")
+  ) {
+    projected.push("--idle-timeout", String(idleTimeout));
+  }
+  const inputMode = filtered.inputMode;
+  if (
+    typeof inputMode === "string" &&
+    inputMode.trim().length > 0 &&
+    !hasCliFlag(args, "--input-mode")
+  ) {
+    projected.push("--input-mode", inputMode);
+  }
+  return projected;
+}
+
+export function agentBrowserLaunchConfig(
   baseEnv: NodeJS.ProcessEnv,
+  args: readonly string[],
   options: BrowserConfigOptions = {},
-  scope?: BrowserCommandScope,
-): Promise<NodeJS.ProcessEnv> {
+): { env: NodeJS.ProcessEnv; extraArgs: string[] } {
   const stripCaCert = options.stripCaCert ?? false;
+  const platform = options.platform ?? process.platform;
   const env = scrubBrowserSubprocessEnv(baseEnv);
   for (const key of SCRUBBED_AGENT_BROWSER_ENV_KEYS) {
     delete env[key];
@@ -326,8 +418,32 @@ export async function agentBrowserEnv(
   }
   // Pin an explicit config file so agent-browser never loads untrusted repo ./agent-browser.json,
   // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
-  env.AGENT_BROWSER_CONFIG = await resolveTrustedAgentBrowserConfigPath(baseEnv, options, scope);
-  return env;
+  const inspected = inspectTrustedAgentBrowserConfig(baseEnv, stripCaCert);
+  if (!inspected) {
+    env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+    return { env, extraArgs: [] };
+  }
+  if (platform === "win32") {
+    // Node on Windows does not enforce or verify 0700/0600 DACLs via fs modes, so never write a
+    // sanitized config copy to disk on Windows. Reuse the user's file in place when no keys were
+    // scrubbed; otherwise pin bundled defaults and forward trusted settings in memory via env and CLI flags.
+    if (!inspected.removedKeys) {
+      env.AGENT_BROWSER_CONFIG = inspected.candidatePath;
+      return { env, extraArgs: [] };
+    }
+    applyTrustedConfigToEnv(env, inspected.filtered);
+    env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+    return { env, extraArgs: projectWindowsCliConfigArgs(args, inspected.filtered) };
+  }
+  env.AGENT_BROWSER_CONFIG = resolvePosixTrustedConfigPath(baseEnv, inspected);
+  return { env, extraArgs: [] };
+}
+
+export function agentBrowserEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: BrowserConfigOptions = {},
+): NodeJS.ProcessEnv {
+  return agentBrowserLaunchConfig(baseEnv, [], options).env;
 }
 
 export interface AgentBrowserCommand {
@@ -347,7 +463,7 @@ export interface ExecOptions {
   signal?: AbortSignal;
   allowFailure?: boolean;
   env?: NodeJS.ProcessEnv;
-  config?: Omit<BrowserConfigOptions, "stripCaCert">;
+  platform?: NodeJS.Platform;
 }
 
 export interface BrowserLaunchOptions {
@@ -383,10 +499,12 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
     if (!archKey) return undefined;
     let libc: "gnu" | "musl" = "gnu";
     try {
-      const procReport = process.report as {
-        excludeNetwork?: boolean;
-        getReport?: () => { header?: { glibcVersionRuntime?: string } };
-      } | undefined;
+      const procReport = process.report as
+        | {
+            excludeNetwork?: boolean;
+            getReport?: () => { header?: { glibcVersionRuntime?: string } };
+          }
+        | undefined;
       if (procReport) procReport.excludeNetwork = true;
       const report = procReport?.getReport?.();
       if (!report?.header?.glibcVersionRuntime) {
@@ -396,14 +514,21 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
     } catch {
       libc = "gnu";
     }
-    return { packageName: `@agent-browser/cli-linux-${archKey}-${libc}`, binaryName: "agent-browser" };
+    return {
+      packageName: `@agent-browser/cli-linux-${archKey}-${libc}`,
+      binaryName: "agent-browser",
+    };
   }
   return undefined;
 }
 
 export function resolveAgentBrowserCommand(): AgentBrowserCommand {
-  const override = process.env.PI_ORACLE_AGENT_BROWSER_BIN?.trim() || process.env.AGENT_BROWSER_PATH?.trim();
+  const override =
+    process.env.PI_ORACLE_AGENT_BROWSER_BIN?.trim() || process.env.AGENT_BROWSER_PATH?.trim();
   if (override) {
+    if ((override.includes("/") || override.includes("\\")) && /\.(?:m|c)?js$/iu.test(override)) {
+      return { command: process.execPath, prefixArgs: [override], source: "env" };
+    }
     return { command: override, prefixArgs: [], source: "env" };
   }
   if (cachedCommand) return cachedCommand;
@@ -425,7 +550,11 @@ export function resolveAgentBrowserCommand(): AgentBrowserCommand {
   try {
     const launcherPath = require.resolve("agent-browser/bin/agent-browser.js");
     if (existsSync(launcherPath)) {
-      cachedCommand = { command: process.execPath, prefixArgs: [launcherPath], source: "bundled-js" };
+      cachedCommand = {
+        command: process.execPath,
+        prefixArgs: [launcherPath],
+        source: "bundled-js",
+      };
       return cachedCommand;
     }
   } catch {
@@ -444,7 +573,10 @@ export function resetAgentBrowserCommandCache(): void {
   cachedCommand = undefined;
 }
 
-export async function runAgentBrowser(args: string[], options: ExecOptions = {}): Promise<ExecResult> {
+export async function runAgentBrowser(
+  args: string[],
+  options: ExecOptions = {},
+): Promise<ExecResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   const deadline = performance.now() + timeoutMs;
   const timeoutSignal = AbortSignal.timeout(Math.ceil(timeoutMs));
@@ -453,18 +585,20 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
     if (options.signal?.aborted) throw new Error(`agent-browser aborted (${args[0] ?? "command"})`);
     const remaining = deadline - performance.now();
     if (timeoutSignal.aborted || remaining <= 0) {
-      throw new Error(`agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`);
+      throw new Error(
+        `agent-browser timed out after ${timeoutMs}ms (${args.slice(0, 3).join(" ")})`,
+      );
     }
     return Math.ceil(remaining);
   };
 
   remainingMs();
   const { command, prefixArgs } = resolveAgentBrowserCommand();
-  const env = await agentBrowserEnv(
-    options.env ?? process.env,
-    { ...options.config, stripCaCert: process.platform !== "linux" && !isCrossPlatformCaCertCommand(args) },
-    { signal, remainingMs },
-  );
+  const effectivePlatform = options.platform ?? process.platform;
+  const { env, extraArgs } = agentBrowserLaunchConfig(options.env ?? process.env, args, {
+    stripCaCert: effectivePlatform !== "linux" && !isCrossPlatformCaCertCommand(args),
+    platform: effectivePlatform,
+  });
   remainingMs();
 
   return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
@@ -473,7 +607,7 @@ export async function runAgentBrowser(args: string[], options: ExecOptions = {})
 
     const child = execFile(
       command,
-      [...prefixArgs, ...args],
+      [...prefixArgs, ...extraArgs, ...args],
       {
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
@@ -557,13 +691,20 @@ interface DoctorReport {
   checks?: DoctorCheck[];
 }
 
-export async function ensureChromeInstalled(options: { autoInstall?: boolean; signal?: AbortSignal } = {}): Promise<void> {
-  const doctor = await runAgentBrowser(["doctor", "--json"], { allowFailure: true, signal: options.signal });
+export async function ensureChromeInstalled(
+  options: { autoInstall?: boolean; signal?: AbortSignal } = {},
+): Promise<void> {
+  const doctor = await runAgentBrowser(["doctor", "--json"], {
+    allowFailure: true,
+    signal: options.signal,
+  });
   let hasChrome = false;
   try {
     const report = JSON.parse(doctor.stdout) as DoctorReport;
     if (Array.isArray(report.checks)) {
-      hasChrome = report.checks.some((check) => check.id === "chrome.installed" && check.status === "pass");
+      hasChrome = report.checks.some(
+        (check) => check.id === "chrome.installed" && check.status === "pass",
+      );
     }
   } catch {
     hasChrome = doctor.code === 0;
@@ -572,10 +713,15 @@ export async function ensureChromeInstalled(options: { autoInstall?: boolean; si
   if (hasChrome) return;
 
   if (options.autoInstall === false) {
-    throw new Error("No local Chrome/Chromium browser found. Run `agent-browser install` or set browser.executablePath.");
+    throw new Error(
+      "No local Chrome/Chromium browser found. Run `agent-browser install` or set browser.executablePath.",
+    );
   }
 
-  await runAgentBrowser(["install"], { signal: options.signal, timeoutMs: INSTALL_COMMAND_TIMEOUT_MS });
+  await runAgentBrowser(["install"], {
+    signal: options.signal,
+    timeoutMs: INSTALL_COMMAND_TIMEOUT_MS,
+  });
 }
 
 export class BrowserSession {
@@ -637,11 +783,17 @@ export class BrowserSession {
   }
 
   async fillRole(role: string, name: string, text: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "fill", "--name", name, text], opts);
+    await runAgentBrowser(
+      [...this.sessionArgs(), "find", "role", role, "fill", "--name", name, text],
+      opts,
+    );
   }
 
   async clickRole(role: string, name: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "find", "role", role, "click", "--name", name], opts);
+    await runAgentBrowser(
+      [...this.sessionArgs(), "find", "role", role, "click", "--name", name],
+      opts,
+    );
   }
 
   async press(key: string, opts?: ExecOptions): Promise<void> {
