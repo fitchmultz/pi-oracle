@@ -310,6 +310,15 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     assert.ok(cjkPayload.responseText.endsWith("... [truncated]"));
     assert.ok(Buffer.byteLength(cjkPayload.responseText, "utf8") <= DEFAULT_MAX_BYTES);
 
+    const asciiReply = "a".repeat(DEFAULT_MAX_BYTES * 2) + " End of ASCII reply.";
+    await writeFile(responsePath, asciiReply);
+    const asciiRead = await readTool.execute("ascii-read", { jobId });
+    verifyOutput("oracle_read", asciiRead);
+    const asciiPayload = asciiRead.structuredContent as { responseText: string; responseTruncated: boolean };
+    assert.ok(asciiPayload.responseTruncated);
+    assert.ok(asciiPayload.responseText.endsWith("... [truncated]"));
+    assert.equal(Buffer.byteLength(asciiPayload.responseText, "utf8"), DEFAULT_MAX_BYTES);
+
     // Cancelling an already-complete job reports not cancellable instead of claiming cancellation.
     const cancelDone = await cancelTool.execute("c6", { jobId: jobId.slice(0, 8) });
     assert.equal((cancelDone.structuredContent as { cancelled?: boolean }).cancelled, false);
