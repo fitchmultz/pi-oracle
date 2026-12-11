@@ -84,7 +84,7 @@ export interface ProcessLockInfo {
   acquiredAt: string;
 }
 
-export const TERMINAL_JOB_STATUSES = new Set<OracleJobStatus>(["complete", "failed", "cancelled"]);
+const TERMINAL_JOB_STATUSES = new Set<OracleJobStatus>(["complete", "failed", "cancelled"]);
 const TERM_ESCALATION_MS = 5_000;
 const LIVENESS_INTERVAL_MS = 15_000;
 
@@ -104,7 +104,7 @@ export function getCancelMarkerPath(jobDir: string): string {
   return join(jobDir, "cancel");
 }
 
-export function getNotifiedMarkerPath(jobDir: string): string {
+function getNotifiedMarkerPath(jobDir: string): string {
   return join(jobDir, "notified");
 }
 
@@ -140,10 +140,8 @@ export function normalizeConversationKey(chatUrl?: string, conversationId?: stri
 }
 
 export function readJobFromDir(jobDir: string): OracleJob | undefined {
-  const jsonPath = getJobJsonPath(jobDir);
-  if (!existsSync(jsonPath)) return undefined;
   try {
-    const parsed = JSON.parse(readFileSync(jsonPath, "utf8")) as Partial<OracleJob>;
+    const parsed = JSON.parse(readFileSync(getJobJsonPath(jobDir), "utf8")) as Partial<OracleJob>;
     if (typeof parsed.id !== "string" || typeof parsed.status !== "string" || typeof parsed.provider !== "string") {
       return undefined;
     }
@@ -179,7 +177,7 @@ export async function claimJobNotification(jobDir: string): Promise<boolean> {
   }
 }
 
-export async function releaseJobNotificationClaim(jobDir: string): Promise<void> {
+async function releaseJobNotificationClaim(jobDir: string): Promise<void> {
   await rm(getNotifiedMarkerPath(jobDir), { force: true }).catch(() => undefined);
 }
 
@@ -252,7 +250,7 @@ async function readProcessStartToken(pid: number, signal?: AbortSignal, legacy =
   }
 }
 
-export function isProcessAlive(pid: number | undefined): boolean {
+function isProcessAlive(pid: number | undefined): boolean {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);

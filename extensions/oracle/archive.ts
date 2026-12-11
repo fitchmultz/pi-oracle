@@ -76,13 +76,13 @@ const ALWAYS_EXCLUDED_FILE_PATTERNS: readonly RegExp[] = [
 
 const ALLOWED_ENV_TEMPLATES = new Set([".env.dist", ".env.example", ".env.sample", ".env.template", ".env.defaults"]);
 
-export interface ArchiveDirectorySummary {
+interface ArchiveDirectorySummary {
   path: string;
   rawBytes: number;
   fileCount: number;
 }
 
-export interface CreateArchiveOptions {
+interface CreateArchiveOptions {
   cwd: string;
   files: readonly string[];
   format: OracleArchiveFormat;
@@ -91,7 +91,7 @@ export interface CreateArchiveOptions {
   signal?: AbortSignal;
 }
 
-export interface CreateArchiveResult {
+interface CreateArchiveResult {
   archivePath: string;
   format: OracleArchiveFormat;
   bytes: number;
