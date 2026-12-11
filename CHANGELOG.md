@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.55 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: upgrade dev dependencies to latest and tighten internal exports (#132) ([f9f2f16](https://github.com/fitchmultz/pi-oracle/commit/f9f2f1684310b2f54ecf05120260f35b59d50519))
+
+### What's Changed
+* chore: upgrade dev dependencies and tighten internal exports by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/132
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.54...v0.7.55
+
 ## 0.7.54 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
