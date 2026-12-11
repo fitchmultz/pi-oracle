@@ -79,7 +79,7 @@ export interface OracleJob {
 
 export interface ProcessLockInfo {
   pid: number;
-  startToken?: string;
+  startToken: string;
   nonce: string;
   acquiredAt: string;
 }
@@ -183,16 +183,24 @@ export async function releaseJobNotificationClaim(jobDir: string): Promise<void>
   await rm(getNotifiedMarkerPath(jobDir), { force: true }).catch(() => undefined);
 }
 
-/**
- * Returns an OS-derived start-time token for `pid` so stale/reused PIDs are never
- * mistaken for an Oracle worker. Uses /proc/<pid>/stat on Linux (no subprocess),
- * `ps -p <pid> -o lstart=` on macOS, and creation time on Windows.
- */
-export async function getProcessStartToken(
-  pid: number,
+type ProcessIdentity =
+  | { status: "missing" }
+  | { status: "verified"; token: string }
+  | { status: "unavailable" };
+
+/** A failed start-time query is not proof that a PID exited. */
+export async function getProcessIdentity(
+  pid: number | undefined,
   signal?: AbortSignal,
-): Promise<string | undefined> {
-  if (!Number.isInteger(pid) || pid <= 0 || signal?.aborted) return undefined;
+  legacy = false,
+): Promise<ProcessIdentity> {
+  if (pid === undefined || !isProcessAlive(pid)) return { status: "missing" };
+  const token = signal?.aborted ? undefined : await readProcessStartToken(pid, signal, legacy);
+  if (token) return { status: "verified", token };
+  return isProcessAlive(pid) ? { status: "unavailable" } : { status: "missing" };
+}
+
+async function readProcessStartToken(pid: number, signal?: AbortSignal, legacy = false): Promise<string | undefined> {
   if (process.platform === "linux") {
     try {
       const statText = await readFile(`/proc/${pid}/stat`, { encoding: "utf8", signal });
@@ -201,7 +209,7 @@ export async function getProcessStartToken(
       const fields = statText.slice(closeParen + 2).trim().split(/\s+/);
       // Field 22 (starttime) is index 19 after the comm field.
       const startTicks = fields[19];
-      return startTicks ? `linux:${startTicks}` : undefined;
+      return startTicks && /^\d+$/.test(startTicks) ? `linux:${startTicks}` : undefined;
     } catch {
       return undefined;
     }
@@ -231,10 +239,6 @@ export async function getProcessStartToken(
     }
   }
 
-  return readPsStartToken(pid, false, signal);
-}
-
-async function readPsStartToken(pid: number, legacy: boolean, signal?: AbortSignal): Promise<string | undefined> {
   try {
     const { stdout } = await promisify(execFile)("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
@@ -255,7 +259,7 @@ export function isProcessAlive(pid: number | undefined): boolean {
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    return code === "EPERM";
+    return code !== "ESRCH";
   }
 }
 
@@ -263,22 +267,17 @@ async function trackedProcessState(
   pid: number | undefined,
   expectedStartToken: string | undefined,
 ): Promise<"alive" | "dead" | "unknown"> {
-  if (pid === undefined || !isProcessAlive(pid)) return "dead";
   const token = typeof expectedStartToken === "string" && expectedStartToken.length > 0
     ? expectedStartToken
     : undefined;
-  if (process.platform !== "linux" && process.platform !== "win32" && token?.startsWith("ps:")) {
-    // Old tokens did not record a timezone or locale. A mismatch is inconclusive:
-    // keep the job and lock while the PID is live, but do not signal it.
-    return await readPsStartToken(pid, true) === token ? "alive" : "unknown";
-  }
-  const actual = token ? await getProcessStartToken(pid) : undefined;
-  if (!actual || !token) {
-    // Windows can deny creation-time queries for a live process. Keep its job and lock,
-    // but never send it a signal without verifying its identity.
-    return process.platform === "win32" ? "unknown" : "dead";
-  }
-  return actual === token ? "alive" : "dead";
+  if (!token) return isProcessAlive(pid) ? "unknown" : "dead";
+  // Legacy ps tokens depend on the caller's timezone and locale, so mismatches
+  // cannot prove that the PID was reused.
+  const legacy = process.platform !== "linux" && process.platform !== "win32" && token.startsWith("ps:");
+  const actual = await getProcessIdentity(pid, undefined, legacy);
+  if (actual.status === "missing") return "dead";
+  if (actual.status === "unavailable") return "unknown";
+  return actual.token === token ? "alive" : legacy ? "unknown" : "dead";
 }
 
 /** Only a verified match may receive a signal. */
@@ -288,13 +287,6 @@ export async function isTrackedProcessAlive(pid: number | undefined, expectedSta
 
 export async function acquireExclusiveProcessLock(lockPath: string): Promise<ProcessLockInfo | undefined> {
   await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const info: ProcessLockInfo = {
-    pid: process.pid,
-    startToken: await getProcessStartToken(process.pid),
-    nonce: randomUUID(),
-    acquiredAt: new Date().toISOString(),
-  };
-
   const readLock = (path: string): Partial<ProcessLockInfo> | undefined => {
     try {
       return (JSON.parse(readFileSync(path, "utf8")) as Partial<ProcessLockInfo> | null) ?? {};
@@ -303,6 +295,17 @@ export async function acquireExclusiveProcessLock(lockPath: string): Promise<Pro
     }
   };
 
+  const owner = readLock(lockPath);
+  if (owner && await trackedProcessState(owner.pid, owner.startToken) !== "dead") return undefined;
+
+  const self = await getProcessIdentity(process.pid);
+  if (self.status !== "verified") throw new Error("Could not establish Oracle lock owner process identity.");
+  const info: ProcessLockInfo = {
+    pid: process.pid,
+    startToken: self.token,
+    nonce: randomUUID(),
+    acquiredAt: new Date().toISOString(),
+  };
   const tempPath = `${lockPath}.tmp-${process.pid}-${info.nonce.slice(0, 8)}`;
   const reclaimPath = `${lockPath}.reclaim`;
   await writeFile(tempPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
@@ -510,7 +513,7 @@ export async function spawnDetachedWorker(
   workerScriptPath: string,
   jobDir: string,
   options: { agentDir?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
-): Promise<{ pid: number; startToken?: string; nonce: string }> {
+): Promise<{ pid: number; startToken: string; nonce: string }> {
   options.signal?.throwIfAborted();
   const nonce = randomUUID();
   const child = spawn(process.execPath, [workerScriptPath, jobDir, "--wait-for-launch"], {
@@ -529,19 +532,19 @@ export async function spawnDetachedWorker(
     const pid = child.pid;
     if (!pid) throw new Error(`Failed to spawn detached Oracle worker for ${jobDir}`);
 
-    let startToken = await getProcessStartToken(pid, options.signal);
+    let identity = await getProcessIdentity(pid, options.signal);
     if (process.platform === "win32") {
-      for (let retry = 0; !startToken && retry < 2; retry += 1) {
+      for (let retry = 0; identity.status === "unavailable" && retry < 2; retry += 1) {
         options.signal?.throwIfAborted();
         await sleep(150, undefined, { signal: options.signal });
-        startToken = await getProcessStartToken(pid, options.signal);
-      }
-      options.signal?.throwIfAborted();
-      if (!startToken) {
-        throw new Error("Could not establish Windows worker process identity.");
+        identity = await getProcessIdentity(pid, options.signal);
       }
     }
     options.signal?.throwIfAborted();
+    if (identity.status !== "verified") {
+      throw new Error("Could not establish Oracle worker process identity.");
+    }
+    const startToken = identity.token;
     const current = readJobFromDir(jobDir);
     if (current?.status === "queued" && !current.workerPid) {
       await writeJsonAtomic(getJobJsonPath(jobDir), {
@@ -819,12 +822,22 @@ export class JobWatcher {
   }
 
   async checkJob(jobId: string): Promise<boolean> {
-    const job = readJob(jobId, this.options.agentDir);
+    if (this.disposed) return true;
+    const jobDir = getJobDir(jobId, this.options.agentDir);
+    const job = readJobFromDir(jobDir);
     if (!job) {
+      // A transient read/parse failure is not confirmation that the job disappeared.
+      try {
+        await lstat(getJobJsonPath(jobDir));
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
       this.untrack(jobId);
       return true;
     }
     const current = await reconcileDeadWorker(job, this.options.agentDir);
+    if (this.disposed) return true;
     if (!isTerminalStatus(current.status)) return false;
 
     if (!await this.deliverIfUnnotified(current)) return false;
@@ -833,18 +846,19 @@ export class JobWatcher {
   }
 
   private async watchJobDir(jobId: string, jobDir: string, controller: AbortController): Promise<void> {
+    const listener = new AbortController();
     try {
-      if (controller.signal.aborted || !existsSync(jobDir)) {
-        this.untrack(jobId);
-        return;
-      }
-
-      // Attach watcher before initial check so a terminal write landing during setup cannot be missed.
-      const watcher = watch(jobDir, { signal: controller.signal, persistent: false });
+      const signal = AbortSignal.any([controller.signal, listener.signal]);
+      const watcher = watch(jobDir, { signal, persistent: false });
+      // The iterator is lazy: next() attaches the watcher and buffers the first event
+      // while the initial state check is in flight.
+      const first = watcher.next();
+      void first.catch(() => undefined); // It may reject before the initial check completes.
       if (await this.checkJob(jobId)) return;
 
-      for await (const event of watcher) {
-        if (controller.signal.aborted) break;
+      for (let result = await first; !result.done; result = await watcher.next()) {
+        if (signal.aborted) break;
+        const event = result.value;
         if (event.filename && event.filename !== "job.json") continue;
         if (await this.checkJob(jobId)) break;
       }
@@ -853,7 +867,8 @@ export class JobWatcher {
         this.options.onError?.(error);
       }
     } finally {
-      this.untrack(jobId);
+      // If native watching failed, leave the job tracked for the liveness sweep.
+      listener.abort();
     }
   }
 

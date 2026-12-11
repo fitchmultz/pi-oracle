@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createServer } from "node:net";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
@@ -151,6 +153,12 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.equal(parseEvalOutput("undefined"), undefined);
 });
 
+test("the README documents the package's supported Node engine range", async () => {
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  assert.equal(/^-\s+Node\.js `([^`]+)`$/m.exec(readme)?.[1], pkg.engines.node);
+});
+
 test("Windows env scrubbing ignores case and preserves the trusted config path", () => {
   const env = {
     agent_browser_json: "1",
@@ -175,12 +183,27 @@ test("Windows env scrubbing ignores case and preserves the trusted config path",
 test("agent-browser sees equivalent Windows settings from clean and mixed trusted config", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "obr-"));
   const calls: Array<Record<string, unknown>> = [];
+  const spawn = t.mock.method(childProcess, "execFile");
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const launches = () => spawn.mock.calls.flatMap(({ arguments: [, argv, options] }) =>
+    Array.isArray(argv) && argv.includes("open")
+      ? [{ argv, config: options?.env?.AGENT_BROWSER_CONFIG }]
+      : []);
   // The real CLI parses both configurations and sends its effective settings to this
   // local daemon fixture. No Chrome or network navigation is needed.
   const daemon = createServer((socket) => {
     createInterface({ input: socket }).once("line", (line) => {
       const { id, ...command } = JSON.parse(line);
       calls.push(command);
+      const config = launches().at(-1)?.config;
+      if (config && config !== configPath && process.platform !== "win32") {
+        assert.equal(statSync(config).mode & 0o777, 0o600);
+        assert.equal(statSync(dirname(config)).mode & 0o777, 0o700);
+      }
       socket.end(JSON.stringify({ id, success: true, data: { title: "Fixture", url: command.url } }) + "\n");
     });
   });
@@ -202,11 +225,15 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   const dataDir = join(root, "oracle-data");
   await mkdir(dataDir);
   const configPath = join(root, "config.json");
-  const headers = { Authorization: "Bearer fixture" };
+  const headers = { Authorization: "Bearer fixture", Cookie: "session=fixture-secret" };
+  const extensions = ["C:\\a,b\\extension", "C:\\c,d\\extension"];
+  const initScripts = ["C:\\a,b\\init.js", "C:\\c,d\\init.js"];
   const trusted = {
     proxy: "http://proxy.example:8080",
     executablePath: "C:\\Program Files\\Chrome\\chrome.exe",
     headers: JSON.stringify(headers),
+    extensions,
+    initScripts,
     capture: ["flow"],
     idleTimeout: "30m",
     ignoreHttpsErrors: true,
@@ -241,7 +268,7 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   assert.equal(withValidTimeout.AGENT_BROWSER_IDLE_TIMEOUT_MS, "\u00852s");
   const mixed = await runAgentBrowser(args, options);
 
-  // Oracle also accepts an object when projecting a mixed file into CLI arguments.
+  // Oracle also accepts an object when projecting headers from a mixed config.
   await writeFile(configPath, JSON.stringify({ ...trusted, headers, json: true }));
   await runAgentBrowser(args, options);
 
@@ -256,7 +283,20 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   assert.equal(settings["executable-path"], trusted.executablePath);
   assert.equal(settings["idle-timeout"], "1800000");
   assert.equal(settings["ignore-https-errors"], true);
+  assert.deepEqual(settings.extensions, extensions);
+  assert.deepEqual(settings["init-scripts"], initScripts);
   assert.deepEqual(calls, [expected, expected, expected]);
+  const [cleanLaunch, ...projectedLaunches] = launches();
+  assert.equal(cleanLaunch?.config, configPath);
+  assert.equal(projectedLaunches.length, 2);
+  for (const { argv, config } of projectedLaunches) {
+    assert.ok(!argv.includes("--headers"));
+    assert.ok(argv.every((arg) => Object.values(headers).every((secret) => !arg.includes(secret))));
+    assert.deepEqual(argv.filter((_, i) => argv[i - 1] === "--extension"), extensions);
+    assert.deepEqual(argv.filter((_, i) => argv[i - 1] === "--init-script"), initScripts);
+    assert.ok(config && config !== configPath);
+    await assert.rejects(readFile(config), { code: "ENOENT" });
+  }
   assert.deepEqual(await readdir(dataDir), []);
 });
 
