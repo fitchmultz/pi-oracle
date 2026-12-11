@@ -29,7 +29,7 @@ import {
   createJobRecord,
   getCancelMarkerPath,
   getJobJsonPath,
-  getProcessStartToken,
+  getProcessIdentity,
   getWorkerLockPath,
   isJobWorkerAlive,
   isTrackedProcessAlive,
@@ -49,8 +49,24 @@ import type { ProviderDriver } from "../extensions/oracle/providers/types.ts";
 
 const WORKER_SCRIPT = fileURLToPath(new URL("../extensions/oracle/worker.ts", import.meta.url));
 
-function mockWindowsStartToken(t: TestContext, lookup: (options: { timeout: number; signal?: AbortSignal }) => Promise<string>) {
-  t.mock.property(process, "platform", "win32");
+async function getProcessStartToken(pid: number): Promise<string> {
+  const identity = await getProcessIdentity(pid);
+  assert.equal(identity.status, "verified");
+  return identity.token;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function mockStartTokenQuery(
+  t: TestContext,
+  platform: "darwin" | "win32",
+  lookup: (options: { timeout: number; signal?: AbortSignal }) => Promise<string>,
+) {
+  t.mock.property(process, "platform", platform);
   const query = t.mock.fn(async (_file: string, _args: string[], options: { timeout: number; signal?: AbortSignal }) => ({
     stdout: await lookup(options),
     stderr: "",
@@ -456,28 +472,141 @@ test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles err
   assert.equal(scrubbed.SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD, undefined);
 });
 
-test("malformed non-string startToken on a live PID reclaims stale locks instead of throwing", async (t) => {
-  t.mock.property(process, "platform", "darwin");
-  const query = t.mock.fn(async () => ({ stdout: "Thu Dec 10 20:00:00 2026\n", stderr: "" }));
-  t.mock.property(childProcess as { execFile: unknown }, "execFile", Object.assign(
-    () => { throw new Error("Expected promisified execFile"); },
-    { [promisify.custom]: query },
-  ));
+test("JobWatcher catches atomic completion during the initial non-terminal state check", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-watcher-arm-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "watch arming", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+  });
+  const delivered = deferred<OracleJob>();
+  const watcher = new JobWatcher({ agentDir: root, onJobTerminal: delivered.resolve });
+  t.after(() => watcher.dispose());
+  const initialRead = deferred<void>();
+  const completionWritten = deferred<void>();
+  const checkJob = watcher.checkJob.bind(watcher);
+  t.mock.method(watcher, "checkJob", async (id: string) => {
+    const terminal = await checkJob(id);
+    initialRead.resolve();
+    await completionWritten.promise;
+    return terminal;
+  }, { times: 1 });
+
+  watcher.track(job.id);
+  await initialRead.promise;
+  await writeJsonAtomic(getJobJsonPath(jobDir), { ...job, status: "complete", phase: "complete" });
+  completionWritten.resolve();
+  await Promise.race([
+    delivered.promise.then((current) => assert.equal(current.id, job.id)),
+    sleep(1_000, undefined, { ref: false }).then(() => assert.fail("completion missed by native watcher")),
+  ]);
+  await setImmediate();
+  assert.equal(watcher.activeCount, 0);
+});
+
+test("JobWatcher keeps polling after EMFILE and delivers later completion", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-watcher-emfile-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "watch fallback", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+  });
+  const failure = Object.assign(new Error("too many open files"), { code: "EMFILE" });
+  t.mock.method(fs, "watch", async function* () { throw failure; });
   syncBuiltinESMExports();
   t.after(() => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
   });
+  const failed = deferred<unknown>();
+  const delivered = deferred<OracleJob>();
+  const watcher = new JobWatcher({
+    agentDir: root, livenessIntervalMs: 20, onError: failed.resolve, onJobTerminal: delivered.resolve,
+  });
+  t.after(() => watcher.dispose());
 
-  const root = await mkdtemp(join(tmpdir(), "oracle-malformed-token-"));
+  watcher.track(job.id);
+  assert.equal(await failed.promise, failure);
+  assert.equal(watcher.activeCount, 1);
+  await writeJsonAtomic(getJobJsonPath(jobDir), { ...job, status: "complete", phase: "complete" });
+  await Promise.race([
+    delivered.promise.then((current) => assert.equal(current.id, job.id)),
+    sleep(1_000).then(() => assert.fail("completion missed by fallback sweep")),
+  ]);
+  await setImmediate();
+  assert.equal(watcher.activeCount, 0);
+});
+
+test("JobWatcher isolates per-job read errors in the fallback sweep so other jobs still deliver", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-watcher-sweep-isolate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { job: blockedJob, jobDir: blockedDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "unreadable job", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+  });
+  const { job: healthyJob, jobDir: healthyDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "healthy job", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+  });
+  const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  const originalLstat = fs.lstat;
+  t.mock.method(fs, "watch", async function* () {
+    throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+  });
+  t.mock.method(fs, "lstat", async (target: Parameters<typeof fs.lstat>[0], ...rest: unknown[]) => {
+    if (String(target) === getJobJsonPath(blockedDir)) throw eacces;
+    return Reflect.apply(originalLstat, fs, [target, ...rest]);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  await writeFile(getJobJsonPath(blockedDir), "{", "utf8");
+  const errors: unknown[] = [];
+  const delivered = deferred<OracleJob>();
+  const watcher = new JobWatcher({
+    agentDir: root,
+    livenessIntervalMs: 20,
+    onError: (err) => errors.push(err),
+    onJobTerminal: delivered.resolve,
+  });
+  t.after(() => watcher.dispose());
+
+  watcher.track(blockedJob.id);
+  watcher.track(healthyJob.id);
+  await writeJsonAtomic(getJobJsonPath(healthyDir), { ...healthyJob, status: "complete", phase: "complete" });
+  await Promise.race([
+    delivered.promise.then((current) => assert.equal(current.id, healthyJob.id)),
+    sleep(1_000).then(() => assert.fail("healthy job completion blocked by unreadable sibling job")),
+  ]);
+  assert.ok(errors.includes(eacces), "per-job EACCES error was reported to onError");
+  assert.equal(watcher.activeCount, 1, "unreadable job stays tracked while healthy job was delivered");
+});
+
+test("a live POSIX lock stays exclusive when its identity is unavailable", async (t) => {
+  let available = true;
+  mockStartTokenQuery(t, "darwin", async () => {
+    if (!available) throw Object.assign(new Error("ps unavailable"), { code: "ENOENT" });
+    return "Thu Dec 10 20:00:00 2026\n";
+  });
+
+  const root = await mkdtemp(join(tmpdir(), "oracle-live-posix-lock-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const lockPath = join(root, "worker.lock");
-  await writeFile(lockPath, JSON.stringify({ pid: process.pid, startToken: 12345, nonce: "corrupt" }));
   const acquired = await acquireExclusiveProcessLock(lockPath);
   assert.ok(acquired);
-  assert.equal(acquired.pid, process.pid);
   assert.equal(acquired.startToken, "ps-utc:Thu Dec 10 20:00:00 2026");
-  assert.notEqual(acquired.nonce, "corrupt");
+  available = false;
+  assert.deepEqual(await getProcessIdentity(process.pid), { status: "unavailable" });
+  assert.equal(await isTrackedProcessAlive(process.pid, acquired.startToken), false);
+  assert.equal(await acquireExclusiveProcessLock(lockPath), undefined);
+  assert.deepEqual(JSON.parse(await readFile(lockPath, "utf8")), acquired);
+  const newLock = join(root, "new.lock");
+  await assert.rejects(acquireExclusiveProcessLock(newLock), /lock owner process identity/);
+  assert.equal(existsSync(newLock), false);
+
+  available = true;
+  const malformed = { ...acquired, startToken: 12345 };
+  await writeFile(lockPath, JSON.stringify(malformed));
+  assert.equal(await acquireExclusiveProcessLock(lockPath), undefined);
+  assert.deepEqual(JSON.parse(await readFile(lockPath, "utf8")), malformed);
 });
 
 test("Windows keeps jobs and locks for live PIDs whose creation time is unavailable", async (t) => {
@@ -490,7 +619,7 @@ test("Windows keeps jobs and locks for live PIDs whose creation time is unavaila
     await rm(root, { recursive: true, force: true });
   });
   let creationTime: string | undefined = "639000000000000001";
-  const query = mockWindowsStartToken(t, async () => {
+  const query = mockStartTokenQuery(t, "win32", async () => {
     await setImmediate();
     if (creationTime === undefined) throw new Error("creation-time query failed");
     return `${creationTime}\r\n`;
@@ -531,14 +660,18 @@ test("Windows keeps jobs and locks for live PIDs whose creation time is unavaila
   }
 });
 
-for (const recover of [true, false]) {
+for (const { platform, recover, queries } of [
+  { platform: "win32", recover: true, queries: 2 },
+  { platform: "win32", recover: false, queries: 3 },
+  { platform: "darwin", recover: false, queries: 1 },
+] as const) {
   test(recover
     ? "Windows worker launch retries identity and publishes it before starting the child"
-    : "Windows worker launch kills the waiting child without publishing an unverified PID", async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "oracle-win-launch-"));
+    : `${platform} worker launch kills the waiting child without publishing an unverified PID`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "oracle-worker-launch-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     const { job, jobDir } = await createJobRecord({
-      provider: "chatgpt", cwd: root, prompt: "Windows launch", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+      provider: "chatgpt", cwd: root, prompt: "Worker launch", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
     });
     const worker = join(root, "worker.mjs");
     const started = join(jobDir, "started");
@@ -556,7 +689,7 @@ for (const recover of [true, false]) {
 
     const pidsDuringLookup: (number | undefined)[] = [];
     const ticks = "639000000000000001";
-    mockWindowsStartToken(t, async () => {
+    mockStartTokenQuery(t, platform, async () => {
       pidsDuringLookup.push(readJob(job.id, root)?.workerPid);
       if (pidsDuringLookup.length === 1 || !recover) throw new Error("creation-time query failed");
       return `${ticks}\r\n`;
@@ -576,20 +709,19 @@ for (const recover of [true, false]) {
     if (recover) {
       const launched = await launching;
       child?.ref();
-      assert.deepEqual(pidsDuringLookup, [undefined, undefined]);
       assert.equal(launched.startToken, `win32:${ticks}`);
       assert.deepEqual(await exited, [0, null]);
       const published = JSON.parse(await readFile(started, "utf8")) as OracleJob;
       assert.equal(published.workerPid, launched.pid);
       assert.equal(published.workerStartToken, launched.startToken);
     } else {
-      await assert.rejects(launching, /Could not establish Windows worker process identity/);
+      await assert.rejects(launching, /Could not establish Oracle worker process identity/);
       child?.ref();
-      assert.deepEqual(pidsDuringLookup, [undefined, undefined, undefined]);
       assert.deepEqual(await exited, [null, "SIGTERM"]);
       assert.equal(existsSync(started), false);
       assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
     }
+    assert.deepEqual(pidsDuringLookup, Array(queries).fill(undefined));
     assert.equal(child?.connected, false);
   });
 }
@@ -615,7 +747,7 @@ test("Windows worker launch aborts without releasing the waiting child when subm
   const controller = new AbortController();
   let resolveLookup!: (value: string) => void;
   const lookupStarted = new Promise<void>((resolve) => {
-    mockWindowsStartToken(t, async ({ signal }) => {
+    mockStartTokenQuery(t, "win32", async ({ signal }) => {
       assert.equal(signal, controller.signal);
       resolve();
       return await new Promise<string>((done) => { resolveLookup = done; });
@@ -728,7 +860,7 @@ test("Windows cancelJob gives the worker time to exit and only escalates after r
       const fixturePid = 987_654;
       const ticks = "639000000000000002";
       const events: string[] = [];
-      const query = mockWindowsStartToken(t, async () => {
+      const query = mockStartTokenQuery(t, "win32", async () => {
         if (scenario === "reused PID" && events.includes("identity")) return "639000000000000003\n";
         events.push("identity");
         return `${ticks}\r\n`;

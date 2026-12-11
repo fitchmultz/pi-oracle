@@ -6,15 +6,17 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expandHomePath } from "./config.ts";
 
 const require = createRequire(import.meta.url);
@@ -106,6 +108,9 @@ const GLOBAL_FLAGS_WITH_VALUE = new Set([
   "--cdp",
   "--provider",
   "--headers",
+  "--cdp-headers",
+  "--extension",
+  "--init-script",
   "--input-mode",
   "-p",
 ]);
@@ -173,11 +178,18 @@ const WINDOWS_TRUSTED_CONFIG_TRUE_ENV = {
 };
 
 const WINDOWS_TRUSTED_CONFIG_LIST_ENV = {
-  extensions: "AGENT_BROWSER_EXTENSIONS",
   enable: "AGENT_BROWSER_ENABLE",
-  initScripts: "AGENT_BROWSER_INIT_SCRIPTS",
   capture: "AGENT_BROWSER_CAPTURE",
 };
+
+const WINDOWS_TRUSTED_CONFIG_PATH_FLAGS = [
+  ["extensions", "AGENT_BROWSER_EXTENSIONS", "--extension"],
+  ["initScripts", "AGENT_BROWSER_INIT_SCRIPTS", "--init-script"],
+] as const;
+
+function hasAgentBrowserEnvList(value: string | undefined): boolean {
+  return value?.split(",").some((item) => /\P{White_Space}/u.test(item)) ?? false;
+}
 
 interface InspectedTrustedConfig {
   candidatePath: string;
@@ -248,8 +260,8 @@ function applyTrustedConfigToEnv(
   for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_LIST_ENV)) {
     const value = filtered[key];
     const existing = env[envKey];
-    // Unlike capture, extensions, enable, and initScripts fall back to config for an empty env list.
-    if (existing !== undefined && (key === "capture" || existing.split(",").some((item) => item.trim()))) {
+    // Unlike capture, enable falls back to config for an empty env list.
+    if ((key === "capture" && existing !== undefined) || hasAgentBrowserEnvList(existing)) {
       continue;
     }
     if (Array.isArray(value) && value.every((item) => typeof item === "string")) env[envKey] = value.join(",");
@@ -381,24 +393,75 @@ function hasCliFlag(args: readonly string[], flag: string): boolean {
   return false;
 }
 
-function projectWindowsCliConfigArgs(
-  args: readonly string[],
+function projectWindowsPathArgs(
+  env: NodeJS.ProcessEnv,
   filtered: Readonly<Record<string, unknown>>,
 ): string[] {
-  const headers = filtered.headers;
-  if (hasCliFlag(args, "--headers")) return [];
-  if (typeof headers === "string") return ["--headers", headers];
-  if (headers && typeof headers === "object" && !Array.isArray(headers)) {
-    return ["--headers", JSON.stringify(headers)];
+  const args: string[] = [];
+  for (const [key, envKey, flag] of WINDOWS_TRUSTED_CONFIG_PATH_FLAGS) {
+    if (hasAgentBrowserEnvList(env[envKey])) continue;
+    const paths = filtered[key];
+    if (Array.isArray(paths) && paths.every((path) => typeof path === "string")) {
+      for (const path of paths) args.push(flag, path);
+    }
   }
-  return [];
+  return args;
 }
 
-export function agentBrowserLaunchConfig(
+function projectWindowsHeaders(args: readonly string[], headers: unknown): string | undefined {
+  if (hasCliFlag(args, "--headers")) return undefined;
+  if (typeof headers === "string") return headers;
+  if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+    return JSON.stringify(headers);
+  }
+  return undefined;
+}
+
+async function createPrivateHeaderConfig(headers: string): Promise<{ path: string; dispose: () => void }> {
+  // In v0.45.0 origin headers are config/CLI-only (AGENT_BROWSER_CDP_HEADERS is unrelated).
+  // Windows ignores POSIX modes; create an owner-only inheritable DACL before writing any secret.
+  const dir = process.platform === "win32"
+    ? join(tmpdir(), `oracle-headers-${randomUUID()}`)
+    : mkdtempSync(join(tmpdir(), "oracle-headers-"));
+  const dispose = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    if (process.platform === "win32") {
+      const systemRoot =
+        process.env.SystemRoot && /^[A-Za-z]:[\\/]/u.test(process.env.SystemRoot)
+          ? process.env.SystemRoot
+          : "C:\\Windows";
+      const powershell = win32.join(
+        systemRoot,
+        "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+      );
+      await promisify(execFile)(powershell, ["-NoProfile", "-NonInteractive", "-Command", `
+        $ErrorActionPreference = 'Stop'
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        [void][IO.Directory]::CreateDirectory($env:PI_ORACLE_HEADER_CONFIG_DIR, $acl)
+      `], {
+        env: { ...process.env, PI_ORACLE_HEADER_CONFIG_DIR: dir },
+        windowsHide: true,
+        timeout: 3_000,
+      });
+    }
+    const path = join(dir, "config.json");
+    writeFileSync(path, JSON.stringify({ headers }), { mode: 0o600, flag: "wx" });
+    return { path, dispose };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
+function agentBrowserLaunchConfig(
   baseEnv: NodeJS.ProcessEnv,
   args: readonly string[],
   options: BrowserConfigOptions = {},
-): { env: NodeJS.ProcessEnv; extraArgs: string[] } {
+): { env: NodeJS.ProcessEnv; extraArgs: string[]; headers?: string } {
   const stripCaCert = options.stripCaCert ?? false;
   const platform = options.platform ?? process.platform;
   const env = scrubBrowserSubprocessEnv(baseEnv, platform);
@@ -412,15 +475,19 @@ export function agentBrowserLaunchConfig(
   }
   if (platform === "win32") {
     // Node on Windows does not enforce or verify 0700/0600 DACLs via fs modes, so never write a
-    // sanitized config copy to disk on Windows. Reuse the user's file in place when no keys were
-    // scrubbed; otherwise pin bundled defaults and forward trusted settings in memory via env and CLI flags.
+    // persistent sanitized config copy to disk. Forward mixed configs via env, repeatable
+    // path flags, and (only for origin headers) a private per-invocation file.
     if (!inspected.removedKeys) {
       env.AGENT_BROWSER_CONFIG = inspected.candidatePath;
       return { env, extraArgs: [] };
     }
     applyTrustedConfigToEnv(env, inspected.filtered);
     env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
-    return { env, extraArgs: projectWindowsCliConfigArgs(args, inspected.filtered) };
+    return {
+      env,
+      extraArgs: projectWindowsPathArgs(env, inspected.filtered),
+      headers: projectWindowsHeaders(args, inspected.filtered.headers),
+    };
   }
   env.AGENT_BROWSER_CONFIG = resolvePosixTrustedConfigPath(baseEnv, inspected);
   return { env, extraArgs: [] };
@@ -582,13 +649,15 @@ export async function runAgentBrowser(
   remainingMs();
   const { command, prefixArgs } = resolveAgentBrowserCommand();
   const effectivePlatform = options.platform ?? process.platform;
-  const { env, extraArgs } = agentBrowserLaunchConfig(options.env ?? process.env, args, {
+  const { env, extraArgs, headers } = agentBrowserLaunchConfig(options.env ?? process.env, args, {
     stripCaCert: effectivePlatform !== "linux" && !isCrossPlatformCaCertCommand(args),
     platform: effectivePlatform,
   });
-  remainingMs();
+  const headerConfig = headers === undefined ? undefined : await createPrivateHeaderConfig(headers);
+  if (headerConfig) env.AGENT_BROWSER_CONFIG = headerConfig.path;
 
   return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
+    remainingMs();
     let settled = false;
     let killEscalation: NodeJS.Timeout | undefined;
 
@@ -652,7 +721,7 @@ export async function runAgentBrowser(
       if (killEscalation) clearTimeout(killEscalation);
       signal.removeEventListener("abort", terminateChild);
     };
-  });
+  }).finally(() => headerConfig?.dispose());
 }
 
 export function parseEvalOutput<T = unknown>(rawStdout: string): T {

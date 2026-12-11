@@ -13,7 +13,7 @@ ChatGPT and Grok web-oracle extension for [Pi](https://github.com/earendil-works
 
 ## Requirements
 
-- Node.js `>=24.22.3`
+- Node.js `>=24.22.3 <25 || >=26.13.1`
 - Pi 1.9.0 or later (official Pi via `@earendil-works/pi-coding-agent`, or Fitch Pi via `fitchmultz/pi`)
 
 Apple Silicon macOS and Linux are actively tested. Windows (`win32`) is supported on a best-effort basis and is not tested in CI. Please file an issue or open a PR if you hit a Windows bug.

@@ -9,7 +9,6 @@ import { getOracleJobsDir, getOracleStatePath, getProviderSpec } from "./config.
 import {
   acquireExclusiveProcessLock,
   getJobJsonPath,
-  getProcessStartToken,
   getWorkerLockPath,
   isJobCancelRequested,
   isJobWorkerAlive,
@@ -147,16 +146,12 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   }
 
   const launchNonce = process.env.PI_ORACLE_WORKER_NONCE?.trim();
-  const launchedStartToken = launchNonce && latestBeforeClaim.workerNonce === launchNonce && latestBeforeClaim.workerPid === process.pid
-    ? latestBeforeClaim.workerStartToken
-    : undefined;
-  const startToken = lock.startToken ?? launchedStartToken ?? await getProcessStartToken(process.pid);
   const nonce = launchNonce || lock.nonce;
 
   let job: OracleJob = {
     ...latestBeforeClaim,
     workerPid: process.pid,
-    workerStartToken: startToken,
+    workerStartToken: lock.startToken,
     workerNonce: nonce,
     updatedAt: new Date().toISOString(),
   };
@@ -218,7 +213,7 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   try {
     await persist({
       workerPid: process.pid,
-      workerStartToken: startToken,
+      workerStartToken: lock.startToken,
       workerNonce: nonce,
     });
     await log(`Worker started (pid=${process.pid}, provider=${job.provider}, job=${job.id})`);
