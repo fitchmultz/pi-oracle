@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.7.54 - 2026-12-11
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Watch cancel marker via fs.promises.watch and drop dead win32 EACCES check (#129) ([27ee159](https://github.com/fitchmultz/pi-oracle/commit/27ee15900893a29777d2b30b9ea33b89dc515cc9))
+
+### What's Changed
+* Watch cancel marker via fs.promises.watch and drop dead win32 EACCES check by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/129
+* chore: upgrade Pi devDependencies to 1.9.1 by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/130
+* fix: preserve unverified live locks, race-free job watcher with EMFILE fallback, and private Windows header config by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/131
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.53...v0.7.54
+
 ## 0.7.53 - 2026-12-10
 
 <!-- npm-release:unreleased:start -->
