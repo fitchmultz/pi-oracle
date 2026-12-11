@@ -535,6 +535,51 @@ test("JobWatcher keeps polling after EMFILE and delivers later completion", asyn
   assert.equal(watcher.activeCount, 0);
 });
 
+test("JobWatcher isolates per-job read errors in the fallback sweep so other jobs still deliver", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-watcher-sweep-isolate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { job: blockedJob, jobDir: blockedDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "unreadable job", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+  });
+  const { job: healthyJob, jobDir: healthyDir } = await createJobRecord({
+    provider: "chatgpt", cwd: root, prompt: "healthy job", config: DEFAULT_ORACLE_CONFIG, agentDir: root,
+  });
+  const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  const originalLstat = fs.lstat;
+  t.mock.method(fs, "watch", async function* () {
+    throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+  });
+  t.mock.method(fs, "lstat", async (target: Parameters<typeof fs.lstat>[0], ...rest: unknown[]) => {
+    if (String(target) === getJobJsonPath(blockedDir)) throw eacces;
+    return Reflect.apply(originalLstat, fs, [target, ...rest]);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  await writeFile(getJobJsonPath(blockedDir), "{", "utf8");
+  const errors: unknown[] = [];
+  const delivered = deferred<OracleJob>();
+  const watcher = new JobWatcher({
+    agentDir: root,
+    livenessIntervalMs: 20,
+    onError: (err) => errors.push(err),
+    onJobTerminal: delivered.resolve,
+  });
+  t.after(() => watcher.dispose());
+
+  watcher.track(blockedJob.id);
+  watcher.track(healthyJob.id);
+  await writeJsonAtomic(getJobJsonPath(healthyDir), { ...healthyJob, status: "complete", phase: "complete" });
+  await Promise.race([
+    delivered.promise.then((current) => assert.equal(current.id, healthyJob.id)),
+    sleep(1_000).then(() => assert.fail("healthy job completion blocked by unreadable sibling job")),
+  ]);
+  assert.ok(errors.includes(eacces), "per-job EACCES error was reported to onError");
+  assert.equal(watcher.activeCount, 1, "unreadable job stays tracked while healthy job was delivered");
+});
+
 test("a live POSIX lock stays exclusive when its identity is unavailable", async (t) => {
   let available = true;
   mockStartTokenQuery(t, "darwin", async () => {

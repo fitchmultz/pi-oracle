@@ -922,10 +922,12 @@ export class JobWatcher {
     try {
       for (const jobId of Array.from(this.watchers.keys())) {
         if (this.disposed) break;
-        await this.checkJob(jobId);
+        try {
+          await this.checkJob(jobId);
+        } catch (error) {
+          this.options.onError?.(error);
+        }
       }
-    } catch (error) {
-      this.options.onError?.(error);
     } finally {
       this.livenessRunning = false;
     }
