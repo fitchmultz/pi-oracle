@@ -60,6 +60,8 @@ pi install npm:pi-oracle
 
 Agent tools: `oracle_preflight`, `oracle_submit`, `oracle_status`, `oracle_read`, and `oracle_cancel`. All five return structured results in codemode. For long replies, `oracle_read` returns a preview and `responsePath` points to the full answer.
 
+If a job ID prefix matches multiple jobs, the tools return `ambiguous_job_id` and `candidateJobIds` so you can retry with a full job ID.
+
 ## Configuration
 
 Optional global config at `~/.pi/agent/oracle.json`. Trusted projects may override safe defaults in `.pi/oracle.json` (privileged browser paths and auth settings are global-only):

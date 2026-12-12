@@ -39,6 +39,7 @@ import {
   reconcileDeadWorker,
   resolveJobByIdOrPrefix,
   spawnDetachedWorker,
+  type JobLookupError,
   type OracleJob,
 } from "./jobs.ts";
 
@@ -120,6 +121,15 @@ function toJsonObject(input: Record<string, unknown>): JsonObject {
 
 function getConfig(ctx: ExtensionContext): OracleConfig {
   return loadOracleConfig(ctx.cwd, { projectTrusted: ctx.isProjectTrusted() });
+}
+
+function jobLookupFailure(error: JobLookupError) {
+  return {
+    content: [{ type: "text" as const, text: error.message }],
+    details: error,
+    structuredContent: error,
+    isError: true,
+  };
 }
 
 function formatBytes(bytes: number): string {
@@ -374,12 +384,15 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       }
 
       if (params.followUpJobId) {
-        followUpJob = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
-        if (!followUpJob) {
+        const lookup = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
+        if ("error" in lookup) {
+          const { error } = lookup;
+          const ambiguous = error.code === "ambiguous_job_id";
           const payload = {
             ready: false,
-            blocker: `Prior Oracle job "${params.followUpJobId}" was not found in this project.`,
-            nextStep: "Run /oracle-status to find a valid job ID.",
+            blocker: ambiguous ? error.message : `Prior Oracle job "${params.followUpJobId}" was not found in this project.`,
+            nextStep: ambiguous ? "Use a longer prefix or a full job ID." : "Run /oracle-status to find a valid job ID.",
+            ...(ambiguous ? { code: error.code, candidateJobIds: error.candidateJobIds } : {}),
           };
           return {
             content: [{ type: "text", text: `${payload.blocker} ${payload.nextStep}` }],
@@ -388,6 +401,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
             isError: true,
           };
         }
+        followUpJob = lookup.job;
         if (!followUpJob.chatUrl) {
           const payload = {
             ready: false,
@@ -550,11 +564,15 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       }
 
       if (params.followUpJobId) {
-        const prior = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
-        if (!prior) {
-          const err = { code: "job_not_found", message: `Prior Oracle job "${params.followUpJobId}" not found in this project.` };
-          return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+        const lookup = resolveJobByIdOrPrefix(params.followUpJobId, { cwd: ctx.cwd });
+        if ("error" in lookup) {
+          return jobLookupFailure(
+            lookup.error.code === "job_not_found"
+              ? { ...lookup.error, message: `Prior Oracle job "${params.followUpJobId}" not found in this project.` }
+              : lookup.error,
+          );
         }
+        const prior = lookup.job;
         if (!prior.chatUrl) {
           const err = {
             code: "missing_chat_url",
@@ -831,15 +849,12 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const config = getConfig(ctx);
       if (params.jobId) {
-        const found = resolveJobByIdOrPrefix(params.jobId, {
+        const lookup = resolveJobByIdOrPrefix(params.jobId, {
           cwd: ctx.cwd,
           includeAllProjects: params.includeAllProjects,
         });
-        if (!found) {
-          const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
-          return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
-        }
-        const job = await reconcileDeadWorker(found);
+        if ("error" in lookup) return jobLookupFailure(lookup.error);
+        const job = await reconcileDeadWorker(lookup.job);
         const payload = toJsonObject({
           jobId: job.id,
           provider: job.provider,
@@ -891,12 +906,9 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     }, { additionalProperties: false }),
     outputSchema: READ_OUTPUT,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
-      if (!found) {
-        const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
-        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
-      }
-      const job = await reconcileDeadWorker(found);
+      const lookup = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
+      if ("error" in lookup) return jobLookupFailure(lookup.error);
+      const job = await reconcileDeadWorker(lookup.job);
       if (!isTerminalStatus(job.status)) {
         const payload = toJsonObject({ jobId: job.id, status: job.status, phase: job.phase, chatUrl: job.chatUrl });
         return {
@@ -958,12 +970,9 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     }, { additionalProperties: false }),
     outputSchema: CANCEL_OUTPUT,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const found = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
-      if (!found) {
-        const err = { code: "job_not_found", message: `Oracle job not found: ${params.jobId}` };
-        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
-      }
-      const current = await reconcileDeadWorker(found);
+      const lookup = resolveJobByIdOrPrefix(params.jobId, { cwd: ctx.cwd });
+      if ("error" in lookup) return jobLookupFailure(lookup.error);
+      const current = await reconcileDeadWorker(lookup.job);
       if (isTerminalStatus(current.status)) {
         const payload = toJsonObject({
           jobId: current.id,
@@ -977,7 +986,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           structuredContent: payload,
         };
       }
-      const cancelled = await cancelJob(found.id);
+      const cancelled = await cancelJob(lookup.job.id);
       const payload = toJsonObject({
         jobId: cancelled.id,
         status: cancelled.status,
@@ -1000,13 +1009,13 @@ export default function oracleExtension(pi: ExtensionAPI): void {
 
   const resolveCommandJob = (needle: string, cwd: string): OracleJob | undefined => {
     try {
-      const found = resolveJobByIdOrPrefix(needle, { cwd });
-      if (!found) emitCommandOutput(`Oracle job not found: ${needle}`);
-      return found;
+      const lookup = resolveJobByIdOrPrefix(needle, { cwd });
+      if ("job" in lookup) return lookup.job;
+      emitCommandOutput(lookup.error.message);
     } catch (error) {
       emitCommandOutput(error instanceof Error ? error.message : String(error));
-      return undefined;
     }
+    return undefined;
   };
 
   pi.registerCommand("oracle-auth", {

@@ -10,7 +10,11 @@ const chatUrl = Type.Optional(Type.String());
 const job = { jobId: Type.String(), status: Type.String() };
 const providerModel = { provider, tier, mode };
 const errorFields = { code: Type.String(), message: Type.String() };
-const error = Type.Object(errorFields, closed);
+const ambiguity = { code: Type.Literal("ambiguous_job_id"), candidateJobIds: Type.Array(Type.String()) };
+const error = Type.Union([
+  Type.Object(errorFields, closed),
+  Type.Object({ ...errorFields, ...ambiguity }, closed),
+]);
 const artifact = Type.Object({
   name: Type.String(),
   path: Type.String(),
@@ -18,13 +22,15 @@ const artifact = Type.Object({
   sha256: Type.String(),
 }, closed);
 
+const preflightBlocked = {
+  ready: Type.Literal(false),
+  provider: Type.Optional(provider),
+  blocker: Type.String(),
+  nextStep: Type.String(),
+};
 export const PREFLIGHT_OUTPUT = Type.Union([
-  Type.Object({
-    ready: Type.Literal(false),
-    provider: Type.Optional(provider),
-    blocker: Type.String(),
-    nextStep: Type.String(),
-  }, closed),
+  Type.Object(preflightBlocked, closed),
+  Type.Object({ ...preflightBlocked, ...ambiguity }, closed),
   Type.Object({
     ready: Type.Boolean(),
     provider,
