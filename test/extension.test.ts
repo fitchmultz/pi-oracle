@@ -424,6 +424,29 @@ test("extension registers all 5 tools & 5 commands and executes preflight, submi
     };
     await makeCompleted("abc-001");
     await makeCompleted("abc-002");
+    for (const [tool, args] of [
+      [preflight, { followUpJobId: "abc" }],
+      [submit, { prompt: "Follow up", followUpJobId: "abc" }],
+      [statusTool, { jobId: "abc" }],
+      [readTool, { jobId: "abc" }],
+      [cancelTool, { jobId: "abc" }],
+    ] as const) {
+      await t.test(`${tool.name} returns structured ambiguity`, async () => {
+        const result = await tool.execute("ambiguous-lookup", args);
+        verifyOutput(tool.name, result);
+        assert.equal(result.isError, true);
+        const payload = result.structuredContent as { code: string; candidateJobIds: string[]; ready?: boolean };
+        assert.equal(payload.code, "ambiguous_job_id");
+        const { candidateJobIds, ...withoutCandidates } = payload;
+        assert.deepEqual([...candidateJobIds].sort(), ["abc-001", "abc-002"]);
+        const schema = catalog.get(tool.name)?.outputSchema;
+        assert.ok(schema && "anyOf" in schema && Array.isArray(schema.anyOf));
+        assert.equal(Check(schema, withoutCandidates), false);
+        // Pi's compact codemode declarations require object branches at the top level.
+        assert.ok(schema.anyOf.every((branch: { type?: string }) => branch.type === "object"));
+        if (tool === preflight) assert.equal(payload.ready, false);
+      });
+    }
     const commandOutputs = () => session.sessionManager.getEntries().flatMap((entry) =>
       entry.type === "custom_message" && entry.customType === "oracle-command-output" ? [entry.content] : []);
     for (const command of ["status", "read", "cancel", "clean"]) {

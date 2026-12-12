@@ -220,8 +220,12 @@ test("jobs verify process start token (PID reuse safety), handle missing-PID rec
     config: DEFAULT_ORACLE_CONFIG,
   });
 
-  assert.equal(resolveJobByIdOrPrefix("aaaa11", { cwd: join(root, "proj-a") })?.id, jobA.id);
-  assert.equal(resolveJobByIdOrPrefix("bbbb22", { cwd: join(root, "proj-a") }), undefined);
+  assert.partialDeepStrictEqual(resolveJobByIdOrPrefix("aaaa11", { cwd: join(root, "proj-a") }), {
+    job: { id: jobA.id },
+  });
+  assert.partialDeepStrictEqual(resolveJobByIdOrPrefix("bbbb22", { cwd: join(root, "proj-a") }), {
+    error: { code: "job_not_found" },
+  });
   assert.equal(listJobs({ includeAllProjects: true }).length, 2);
 
   // Concurrent O_EXCL notification claims allow exactly one winner.

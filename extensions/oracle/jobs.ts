@@ -405,26 +405,39 @@ export function listJobs(options: ListJobsOptions = {}): OracleJob[] {
   return jobs;
 }
 
-export function resolveJobByIdOrPrefix(idOrPrefix: string, options: ListJobsOptions = {}): OracleJob | undefined {
+export type JobLookupError =
+  | { code: "job_not_found"; message: string }
+  | { code: "ambiguous_job_id"; message: string; candidateJobIds: string[] };
+
+export function resolveJobByIdOrPrefix(
+  idOrPrefix: string,
+  options: ListJobsOptions = {},
+): { job: OracleJob } | { error: JobLookupError } {
   const needle = idOrPrefix.trim();
-  if (!needle) return undefined;
+  const notFound = { error: { code: "job_not_found" as const, message: `Oracle job not found: ${idOrPrefix}` } };
+  if (!needle) return notFound;
 
   const exact = readJob(needle, options.agentDir);
   if (exact) {
     if (!options.includeAllProjects && options.cwd && resolve(exact.cwd) !== resolve(options.cwd)) {
-      return undefined;
+      return notFound;
     }
-    return exact;
+    return { job: exact };
   }
 
   const matches = listJobs(options).filter((job) => job.id.startsWith(needle));
-  if (matches.length === 1) return matches[0];
+  if (matches[0] && matches.length === 1) return { job: matches[0] };
   if (matches.length > 1) {
-    throw new Error(
-      `Ambiguous job prefix "${needle}" matches ${matches.length} jobs: ${matches.slice(0, 5).map((j) => j.id.slice(0, 8)).join(", ")}`,
-    );
+    const candidateJobIds = matches.slice(0, 5).map((job) => job.id);
+    return {
+      error: {
+        code: "ambiguous_job_id",
+        message: `Ambiguous job prefix "${needle}" matches ${matches.length} jobs: ${candidateJobIds.join(", ")}`,
+        candidateJobIds,
+      },
+    };
   }
-  return undefined;
+  return notFound;
 }
 
 export interface CreateJobInput {
