@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.7.56 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: sync Pi development dependencies to 1.10.0 (PEA-246) (#133) ([8f8cc90](https://github.com/fitchmultz/pi-oracle/commit/8f8cc90078c16a711be6b5916e5cb8968bd85634))
+
+### What's Changed
+* chore: sync Pi development dependencies to 1.10.0 (PEA-246) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/133
+* Return candidate IDs when an Oracle job prefix is ambiguous by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/134
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.55...v0.7.56
+
 ## 0.7.55 - 2026-12-11
 
 <!-- npm-release:unreleased:start -->
