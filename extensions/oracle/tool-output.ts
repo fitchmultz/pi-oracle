@@ -9,12 +9,12 @@ const mode = Type.Optional(StringEnum([...GROK_MODES]));
 const chatUrl = Type.Optional(Type.String());
 const job = { jobId: Type.String(), status: Type.String() };
 const providerModel = { provider, tier, mode };
-const errorFields = { code: Type.String(), message: Type.String() };
+const errorFields = { message: Type.String() };
 const ambiguity = { code: Type.Literal("ambiguous_job_id"), candidateJobIds: Type.Array(Type.String()) };
-const error = Type.Union([
-  Type.Object(errorFields, closed),
+const lookupErrors = [
+  Type.Object({ ...errorFields, code: Type.Literal("job_not_found") }, closed),
   Type.Object({ ...errorFields, ...ambiguity }, closed),
-]);
+] as const;
 const artifact = Type.Object({
   name: Type.String(),
   path: Type.String(),
@@ -61,7 +61,14 @@ export const SUBMIT_OUTPUT = Type.Union([
     followUpToJobId: Type.Optional(Type.String()),
     chatUrl,
   }, closed),
-  error,
+  ...lookupErrors,
+  Type.Object({
+    ...errorFields,
+    code: StringEnum([
+      "aborted", "empty_prompt", "provider_mismatch", "missing_chat_url", "invalid_conversation_id",
+      "invalid_model", "files_required", "queue_full", "storage_full", "archive_failed", "dispatch_failed",
+    ]),
+  }, closed),
   Type.Object({ ...errorFields, code: Type.Literal("auth_required"), provider }, closed),
   Type.Object({
     ...errorFields,
@@ -88,7 +95,7 @@ const statusJob = {
 export const STATUS_OUTPUT = Type.Union([
   Type.Object({ ...statusJob, responsePath: Type.String() }, closed),
   Type.Object({ jobs: Type.Array(Type.Object(statusJob, closed)) }, closed),
-  error,
+  ...lookupErrors,
 ]);
 
 export const READ_OUTPUT = Type.Union([
@@ -105,7 +112,7 @@ export const READ_OUTPUT = Type.Union([
   }, closed),
   Type.Object({ ...job, phase: Type.String(), chatUrl }, closed),
   Type.Object({ ...job, error: Type.Optional(Type.String()), workerLogPath: Type.String() }, closed),
-  error,
+  ...lookupErrors,
 ]);
 
 export const CANCEL_OUTPUT = Type.Union([
@@ -114,5 +121,5 @@ export const CANCEL_OUTPUT = Type.Union([
     cancelled: Type.Boolean(),
     completedAt: Type.Optional(Type.String()),
   }, closed),
-  error,
+  ...lookupErrors,
 ]);
