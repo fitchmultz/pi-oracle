@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.57 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: guide Oracle sign-in and follow-ups and document agent tools (#135) ([8c4b150](https://github.com/fitchmultz/pi-oracle/commit/8c4b15004844ad61d14a5b7eb5d401b3e6ca7688))
+
+### What's Changed
+* docs: rewrite Oracle README for humans, add docs/reference.md, and standardize AGENTS.md by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/135
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.56...v0.7.57
+
 ## 0.7.56 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
