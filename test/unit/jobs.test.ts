@@ -14,8 +14,8 @@ import {
   hasProviderAuthState,
   isTransientNavigationError,
   readProviderAuthMeta,
-} from "../extensions/oracle/auth.ts";
-import { DEFAULT_ORACLE_CONFIG, getOracleStateMetaPath, getOracleStatePath } from "../extensions/oracle/config.ts";
+} from "../../extensions/oracle/auth.ts";
+import { DEFAULT_ORACLE_CONFIG, getOracleStateMetaPath, getOracleStatePath } from "../../extensions/oracle/config.ts";
 import {
   JobWatcher,
   acquireExclusiveProcessLock,
@@ -37,7 +37,7 @@ import {
   resolveJobByIdOrPrefix,
   writeJsonAtomic,
   type OracleJob,
-} from "../extensions/oracle/jobs.ts";
+} from "../../extensions/oracle/jobs.ts";
 
 async function getProcessStartToken(pid: number): Promise<string> {
   const identity = await getProcessIdentity(pid);

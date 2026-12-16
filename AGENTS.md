@@ -23,7 +23,7 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) is supporte
 - OpenRouter is prohibited by repository policy. Do not configure it or forward its credentials for smoke tests.
 - Preserve unrelated active/saved Oracle jobs, artifacts, session records, and auth states (`~/.pi/agent/oracle/state/<provider>.json`). Clean up only processes, temp files, and job directories verified as owned by this task (using OS process start-token verification in `extensions/oracle/jobs.ts`).
 - Never clone a live browser profile. Keep browser/auth overrides global, project settings trust-gated and uploads inside the project root with credential exclusions intact. See the design document before changing archive, process or browser boundaries.
-- `test/core.test.ts` matches the README Node.js bullet exactly against `package.json#engines.node`. Preserve its Markdown format.
+- `test/unit/core.test.ts` matches the README Node.js bullet exactly against `package.json#engines.node`. Preserve its Markdown format.
 
 ## Verification
 

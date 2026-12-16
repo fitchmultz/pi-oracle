@@ -4,15 +4,15 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BrowserSession, resetAgentBrowserCommandCache, type ExecOptions } from "../extensions/oracle/browser.ts";
-import { DEFAULT_ORACLE_CONFIG } from "../extensions/oracle/config.ts";
-import type { OracleJob } from "../extensions/oracle/jobs.ts";
+import { BrowserSession, resetAgentBrowserCommandCache, type ExecOptions } from "../../extensions/oracle/browser.ts";
+import { DEFAULT_ORACLE_CONFIG } from "../../extensions/oracle/config.ts";
+import type { OracleJob } from "../../extensions/oracle/jobs.ts";
 import {
   CHATGPT_TIER_STEP,
   chatgptDriver,
   verifyChatGptSliderBounds,
   verifyChatGptSliderSelected,
-} from "../extensions/oracle/providers/chatgpt.ts";
+} from "../../extensions/oracle/providers/chatgpt.ts";
 import {
   canonicalizeGrokUrl,
   classifyPageReadiness,
@@ -23,8 +23,8 @@ import {
   isTurnComplete,
   sanitizeArtifactName,
   waitUntil,
-} from "../extensions/oracle/providers/common.ts";
-import { GROK_MODE_LABEL, grokDriver } from "../extensions/oracle/providers/grok.ts";
+} from "../../extensions/oracle/providers/common.ts";
+import { GROK_MODE_LABEL, grokDriver } from "../../extensions/oracle/providers/grok.ts";
 
 test("provider conversation URL helpers parse ChatGPT and strip Grok ?rid= query noise", () => {
   assert.deepEqual(extractChatGptConversation("https://chatgpt.com/c/69e6a8a5-f574-83e7-b58a-74ba1f8fc50d?ref=home"), {
