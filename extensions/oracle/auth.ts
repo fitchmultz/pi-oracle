@@ -95,9 +95,7 @@ export async function probeProviderAuthInPage(
   if (provider === "chatgpt") {
     return session.evalJson<ProviderAuthProbe>(
       `(async () => {
-        const onOrigin =
-          location.protocol === "https:" &&
-          (location.hostname === "chatgpt.com" || location.hostname === "chat.openai.com");
+        const onOrigin = location.protocol === "https:" && location.hostname === "chatgpt.com";
         if (!onOrigin) return JSON.stringify({ authenticated: false, reason: "redirected" });
         const hasLoginBtn = Array.from(document.querySelectorAll("button, a")).some((el) =>
           /^Log in$/i.test((el.textContent || "").trim())

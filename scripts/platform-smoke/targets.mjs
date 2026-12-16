@@ -137,21 +137,23 @@ export function buildPlatformBuildCommand(targetName = "ubuntu", packageName = "
   lines.push('if [ -n "$AGENT_BROWSER_BIN" ]; then echo "$AGENT_BROWSER_BIN"; fi');
   lines.push("");
   lines.push('echo "=== platform verification ==="');
-  lines.push('env -u AGENT_BROWSER_PATH -u PI_ORACLE_AGENT_BROWSER_BIN npm run verify:oracle:platform 2>&1');
+  lines.push('env -u PI_ORACLE_AGENT_BROWSER_BIN npm run verify:oracle:platform 2>&1');
   lines.push('TEST_EXIT=$?');
   lines.push('echo "PLATFORM_NPM_TEST_EXIT=$TEST_EXIT"');
   lines.push("");
   lines.push('echo "=== npm pack ==="');
-  lines.push('PACK_TARBALL=$(npm pack --silent 2>"$PACK_DIR/npm-pack.stderr.txt")');
-  lines.push('PACK_EXIT=$?');
-  lines.push('cat "$PACK_DIR/npm-pack.stderr.txt"');
-  lines.push('echo "PLATFORM_NPM_PACK_EXIT=$PACK_EXIT"');
-  lines.push('if [ -n "$PACK_TARBALL" ] && [ -f "$PACK_TARBALL" ]; then mv "$PACK_TARBALL" "$PACK_DIR/$PACK_TARBALL"; fi');
   if (releaseCandidate) {
     lines.push(`CANDIDATE="$SOURCE_ROOT"/${shellQuote(releaseCandidate.path)}`);
     lines.push('CANDIDATE_SHA256=$(node -e \'const {createHash}=require("node:crypto");const {readFileSync}=require("node:fs");console.log(createHash("sha256").update(readFileSync(process.argv[1])).digest("hex"))\' "$CANDIDATE")');
     lines.push('echo "PLATFORM_CANDIDATE_SHA256=$CANDIDATE_SHA256"');
-    lines.push(`if [ "$CANDIDATE_SHA256" = ${shellQuote(releaseCandidate.sha256)} ]; then cp "$CANDIDATE" "$PACK_DIR/release-candidate.tgz" || exit 1; PACK_TARBALL=release-candidate.tgz; else echo "Retained release candidate checksum changed"; exit 1; fi`);
+    lines.push(`if [ "$CANDIDATE_SHA256" = ${shellQuote(releaseCandidate.sha256)} ]; then cp "$CANDIDATE" "$PACK_DIR/release-candidate.tgz" || exit 1; PACK_TARBALL=release-candidate.tgz; PACK_EXIT=0; else echo "Retained release candidate checksum changed"; exit 1; fi`);
+    lines.push('echo "PLATFORM_NPM_PACK_EXIT=$PACK_EXIT"');
+  } else {
+    lines.push('PACK_TARBALL=$(npm pack --silent 2>"$PACK_DIR/npm-pack.stderr.txt")');
+    lines.push('PACK_EXIT=$?');
+    lines.push('cat "$PACK_DIR/npm-pack.stderr.txt"');
+    lines.push('echo "PLATFORM_NPM_PACK_EXIT=$PACK_EXIT"');
+    lines.push('if [ -n "$PACK_TARBALL" ] && [ -f "$PACK_TARBALL" ]; then mv "$PACK_TARBALL" "$PACK_DIR/$PACK_TARBALL"; fi');
   }
   lines.push('echo "PLATFORM_PACKED_TARBALL=$PACK_TARBALL"');
   lines.push('printf "%s\\n" "$PACK_TARBALL" > "$PACK_DIR/packed-tarball.txt"');

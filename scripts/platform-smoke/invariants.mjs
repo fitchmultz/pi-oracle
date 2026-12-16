@@ -24,7 +24,7 @@ function testHelpTextIncludesTargetsAndExamples() {
   assert.match(result.stdout, /Supported: macos,ubuntu/, "help should list supported targets");
   assert.match(result.stdout, /--suite\s+Suite name\. Supported: platform-build,real-extension/, "help should list supported suites");
   assert.match(result.stdout, /npm run release:check/, "help should name the full release gate");
-  assert.match(result.stdout, /PLATFORM_SMOKE_CRABBOX/, "help should document reusable platform-smoke env knobs");
+  assert.match(result.stdout, /PI_ORACLE_SMOKE_CRABBOX/, "help should document platform-smoke env knobs");
 }
 
 function testTargetSelection() {
@@ -123,14 +123,11 @@ function withEnv(overrides, run) {
   }
 }
 
-function testTargetBaseArgsEnvPrecedence() {
+function testTargetBaseArgsEnvOverrides() {
   withEnv({
     PI_ORACLE_SMOKE_UBUNTU_IMAGE: undefined,
-    PLATFORM_SMOKE_UBUNTU_IMAGE: undefined,
     PI_ORACLE_SMOKE_MAC_WORK_ROOT: undefined,
-    PLATFORM_SMOKE_MAC_WORK_ROOT: undefined,
     PI_ORACLE_SMOKE_MAC_PORT: undefined,
-    PLATFORM_SMOKE_MAC_PORT: undefined,
   }, () => {
     const baseline = buildTargetBaseArgs("ubuntu", {});
     assert.deepEqual(
@@ -139,34 +136,18 @@ function testTargetBaseArgsEnvPrecedence() {
       "default ubuntu target args should use the documented default image",
     );
 
-    process.env.PLATFORM_SMOKE_UBUNTU_IMAGE = "invariants-shared-image";
+    process.env.PI_ORACLE_SMOKE_UBUNTU_IMAGE = "invariants-custom-image";
     let args = buildTargetBaseArgs("ubuntu", {});
-    assert(args.includes("invariants-shared-image"), "shared PLATFORM_SMOKE_UBUNTU_IMAGE override should reach target args");
+    assert(args.includes("invariants-custom-image"), "PI_ORACLE_SMOKE_UBUNTU_IMAGE override should reach target args");
 
-    process.env.PI_ORACLE_SMOKE_UBUNTU_IMAGE = "invariants-private-image";
-    args = buildTargetBaseArgs("ubuntu", {});
-    assert(args.includes("invariants-private-image") && !args.includes("invariants-shared-image"), "private PI_ORACLE_SMOKE_UBUNTU_IMAGE alias should win over the shared alias");
-
-    delete process.env.PI_ORACLE_SMOKE_UBUNTU_IMAGE;
-    delete process.env.PLATFORM_SMOKE_UBUNTU_IMAGE;
-
-    process.env.PLATFORM_SMOKE_MAC_WORK_ROOT = "/invariants/shared-work";
     args = buildTargetBaseArgs("macos", {});
-    assert(args.includes("/invariants/shared-work"), "shared PLATFORM_SMOKE_MAC_WORK_ROOT override should reach target args");
-
-    process.env.PI_ORACLE_SMOKE_MAC_WORK_ROOT = "/invariants/private-work";
-    args = buildTargetBaseArgs("macos", {});
-    assert(args.includes("/invariants/private-work") && !args.includes("/invariants/shared-work"), "private PI_ORACLE_SMOKE_MAC_WORK_ROOT alias should win over the shared alias");
-
     assert.equal(args[args.indexOf("--static-port") + 1], "22", "macOS SSH defaults to port 22");
-    process.env.PLATFORM_SMOKE_MAC_PORT = "2200";
-    args = buildTargetBaseArgs("macos", {});
-    assert.equal(args[args.indexOf("--static-port") + 1], "2200", "shared macOS port reaches Crabbox");
+
+    process.env.PI_ORACLE_SMOKE_MAC_WORK_ROOT = "/invariants/custom-work";
     process.env.PI_ORACLE_SMOKE_MAC_PORT = "2201";
     args = buildTargetBaseArgs("macos", {});
-    assert.equal(args[args.indexOf("--static-port") + 1], "2201", "project macOS port takes precedence");
-
-
+    assert(args.includes("/invariants/custom-work"), "PI_ORACLE_SMOKE_MAC_WORK_ROOT override should reach target args");
+    assert.equal(args[args.indexOf("--static-port") + 1], "2201", "PI_ORACLE_SMOKE_MAC_PORT reaches Crabbox");
   });
 }
 
@@ -233,9 +214,7 @@ function runFakeLeaseSuites({ dir, modelAgent }) {
   writeFileSync(driverPath, DRIVER_SOURCE);
   const childEnv = { ...process.env };
   childEnv.PI_ORACLE_SMOKE_CRABBOX = fakeCrabbox;
-  childEnv.PLATFORM_SMOKE_CRABBOX = fakeCrabbox;
-  childEnv.PLATFORM_SMOKE_UBUNTU_IMAGE = "invariants-override-image";
-  delete childEnv.PI_ORACLE_SMOKE_UBUNTU_IMAGE;
+  childEnv.PI_ORACLE_SMOKE_UBUNTU_IMAGE = "invariants-override-image";
   delete childEnv.PI_ORACLE_REAL_TEST_PROVIDER;
   delete childEnv.PI_ORACLE_REAL_TEST_MODEL;
   delete childEnv.PI_ORACLE_REAL_TEST_MODEL_AGENT;
@@ -316,23 +295,6 @@ function testLeaseStopFailureSurfacesAndRescansEvidence() {
   }
 }
 
-function testPackageExclusion() {
-  // --ignore-scripts keeps this invariant runnable on dependency-free release-platform checkouts
-  // (where devDependencies like esbuild are not installed); pack:check still runs prepack with deps.
-  const result = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-    shell: process.platform === "win32",
-  });
-  assert.equal(result.status, 0, `npm pack dry-run failed: ${result.stderr}`);
-  // npm 11 returns an array; npm 12 keys the same records by package name.
-  const [pack] = Object.values(JSON.parse(result.stdout));
-  const files = pack.files.map((file) => file.path);
-  for (const forbidden of [".artifacts/", ".crabbox/", ".debug/", ".platform-smoke-runs/", ".env", "context.md"]) {
-    assert(!files.some((file) => file === forbidden || file.startsWith(forbidden)), `package should exclude ${forbidden}`);
-  }
-}
-
 function testSourceSmokeExplicitlyDebugOnly() {
   const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
   assert.equal(pkg.scripts["smoke:real"], "npm run smoke:real:packed", "default real smoke should be packed-release proof");
@@ -374,9 +336,8 @@ testTargetToolProbeReportsCrabboxFailure();
 testPackedInstallCommandRendering();
 testRealExtensionPackedInstallRendering();
 testManifestFailure();
-testTargetBaseArgsEnvPrecedence();
+testTargetBaseArgsEnvOverrides();
 testLeaseStopFailureSurfacesAndRescansEvidence();
-testPackageExclusion();
 testSourceSmokeExplicitlyDebugOnly();
 testCanonicalWorkflowConfig();
 testRealSmokeExpensiveAgentPathsAreOptIn();

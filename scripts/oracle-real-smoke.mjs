@@ -259,14 +259,7 @@ async function preparePackedProject({ runDir, provider, model, timeoutMs }) {
   mkdirSync(piProject, { recursive: true });
   const npm = "npm";
 
-  const pack = await mustRun(installDir, "npm-pack", npm, ["pack", "--silent", "--pack-destination", packDir], {
-    cwd: process.cwd(),
-    env: process.env,
-    timeoutMs: 120_000,
-  });
-  const tarballName = pack.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1);
-  let tarballPath = tarballName ? join(packDir, tarballName) : undefined;
-  if (!tarballPath || !existsSync(tarballPath)) throw new Error(`npm pack did not produce a tarball in ${packDir}`);
+  let tarballPath;
   if (env("PI_ORACLE_RELEASE_TARBALL")) {
     tarballPath = join(packDir, "release-candidate.tgz");
     copyFileSync(resolve(env("PI_ORACLE_RELEASE_TARBALL")), tarballPath);
@@ -274,6 +267,15 @@ async function preparePackedProject({ runDir, provider, model, timeoutMs }) {
     const expected = env("PI_ORACLE_RELEASE_SHA256");
     if (expected && hash !== expected) throw new Error("Retained release candidate checksum changed");
     console.log(`ORACLE_RELEASE_CANDIDATE_SHA256=${hash}`);
+  } else {
+    const pack = await mustRun(installDir, "npm-pack", npm, ["pack", "--silent", "--pack-destination", packDir], {
+      cwd: process.cwd(),
+      env: process.env,
+      timeoutMs: 120_000,
+    });
+    const tarballName = pack.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1);
+    tarballPath = tarballName ? join(packDir, tarballName) : undefined;
+    if (!tarballPath || !existsSync(tarballPath)) throw new Error(`npm pack did not produce a tarball in ${packDir}`);
   }
   writeFileSync(join(installDir, "packed-tarball.txt"), `${tarballPath}\n`);
 
@@ -300,8 +302,6 @@ async function preparePackedProject({ runDir, provider, model, timeoutMs }) {
   writeFileSync(join(piProject, ".crabbox", "ignored", "capture.txt"), "ignore me\n");
   mkdirSync(join(piProject, ".pi"), { recursive: true });
   writeFileSync(join(piProject, ".pi", "workspace-notes.txt"), "ignore me\n");
-  mkdirSync(join(piProject, ".oracle-context"), { recursive: true });
-  writeFileSync(join(piProject, ".oracle-context", "context.md"), "ignore me\n");
   writeFileSync(join(piProject, ".scratchpad.md"), "ignore me\n");
 
   return { mode: "packed", cwd: piProject, installDir, provider, model, extensionPath: `./node_modules/${PACKAGE_NAME}` };
@@ -441,7 +441,7 @@ async function run(mode = "packed") {
       const entries = await tarList(archivePath);
       writeFileSync(join(test1, "archive-list.txt"), `${entries.join("\n")}\n`);
       assert("archive-includes-readme", entryExists(entries, "README.md"), "archive should include README.md");
-      for (const excluded of [".pi", ".oracle-context", ".scratchpad.md", ".artifacts", ".crabbox"]) {
+      for (const excluded of [".pi", ".scratchpad.md", ".artifacts", ".crabbox"]) {
         assert(`archive-excludes-${excluded.replace(/[^a-z0-9]+/gi, "-")}`, !entryExists(entries, excluded), `archive should exclude ${excluded}`);
       }
     } else {

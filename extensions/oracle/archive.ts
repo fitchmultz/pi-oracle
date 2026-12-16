@@ -17,7 +17,6 @@ const ALWAYS_EXCLUDED_DIR_NAMES = new Set([
   ".hg",
   ".svn",
   ".pi",
-  ".oracle-context",
   ".cursor",
   ".artifacts",
   ".crabbox",

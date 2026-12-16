@@ -21,14 +21,6 @@ jobs:
     if: vars.NPM_RELEASE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.repository_owner == 'fitchmultz'
     uses: fitchmultz/.github/.github/workflows/npm-release-plan.yml@main
 
-  checks:
-    needs: plan
-    if: needs.plan.outputs.release == 'true'
-    uses: ./.github/workflows/pi-compatibility.yml
-    with:
-      official-version: ${{ needs.plan.outputs.official-version }}
-      fork-ref: ${{ needs.plan.outputs.fork-ref }}
-
   prepare:
     needs: plan
     if: needs.plan.outputs.release == 'true'
@@ -36,26 +28,46 @@ jobs:
       contents: write
     uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@main
     with:
-      source-ref: ${{ needs.plan.outputs.source }}
-      release-source: ${{ needs.plan.outputs.release-source }}
-      official-version: ${{ needs.plan.outputs.official-version }}
-      fork-ref: ${{ needs.plan.outputs.fork-ref }}
-
-  candidate:
-    needs: [plan, prepare]
-    if: needs.plan.outputs.release == 'true'
-    uses: ./.github/workflows/release-platform.yml
-    with:
       automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
 
+  coverage:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main
+    with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
+      source-ref: ${{ needs.plan.outputs.source }}
+      release-source: ${{ needs.plan.outputs.release-source }}
+      official-version: ${{ needs.plan.outputs.official-version }}
+      fork-ref: ${{ needs.plan.outputs.fork-ref }}
+      workflow-path: .github/workflows/pi-compatibility.yml
+
+  checks:
+    needs: [plan, prepare, coverage]
+    if: needs.plan.outputs.release == 'true' && needs.coverage.outputs.covered != 'true'
+    uses: ./.github/workflows/pi-compatibility.yml
+    with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
+      source-ref: ${{ needs.plan.outputs.source }}
+      official-version: ${{ needs.plan.outputs.official-version }}
+      fork-ref: ${{ needs.plan.outputs.fork-ref }}
+      fork-artifact: npm-fork-host-${{ needs.plan.outputs.source }}
+
   qualification:
     name: Release qualification
-    needs: [plan, checks, prepare, candidate]
-    if: needs.plan.outputs.release == 'true'
+    needs: [plan, prepare, coverage, checks]
+    if: >-
+      !cancelled() && needs.plan.outputs.release == 'true' && needs.prepare.result == 'success' &&
+      needs.coverage.result == 'success' && (needs.checks.result == 'success' ||
+      (needs.coverage.outputs.covered == 'true' && needs.checks.result == 'skipped'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,6 +75,11 @@ jobs:
           repository: fitchmultz/.github
           ref: ${{ needs.plan.outputs.automation-ref }}
           path: automation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          path: extension
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -77,6 +94,65 @@ jobs:
         with:
           name: npm-fork-host-${{ needs.plan.outputs.source }}
           path: ${{ runner.temp }}/fork-package
+      - name: Install the reviewed npm
+        run: |
+          PM="$(node -p 'require("./extension/package.json").packageManager ?? require("./automation/package.json").packageManager')"
+          npm exec --yes --package="$PM" -- npm install --global "$PM"
+      - name: Verify and exercise the retained candidate on official and fork hosts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ needs.plan.outputs.source }}
+          RELEASE_SOURCE: ${{ needs.plan.outputs.release-source }}
+          OFFICIAL_VERSION: ${{ needs.plan.outputs.official-version }}
+          FORK_REF: ${{ needs.plan.outputs.fork-ref }}
+        run: |
+          test "$(git -C extension rev-parse HEAD)" = "$SOURCE_REF"
+          test -z "$(git -C extension status --porcelain)"
+          node automation/scripts/npm-release.mjs verify \
+            --repository "$GITHUB_REPOSITORY" --artifact "$RUNNER_TEMP/npm-candidate" \
+            --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \
+            --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
+          node --input-type=module - "$RUNNER_TEMP/npm-candidate" "$RUNNER_TEMP/fork-package" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+          import { join, resolve } from 'node:path';
+          import { isolatedEnvironment, run } from './automation/scripts/common.mjs';
+          import { prepareHost } from './automation/scripts/hosts.mjs';
+
+          const [candidateDir, forkDir] = process.argv.slice(2).map((p) => resolve(p));
+          const candidate = JSON.parse(readFileSync(join(candidateDir, 'release.json'), 'utf8'));
+          const tarball = join(candidateDir, candidate.filename);
+          const root = mkdtempSync(join(process.env.RUNNER_TEMP, 'oracle-qual-'));
+          try {
+            for (const [flavor, target] of [
+              ['official', process.env.OFFICIAL_VERSION],
+              ['fork', forkDir],
+            ]) {
+              const env = isolatedEnvironment(join(root, flavor, 'env'));
+              const host = await prepareHost(join(root, flavor, 'host'), flavor, target, env);
+              if (flavor === 'fork') assert.equal(host.provenance.ref, process.env.FORK_REF);
+              run(process.execPath, [resolve('extension/scripts/oracle-real-smoke.mjs'), 'run', '--mode', 'packed'], {
+                cwd: resolve('extension'),
+                env: {
+                  ...env,
+                  PI_HOST_CLI: host.cli,
+                  PI_COMPAT_EXPECTED_VERSION: host.version,
+                  PI_PACKAGE_DIR: host.packageDir,
+                  PI_ORACLE_RELEASE_TARBALL: tarball,
+                  PI_ORACLE_RELEASE_SHA256: candidate.sha256,
+                  PI_ORACLE_REAL_TEST_ARTIFACT_ROOT: join(root, flavor, 'artifacts'),
+                },
+              });
+            }
+          } finally {
+            rmSync(root, { recursive: true, force: true });
+          }
+          NODE
+          test -z "$(git -C extension status --porcelain)"
+          node automation/scripts/npm-release.mjs verify \
+            --repository "$GITHUB_REPOSITORY" --artifact "$RUNNER_TEMP/npm-candidate" \
+            --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \
+            --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
       - name: Bind package qualification to the retained candidate
         env:
           SOURCE_REF: ${{ needs.plan.outputs.source }}
@@ -98,7 +174,9 @@ jobs:
 
   publish:
     needs: [plan, qualification]
-    if: needs.plan.outputs.release == 'true'
+    if: >-
+      !cancelled() && needs.plan.outputs.release == 'true' &&
+      needs.plan.result == 'success' && needs.qualification.result == 'success'
     permissions:
       actions: read
       contents: write
@@ -107,6 +185,7 @@ jobs:
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}

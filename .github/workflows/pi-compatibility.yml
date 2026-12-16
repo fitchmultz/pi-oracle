@@ -5,12 +5,24 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      automation-ref:
+        description: Optional override for the automation commit; blank resolves @main
+        type: string
+        default: ""
+      source-ref:
+        description: Exact candidate commit; blank uses the caller commit
+        type: string
+        default: ""
       official-version:
         description: Official stable version resolved for this run; blank resolves latest
         type: string
         default: ""
       fork-ref:
         description: Maintained fork commit resolved for this run; blank resolves main
+        type: string
+        default: ""
+      fork-artifact:
+        description: Prepared fork package from this workflow run, instead of building it again
         type: string
         default: ""
 
@@ -25,5 +37,8 @@ jobs:
   compatibility:
     uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
     with:
+      automation-ref: ${{ inputs.automation-ref }}
+      source-ref: ${{ inputs.source-ref }}
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
+      fork-artifact: ${{ inputs.fork-artifact }}

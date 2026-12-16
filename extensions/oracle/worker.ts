@@ -177,8 +177,8 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
     if (cancelWatchController.signal.aborted || controller.signal.aborted || cancelFallbackPoll !== undefined) return;
     cancelFallbackPoll = setInterval(checkCancelMarker, 100).unref();
   };
-  process.once("SIGTERM", abort);
-  process.once("SIGINT", abort);
+  process.on("SIGTERM", abort);
+  process.on("SIGINT", abort);
   const watchJobDir = options.watchDirectory ?? watchDir;
   let cancelWatcher: AsyncIterable<unknown> | undefined;
   try {
@@ -328,12 +328,15 @@ export async function runWorkerJob(jobDir: string, options: RunWorkerOptions = {
   } finally {
     cancelWatchController.abort();
     stopCancelFallback();
-    process.off("SIGTERM", abort);
-    process.off("SIGINT", abort);
-    if (session) {
-      await session.close().catch(() => undefined);
+    try {
+      if (session) {
+        await session.close().catch(() => undefined);
+      }
+      await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    } finally {
+      process.off("SIGTERM", abort);
+      process.off("SIGINT", abort);
     }
-    await releaseExclusiveProcessLock(lockPath, lock.nonce);
   }
 }
 

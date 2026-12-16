@@ -46,14 +46,12 @@ Canonical workflows:
   Full release gate: npm run release:check
 
 Environment:
-  PLATFORM_SMOKE_CRABBOX         Reusable Crabbox binary override (defaults to PATH)
-  PI_ORACLE_SMOKE_CRABBOX        Project-specific Crabbox binary override (wins over PLATFORM_SMOKE_CRABBOX)
-  PLATFORM_SMOKE_MAC_HOST        macOS SSH host (default: localhost)
-  PLATFORM_SMOKE_MAC_PORT        macOS SSH port (default: 22)
-  PLATFORM_SMOKE_MAC_USER        macOS SSH user (default: $USER)
-  PLATFORM_SMOKE_MAC_WORK_ROOT   macOS Crabbox work root
-  PLATFORM_SMOKE_UBUNTU_IMAGE    Optional local-container image override
-  PI_ORACLE_SMOKE_*              Project-specific aliases for the PLATFORM_SMOKE_* knobs above
+  PI_ORACLE_SMOKE_CRABBOX        Crabbox binary override (defaults to PATH)
+  PI_ORACLE_SMOKE_MAC_HOST       macOS SSH host (default: localhost)
+  PI_ORACLE_SMOKE_MAC_PORT       macOS SSH port (default: 22)
+  PI_ORACLE_SMOKE_MAC_USER       macOS SSH user (default: $USER)
+  PI_ORACLE_SMOKE_MAC_WORK_ROOT  macOS Crabbox work root
+  PI_ORACLE_SMOKE_UBUNTU_IMAGE   Optional local-container image override
   PI_ORACLE_RELEASE_TARBALL      Use this retained tarball for the packed platform suites
   PI_ORACLE_RELEASE_SHA256       Expected SHA-256 of the retained tarball, when supplied
   PI_ORACLE_REAL_TEST_PROVIDER   Real smoke provider (default: zai)
