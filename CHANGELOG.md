@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.58 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor: retire pre-0.7.44 shims, wire release coverage reuse, and optimize contract tests (#136) ([adb0816](https://github.com/fitchmultz/pi-oracle/commit/adb0816a7cfceb08a3298ce8984870cb0c835bbe))
+
+### What's Changed
+* refactor: retire pre-0.7.44 shims, wire release coverage reuse, and optimize contract tests by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/136
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.57...v0.7.58
+
 ## 0.7.57 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
