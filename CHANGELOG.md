@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.59 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Discover tests by lane, isolate browser shutdown timing and refresh release actions (#137) ([f12d106](https://github.com/fitchmultz/pi-oracle/commit/f12d106b700bca9443f534702b9c447aacb27073))
+
+### What's Changed
+* Discover tests by lane, isolate browser shutdown timing and refresh release actions by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/137
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.58...v0.7.59
+
 ## 0.7.58 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
