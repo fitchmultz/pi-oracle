@@ -114,7 +114,7 @@ jobs:
             --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
           node --input-type=module - "$RUNNER_TEMP/npm-candidate" "$RUNNER_TEMP/fork-package" <<'NODE'
           import assert from 'node:assert/strict';
-          import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+          import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
           import { join, resolve } from 'node:path';
           import { isolatedEnvironment, run } from './automation/scripts/common.mjs';
           import { prepareHost } from './automation/scripts/hosts.mjs';
@@ -123,6 +123,9 @@ jobs:
           const candidate = JSON.parse(readFileSync(join(candidateDir, 'release.json'), 'utf8'));
           const tarball = join(candidateDir, candidate.filename);
           const root = mkdtempSync(join(process.env.RUNNER_TEMP, 'oracle-qual-'));
+          const evidenceRoot = join(process.env.RUNNER_TEMP, 'release-smoke-evidence');
+          rmSync(evidenceRoot, { recursive: true, force: true });
+          mkdirSync(evidenceRoot, { recursive: true });
           try {
             for (const [flavor, target] of [
               ['official', process.env.OFFICIAL_VERSION],
@@ -140,11 +143,30 @@ jobs:
                   PI_PACKAGE_DIR: host.packageDir,
                   PI_ORACLE_RELEASE_TARBALL: tarball,
                   PI_ORACLE_RELEASE_SHA256: candidate.sha256,
-                  PI_ORACLE_REAL_TEST_ARTIFACT_ROOT: join(root, flavor, 'artifacts'),
+                  PI_ORACLE_REAL_TEST_ARTIFACT_ROOT: join(evidenceRoot, flavor),
                 },
               });
             }
           } finally {
+            for (const flavor of ['official', 'fork']) {
+              const flavorDir = join(evidenceRoot, flavor);
+              if (!existsSync(flavorDir)) continue;
+              for (const runEntry of readdirSync(flavorDir)) {
+                const runDir = join(flavorDir, runEntry);
+                for (const heavy of [
+                  join(runDir, 'packed-install', 'pi-project'),
+                  join(runDir, 'packed-install', 'pack'),
+                  join(runDir, 'agent1'),
+                  join(runDir, 'agent2'),
+                  join(runDir, 'sessions1'),
+                  join(runDir, 'sessions2'),
+                  join(runDir, 'jobs1'),
+                  join(runDir, 'jobs2'),
+                ]) {
+                  rmSync(heavy, { recursive: true, force: true });
+                }
+              }
+            }
             rmSync(root, { recursive: true, force: true });
           }
           NODE
@@ -153,6 +175,17 @@ jobs:
             --repository "$GITHUB_REPOSITORY" --artifact "$RUNNER_TEMP/npm-candidate" \
             --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \
             --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
+      - name: Upload sanitized release smoke diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: oracle-release-smoke-diagnostics-${{ needs.plan.outputs.source }}
+          path: |
+            ${{ runner.temp }}/release-smoke-evidence/**/*.json
+            ${{ runner.temp }}/release-smoke-evidence/**/*.md
+            ${{ runner.temp }}/release-smoke-evidence/**/*.txt
+          if-no-files-found: warn
+          retention-days: 7
       - name: Bind package qualification to the retained candidate
         env:
           SOURCE_REF: ${{ needs.plan.outputs.source }}

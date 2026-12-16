@@ -545,6 +545,8 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
   await writeFile(join(repoDir, "deploy.tfstate"), "{}\n");
   await mkdir(join(repoDir, ".pi"), { recursive: true });
   await writeFile(join(repoDir, ".pi", "oracle.json"), "{}\n");
+  await mkdir(join(repoDir, ".oracle-context"), { recursive: true });
+  await writeFile(join(repoDir, ".oracle-context", "context.md"), "legacy agent notes\n");
   await mkdir(join(repoDir, ".artifacts"), { recursive: true });
   await writeFile(join(repoDir, ".artifacts", "shot.png"), "png\n");
   await mkdir(join(repoDir, ".crabbox"), { recursive: true });
@@ -568,6 +570,7 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
   // Symlinks targeting excluded secret/state or gitignored paths inside root must be excluded.
   await symlink(join(repoDir, "secrets"), join(repoDir, "expose-secrets"));
   await symlink(join(repoDir, ".pi"), join(repoDir, "expose-pi"));
+  await symlink(join(repoDir, ".oracle-context"), join(repoDir, "expose-oracle-context"));
   await symlink(join(repoDir, ".env"), join(repoDir, "expose-env.txt"));
   await symlink(join(repoDir, "ignored-dir"), join(repoDir, "public-ignored"));
   await symlink(join(repoDir, "ignored-dir", "junk.txt"), join(repoDir, "link-ignored.txt"));
@@ -578,6 +581,7 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
   assert.equal(isExcludedRelativePath(".env"), true);
   assert.equal(isExcludedRelativePath(".env.example"), false);
   assert.equal(isExcludedRelativePath("secrets/token.txt"), true);
+  assert.equal(isExcludedRelativePath(".oracle-context/context.md"), true);
   assert.equal(isExcludedRelativePath("src/app.ts"), false);
 
   const zstOut = join(outDir, "context.tar.zst");
@@ -599,11 +603,13 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
     ".scratchpad.md",
     "deploy.tfstate",
     ".pi/oracle.json",
+    ".oracle-context/context.md",
     ".artifacts/shot.png",
     ".crabbox/token.json",
     ".terraform/terraform.tfstate",
     "expose-secrets/token.txt",
     "expose-pi/oracle.json",
+    "expose-oracle-context/context.md",
     "expose-env.txt",
     "public-ignored/junk.txt",
     "link-ignored.txt",
