@@ -17,12 +17,12 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { browserTiming } from "./browser-timing.ts";
 import { expandHomePath } from "./config.ts";
 
 const require = createRequire(import.meta.url);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
-const SIGKILL_ESCALATION_MS = 2_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
 
 const SCRUBBED_BROWSER_ENV_KEYS = new Set([
@@ -514,7 +514,6 @@ export interface ExecResult {
 
 export interface ExecOptions {
   timeoutMs?: number;
-  sigkillEscalationMs?: number;
   cwd?: string;
   signal?: AbortSignal;
   allowFailure?: boolean;
@@ -713,7 +712,7 @@ export async function runAgentBrowser(
       child.kill("SIGTERM");
       killEscalation = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      }, options.sigkillEscalationMs ?? SIGKILL_ESCALATION_MS);
+      }, browserTiming.sigkillEscalationMs);
       killEscalation.unref();
     };
 

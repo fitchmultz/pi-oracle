@@ -15,7 +15,7 @@ import {
   OracleArchiveTooLargeError,
   createContextArchive,
   isExcludedRelativePath,
-} from "../extensions/oracle/archive.ts";
+} from "../../extensions/oracle/archive.ts";
 import {
   agentBrowserEnv,
   ensureChromeInstalled,
@@ -25,7 +25,8 @@ import {
   resolveAuthProfileDir,
   runAgentBrowser,
   scrubBrowserSubprocessEnv,
-} from "../extensions/oracle/browser.ts";
+} from "../../extensions/oracle/browser.ts";
+import { browserTiming } from "../../extensions/oracle/browser-timing.ts";
 import {
   DEFAULT_ORACLE_CONFIG,
   getOracleJobsDir,
@@ -34,7 +35,7 @@ import {
   normalizeChatGptTier,
   normalizeGrokMode,
   normalizeProvider,
-} from "../extensions/oracle/config.ts";
+} from "../../extensions/oracle/config.ts";
 
 test("config only accepts canonical providers, ChatGPT tiers, and Grok modes", () => {
   assert.equal(normalizeProvider("ChatGPT"), "chatgpt");
@@ -153,8 +154,8 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
 });
 
 test("the README documents the package's supported Node engine range", async () => {
-  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  const readme = await readFile(new URL("../../README.md", import.meta.url), "utf8");
   assert.equal(/^-\s+Node\.js `([^`]+)`$/m.exec(readme)?.[1], pkg.engines.node);
 });
 
@@ -498,8 +499,13 @@ while :; do sleep 1; done
   process.env.PI_ORACLE_AGENT_BROWSER_BIN = trapScript;
   resetAgentBrowserCommandCache();
 
+  const originalDelay = browserTiming.sigkillEscalationMs;
+  t.after(() => {
+    browserTiming.sigkillEscalationMs = originalDelay;
+  });
+  browserTiming.sigkillEscalationMs = 40;
   await assert.rejects(
-    () => runAgentBrowser([], { timeoutMs: 60, sigkillEscalationMs: 40 }),
+    () => runAgentBrowser([], { timeoutMs: 60 }),
     /timed out/i,
   );
   const childPid = Number((await readFile(pidFile, "utf8")).trim());

@@ -25,8 +25,8 @@ import {
   type BeforeAgentStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
-import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../extensions/oracle/config.ts";
-import { parseChatGptConversationTarget, resolveWorkerScriptPath } from "../extensions/oracle/index.ts";
+import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../../extensions/oracle/config.ts";
+import { parseChatGptConversationTarget, resolveWorkerScriptPath } from "../../extensions/oracle/index.ts";
 import {
   cancelJob,
   cleanJobDir,
@@ -38,7 +38,7 @@ import {
   readJob,
   spawnDetachedWorker,
   writeJsonAtomic,
-} from "../extensions/oracle/jobs.ts";
+} from "../../extensions/oracle/jobs.ts";
 
 test("extension registers tools, commands, completions, prompt guidance, codemode schemas, and lifecycle via Pi SDK", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-ext-int-"));
@@ -96,7 +96,7 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
         });
       },
     ],
-    additionalExtensionPaths: [fileURLToPath(new URL("../", import.meta.url))],
+    additionalExtensionPaths: [fileURLToPath(new URL("../../", import.meta.url))],
   });
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
@@ -612,7 +612,7 @@ test("bundled worker.mjs executes cleanly under node_modules via plain Node with
   await mkdir(jobsDir, { recursive: true });
   await mkdir(join(dataDir, "state"), { recursive: true });
 
-  const builtWorkerSrc = fileURLToPath(new URL("../extensions/oracle/worker.mjs", import.meta.url));
+  const builtWorkerSrc = fileURLToPath(new URL("../../extensions/oracle/worker.mjs", import.meta.url));
   const nmWorkerPath = join(pkgWorkerDir, "worker.mjs");
   await copyFile(builtWorkerSrc, nmWorkerPath);
 

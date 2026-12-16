@@ -10,8 +10,8 @@ import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { BrowserSession } from "../extensions/oracle/browser.ts";
-import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../extensions/oracle/config.ts";
+import { BrowserSession } from "../../extensions/oracle/browser.ts";
+import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../../extensions/oracle/config.ts";
 import {
   cancelJob,
   createJobRecord,
@@ -23,11 +23,11 @@ import {
   spawnDetachedWorker,
   writeJsonAtomic,
   type OracleJob,
-} from "../extensions/oracle/jobs.ts";
-import type { ProviderDriver } from "../extensions/oracle/providers/types.ts";
-import { runWorkerJob, type RunWorkerOptions } from "../extensions/oracle/worker.ts";
+} from "../../extensions/oracle/jobs.ts";
+import type { ProviderDriver } from "../../extensions/oracle/providers/types.ts";
+import { runWorkerJob, type RunWorkerOptions } from "../../extensions/oracle/worker.ts";
 
-const WORKER_SCRIPT = fileURLToPath(new URL("../extensions/oracle/worker.ts", import.meta.url));
+const WORKER_SCRIPT = fileURLToPath(new URL("../../extensions/oracle/worker.ts", import.meta.url));
 
 async function getProcessStartToken(pid: number): Promise<string> {
   const identity = await getProcessIdentity(pid);
