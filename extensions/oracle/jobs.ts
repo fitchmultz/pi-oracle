@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -190,15 +190,14 @@ type ProcessIdentity =
 export async function getProcessIdentity(
   pid: number | undefined,
   signal?: AbortSignal,
-  legacy = false,
 ): Promise<ProcessIdentity> {
   if (pid === undefined || !isProcessAlive(pid)) return { status: "missing" };
-  const token = signal?.aborted ? undefined : await readProcessStartToken(pid, signal, legacy);
+  const token = signal?.aborted ? undefined : await readProcessStartToken(pid, signal);
   if (token) return { status: "verified", token };
   return isProcessAlive(pid) ? { status: "unavailable" } : { status: "missing" };
 }
 
-async function readProcessStartToken(pid: number, signal?: AbortSignal, legacy = false): Promise<string | undefined> {
+async function readProcessStartToken(pid: number, signal?: AbortSignal): Promise<string | undefined> {
   if (process.platform === "linux") {
     try {
       const statText = await readFile(`/proc/${pid}/stat`, { encoding: "utf8", signal });
@@ -240,11 +239,11 @@ async function readProcessStartToken(pid: number, signal?: AbortSignal, legacy =
   try {
     const { stdout } = await promisify(execFile)("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
-      env: legacy ? process.env : { ...process.env, TZ: "UTC", LC_ALL: "C" },
+      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
       signal,
     });
     const out = stdout.trim();
-    return out ? `${legacy ? "ps" : "ps-utc"}:${out.replace(/\s+/g, " ")}` : undefined;
+    return out ? `ps-utc:${out.replace(/\s+/g, " ")}` : undefined;
   } catch {
     return undefined;
   }
@@ -269,13 +268,10 @@ async function trackedProcessState(
     ? expectedStartToken
     : undefined;
   if (!token) return isProcessAlive(pid) ? "unknown" : "dead";
-  // Legacy ps tokens depend on the caller's timezone and locale, so mismatches
-  // cannot prove that the PID was reused.
-  const legacy = process.platform !== "linux" && process.platform !== "win32" && token.startsWith("ps:");
-  const actual = await getProcessIdentity(pid, undefined, legacy);
+  const actual = await getProcessIdentity(pid);
   if (actual.status === "missing") return "dead";
   if (actual.status === "unavailable") return "unknown";
-  return actual.token === token ? "alive" : legacy ? "unknown" : "dead";
+  return actual.token === token ? "alive" : "dead";
 }
 
 /** Only a verified match may receive a signal. */
@@ -523,11 +519,11 @@ export async function createJobRecord(input: CreateJobInput): Promise<{ job: Ora
 export async function spawnDetachedWorker(
   workerScriptPath: string,
   jobDir: string,
-  options: { agentDir?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+  options: { agentDir?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; identityRetryMs?: number } = {},
 ): Promise<{ pid: number; startToken: string; nonce: string }> {
   options.signal?.throwIfAborted();
   const nonce = randomUUID();
-  const child = spawn(process.execPath, [workerScriptPath, jobDir, "--wait-for-launch"], {
+  const child = childProcess.spawn(process.execPath, [workerScriptPath, jobDir, "--wait-for-launch"], {
     detached: true,
     stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: scrubBrowserSubprocessEnv({
@@ -547,7 +543,7 @@ export async function spawnDetachedWorker(
     if (process.platform === "win32") {
       for (let retry = 0; identity.status === "unavailable" && retry < 2; retry += 1) {
         options.signal?.throwIfAborted();
-        await sleep(150, undefined, { signal: options.signal });
+        await sleep(options.identityRetryMs ?? 150, undefined, { signal: options.signal });
         identity = await getProcessIdentity(pid, options.signal);
       }
     }
@@ -647,26 +643,29 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
 }
 
 async function waitForWorkerExit(
-  jobDir: string,
   pid: number,
   timeoutMs: number,
+  pollMs = 50,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const latest = readJobFromDir(jobDir);
-    if (latest && isTerminalStatus(latest.status)) return true;
     if (!isProcessAlive(pid)) return true;
-    await sleep(100);
+    await sleep(pollMs);
   }
   return !isProcessAlive(pid);
 }
 
-export async function cancelJob(jobId: string, agentDir?: string): Promise<OracleJob> {
+export async function cancelJob(
+  jobId: string,
+  agentDir?: string,
+  options: { pollMs?: number } = {},
+): Promise<OracleJob> {
   const job = readJob(jobId, agentDir);
   if (!job) throw new Error(`Oracle job not found: ${jobId}`);
   if (isTerminalStatus(job.status)) return job;
 
   const jobDir = getJobDir(job.id, agentDir);
+  const pollMs = options.pollMs ?? 50;
   // Workers check the marker at startup and while running.
   await writeFile(getCancelMarkerPath(jobDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
 
@@ -680,7 +679,7 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
       }
     }
 
-    const exited = await waitForWorkerExit(jobDir, job.workerPid, TERM_ESCALATION_MS);
+    const exited = await waitForWorkerExit(job.workerPid, TERM_ESCALATION_MS, pollMs);
     if (!exited && await isTrackedProcessAlive(job.workerPid, job.workerStartToken) &&
       !isTerminalStatus(readJobFromDir(jobDir)?.status ?? job.status)) {
       try {
@@ -688,7 +687,7 @@ export async function cancelJob(jobId: string, agentDir?: string): Promise<Oracl
       } catch {
         // Ignore race.
       }
-      await waitForWorkerExit(jobDir, job.workerPid, 2_000);
+      await waitForWorkerExit(job.workerPid, 2_000, pollMs);
     }
   }
 

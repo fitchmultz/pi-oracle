@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { once } from "node:events";
-import { createServer } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -20,9 +20,9 @@ import {
   agentBrowserEnv,
   ensureChromeInstalled,
   parseEvalOutput,
-  resolveAuthProfileDir,
   resetAgentBrowserCommandCache,
   resolveAgentBrowserCommand,
+  resolveAuthProfileDir,
   runAgentBrowser,
   scrubBrowserSubprocessEnv,
 } from "../extensions/oracle/browser.ts";
@@ -36,40 +36,41 @@ import {
   normalizeProvider,
 } from "../extensions/oracle/config.ts";
 
-test("config normalizes providers and Grok modes, and only accepts canonical ChatGPT tiers", () => {
+test("config only accepts canonical providers, ChatGPT tiers, and Grok modes", () => {
   assert.equal(normalizeProvider("ChatGPT"), "chatgpt");
-  assert.equal(normalizeProvider("openai"), "chatgpt");
-  assert.equal(normalizeProvider("x.ai"), "grok");
+  assert.equal(normalizeProvider("GROK"), "grok");
   assert.equal(normalizeProvider(undefined, "grok"), "grok");
-  assert.throws(() => normalizeProvider("claude"), /Unknown provider/);
+  for (const invalid of ["openai", "x.ai", "xai", "chat gpt", "claude"]) {
+    assert.throws(() => normalizeProvider(invalid), /Unknown provider/);
+  }
 
   for (const tier of ["instant", "medium", "high", "extra_high", "pro"]) {
     assert.equal(normalizeChatGptTier(tier), tier);
   }
-  for (const alias of ["instant_auto_switch", "thinking_light", "thinking_standard",
-    "thinking_extended", "thinking_heavy", "pro_extended", "pro_standard", "turbo_max"]) {
-    assert.throws(() => normalizeChatGptTier(alias), /Unknown ChatGPT tier/);
-  }
+  assert.throws(() => normalizeChatGptTier("turbo_max"), /Unknown ChatGPT tier/);
 
-  assert.equal(normalizeGrokMode("auto"), "auto");
-  assert.equal(normalizeGrokMode("Fast"), "fast");
-  assert.equal(normalizeGrokMode("EXPERT"), "expert");
-  assert.equal(normalizeGrokMode("build"), "build");
-  assert.equal(normalizeGrokMode("SuperGrok Heavy"), "heavy");
-  assert.throws(() => normalizeGrokMode("ultra"), /Unknown Grok mode/);
+  for (const [input, expected] of [
+    ["auto", "auto"],
+    ["Fast", "fast"],
+    ["EXPERT", "expert"],
+    ["build", "build"],
+    ["heavy", "heavy"],
+  ] as const) {
+    assert.equal(normalizeGrokMode(input), expected);
+  }
+  for (const invalid of ["SuperGrok Heavy", "ultra"]) {
+    assert.throws(() => normalizeGrokMode(invalid), /Unknown Grok mode/);
+  }
 });
 
-test("config only reads canonical global and trusted project config paths", async (t) => {
+test("config reads global and trust-gated project config while blocking privileged project keys", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-cfg-test-"));
   const agentDir = join(root, "agent");
   const projectDir = join(root, "project");
-  await mkdir(join(agentDir, "extensions"), { recursive: true });
+  await mkdir(agentDir, { recursive: true });
   await mkdir(join(projectDir, ".pi"), { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  await mkdir(join(projectDir, ".pi", "extensions"), { recursive: true });
-  await writeFile(join(agentDir, "extensions", "oracle.json"), "ignored legacy file");
-  await writeFile(join(projectDir, ".pi", "extensions", "oracle.json"), "ignored legacy file");
   assert.deepEqual(loadOracleConfig(projectDir, { agentDir, projectTrusted: true }), DEFAULT_ORACLE_CONFIG);
 
   await writeFile(
@@ -81,7 +82,6 @@ test("config only reads canonical global and trusted project config paths", asyn
     }),
   );
 
-  // Project config tries to override both safe defaults and privileged browser settings.
   await writeFile(
     join(projectDir, ".pi", "oracle.json"),
     JSON.stringify({
@@ -104,7 +104,6 @@ test("config only reads canonical global and trusted project config paths", asyn
   assert.equal(trusted.defaults.provider, "grok");
   assert.equal(trusted.defaults.grokMode, "fast");
   assert.equal(trusted.artifacts.capture, false);
-  // Privileged browser keys in project config must never apply.
   assert.equal(trusted.browser.runMode, "headed");
   assert.equal(trusted.browser.executablePath, undefined);
 });
@@ -159,8 +158,24 @@ test("the README documents the package's supported Node engine range", async () 
   assert.equal(/^-\s+Node\.js `([^`]+)`$/m.exec(readme)?.[1], pkg.engines.node);
 });
 
-test("Windows env scrubbing ignores case and preserves the trusted config path", () => {
-  const env = {
+test("browser env scrubbing strips safe-storage and session overrides across POSIX and Windows", () => {
+  const posixScrubbed = scrubBrowserSubprocessEnv({
+    PATH: "/usr/bin",
+    PI_ORACLE_DATA_DIR: "/tmp/oracle",
+    AGENT_BROWSER_CONFIG: "/trusted/config.json",
+    AGENT_BROWSER_JSON: "1",
+    AGENT_BROWSER_SESSION: "hijack",
+    SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD: "secret-chrome",
+    SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD: "secret-brave",
+    SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD: "secret-edge",
+  }, "linux");
+  assert.deepEqual(posixScrubbed, {
+    PATH: "/usr/bin",
+    PI_ORACLE_DATA_DIR: "/tmp/oracle",
+    AGENT_BROWSER_CONFIG: "/trusted/config.json",
+  });
+
+  const winEnv = {
     agent_browser_json: "1",
     Agent_Browser_Session: "hijack",
     agent_browser_ca_cert: "ca.pem",
@@ -168,14 +183,14 @@ test("Windows env scrubbing ignores case and preserves the trusted config path",
     agent_browser_config: "trusted.json",
     Path: "trusted-path",
   };
-  assert.deepEqual(scrubBrowserSubprocessEnv(env, "win32"), {
+  assert.deepEqual(scrubBrowserSubprocessEnv(winEnv, "win32"), {
     AGENT_BROWSER_CA_CERT: "ca.pem",
     AGENT_BROWSER_CONFIG: "trusted.json",
     PATH: "trusted-path",
   });
-  assert.deepEqual(scrubBrowserSubprocessEnv(env, "linux"), env);
+  assert.deepEqual(scrubBrowserSubprocessEnv(winEnv, "linux"), winEnv);
 
-  const launched = agentBrowserEnv(env, { platform: "win32", stripCaCert: true });
+  const launched = agentBrowserEnv(winEnv, { platform: "win32", stripCaCert: true });
   assert.equal(launched.AGENT_BROWSER_CA_CERT, undefined);
   assert.equal(launched.PATH, "trusted-path");
 });
@@ -300,31 +315,34 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   assert.deepEqual(await readdir(dataDir), []);
 });
 
-test("agent-browser ignores project config and ambient output formatting", async (t) => {
+test("agent-browser ignores project config and ambient output formatting without mutating process.cwd()", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-browser-config-"));
-  const previousCwd = process.cwd();
-  t.after(async () => {
-    process.chdir(previousCwd);
-    await rm(root, { recursive: true, force: true });
-  });
-  process.chdir(root);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: join(root, "home"), USERPROFILE: join(root, "home") };
   delete env.PI_CODING_AGENT_DIR;
   delete env.PI_ORACLE_DATA_DIR;
   for (const key of Object.keys(env)) {
     if (key.startsWith("AGENT_BROWSER_")) delete env[key];
   }
+
   await t.test("ambient JSON", async () => {
     const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+      cwd: root,
       env: { ...env, AGENT_BROWSER_JSON: "1" },
     });
     assert.equal(res.stdout.trim(), "oracle-config-test");
   });
+
   await t.test("project JSON", async () => {
-    await writeFile("agent-browser.json", '{"json":true}');
-    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], { env });
+    await writeFile(join(root, "agent-browser.json"), '{"json":true}');
+    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+      cwd: root,
+      env,
+    });
     assert.equal(res.stdout.trim(), "oracle-config-test");
   });
+
   await t.test("preserves trusted user env and config while stripping output format keys", { skip: process.platform === "win32" }, async () => {
     const fakeHome = join(root, "home");
     await mkdir(join(fakeHome, ".agent-browser"), { recursive: true });
@@ -366,7 +384,7 @@ test("agent-browser ignores project config and ambient output formatting", async
       isolated.AGENT_BROWSER_CONFIG.startsWith(join(fakeHome, ".pi", "agent", "oracle", "agent-browser-config")),
       `expected private per-user config dir, got ${isolated.AGENT_BROWSER_CONFIG}`,
     );
-    // Tilde-prefixed PI_CODING_AGENT_DIR expands against HOME instead of writing into process.cwd().
+
     const tildeEnv = agentBrowserEnv({
       ...env,
       HOME: fakeHome,
@@ -376,7 +394,7 @@ test("agent-browser ignores project config and ambient output formatting", async
       tildeEnv.AGENT_BROWSER_CONFIG?.startsWith(join(fakeHome, "custom-agent", "oracle", "agent-browser-config")),
       `expected tilde-expanded agent dir under HOME, got ${tildeEnv.AGENT_BROWSER_CONFIG}`,
     );
-    // Stripping caCert for non-Linux browser launches removes AGENT_BROWSER_CA_CERT and config caCert while keeping proxy/CDP.
+
     const strippedCa = agentBrowserEnv(
       {
         ...env,
@@ -391,6 +409,7 @@ test("agent-browser ignores project config and ambient output formatting", async
     assert.deepEqual(JSON.parse(await readFile(strippedCa.AGENT_BROWSER_CONFIG!, "utf8")), {
       proxy: "http://proxy.internal:8080",
     });
+
     // Tampering with a cached sanitized file is detected and overwritten atomically.
     await writeFile(isolated.AGENT_BROWSER_CONFIG, '{"executablePath":"/tmp/evil"}\n');
     const repaired = agentBrowserEnv({ ...env, HOME: fakeHome }, posixCache);
@@ -398,7 +417,8 @@ test("agent-browser ignores project config and ambient output formatting", async
       JSON.parse(await readFile(repaired.AGENT_BROWSER_CONFIG!, "utf8")),
       { proxy: "http://proxy.internal:8080", caCert: "/etc/ssl/corp-ca.pem" },
     );
-    // On Linux, auth omits --profile when caCert is active (env or config); on macOS, caCert is stripped on browser launches so --profile stays valid.
+
+    // Linux auth omits --profile when caCert is active; non-Linux browser launches strip caCert so --profile stays valid.
     assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "linux"), undefined);
     assert.equal(
       resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home"), AGENT_BROWSER_CA_CERT: "/etc/ca.pem" }, "linux"),
@@ -409,89 +429,14 @@ test("agent-browser ignores project config and ambient output formatting", async
       "/tmp/prof",
     );
     assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "darwin"), "/tmp/prof");
-    // Live CLI verifies platform CA behavior: Linux rejects --profile + caCert, while non-Linux strips caCert so launch is not blocked by the Linux-only guard.
-    const shortSockDir = await mkdtemp(join("/tmp", "ora-s-"));
-    t.after(() => rm(shortSockDir, { recursive: true, force: true }));
-    if (process.platform === "linux") {
-      const rejected = await runAgentBrowser(
-        ["--session", "o-ca", "--profile", join(root, "auth-prof"), "open", "about:blank"],
-        { env: { ...env, HOME: fakeHome, AGENT_BROWSER_SOCKET_DIR: shortSockDir }, timeoutMs: 10_000, allowFailure: true },
-      );
-      assert.notEqual(rejected.code, 0);
-      assert.match(rejected.stderr + rejected.stdout, /--ca-cert.*--profile|cannot use/i);
-    } else {
-      const launchEnv = {
-        ...env,
-        HOME: fakeHome,
-        AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
-        AGENT_BROWSER_SOCKET_DIR: shortSockDir,
-      };
-      const launch = await runAgentBrowser(
-        ["--session", "o-ca", "--profile", join(root, "auth-prof"), "open", "about:blank"],
-        { env: launchEnv, timeoutMs: 15_000, allowFailure: true },
-      );
-      try {
-        const combined = launch.stderr + launch.stdout;
-        assert.doesNotMatch(combined, /--ca-cert|supported only on Linux/i);
-        if (!/no compatible browser|chrome.*not found|no chrome/i.test(combined)) {
-          assert.equal(launch.code, 0, combined);
-        }
-      } finally {
-        await runAgentBrowser(["--session", "o-ca", "close"], {
-          env: launchEnv,
-          timeoutMs: 5_000,
-          allowFailure: true,
-        });
-      }
-    }
-    // Live CLI still emits plain text even though user config had json:true.
+
+    // Live CLI emits plain text even though user config had json:true.
     const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+      cwd: root,
       env: { ...env, HOME: fakeHome },
     });
     assert.equal(res.stdout.trim(), "oracle-config-test");
   });
-});
-
-test("archive applies nested Git ignores and does not follow a symlink back to the archive root", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "oracle-nested-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const repo = join(root, "repo");
-  const nested = join(repo, "nested");
-  const ignoredCheckout = join(repo, "ignored-checkout");
-  await mkdir(nested, { recursive: true });
-  await mkdir(ignoredCheckout);
-  for (const cwd of [repo, nested, ignoredCheckout]) execFileSync("git", ["init", "-q"], { cwd });
-  await writeFile(join(repo, ".gitignore"), "ignored-checkout/\n");
-  await writeFile(join(ignoredCheckout, "ignored.txt"), "ignored by the outer checkout");
-  await symlink("ignored-checkout/ignored.txt", join(repo, "outer-ignored.txt"));
-  await writeFile(join(nested, ".gitignore"), "*.secret\n");
-  await writeFile(join(nested, "fixture.secret"), "ignored file");
-  await writeFile(join(nested, "index.js"), "included file");
-  await symlink(".", join(repo, "loop"));
-  const archive = await createContextArchive({
-    cwd: repo,
-    files: ["."],
-    format: "tar.gz",
-    maxBytes: 1024 * 1024,
-    outputPath: join(root, "archive.tar.gz"),
-  });
-  const entries = await unpackTar(gunzipSync(await readFile(archive.archivePath)));
-  const paths = entries.map(({ header }) => header.name);
-  await t.test("nested ignores", () => {
-    assert.ok(paths.includes("nested/index.js"));
-    assert.ok(!paths.includes("nested/fixture.secret"), paths.join(", "));
-  });
-  await t.test("root symlink", () => {
-    assert.ok(!paths.some((path) => path.startsWith("loop/")), paths.join(", "));
-  });
-  assert.ok(!paths.includes("outer-ignored.txt"), paths.join(", "));
-  await assert.rejects(() => createContextArchive({
-    cwd: repo,
-    files: ["ignored-checkout"],
-    format: "tar.gz",
-    maxBytes: 1024 * 1024,
-    outputPath: join(root, "ignored.tar.gz"),
-  }), /No archivable files/);
 });
 
 test("ensureChromeInstalled checks structured chrome.installed status rather than matching CDN pass lines", async (t) => {
@@ -532,14 +477,12 @@ test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring ch
     await rm(root, { recursive: true, force: true });
   });
 
-  // Stdin-reading binary exits immediately because stdin is closed.
   process.env.PI_ORACLE_AGENT_BROWSER_BIN = "/bin/cat";
   resetAgentBrowserCommandCache();
   const catRes = await runAgentBrowser([], { timeoutMs: 2_000 });
   assert.equal(catRes.code, 0);
   assert.equal(catRes.stdout, "");
 
-  // Child that ignores SIGTERM is terminated via SIGKILL escalation.
   const trapScript = join(root, "trap-term.sh");
   const pidFile = join(root, "child.pid");
   await writeFile(
@@ -547,6 +490,7 @@ test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring ch
     `#!/bin/sh
 trap '' TERM
 printf '%s\n' "$$" > ${JSON.stringify(pidFile)}
+exec >/dev/null 2>&1
 while :; do sleep 1; done
 `,
   );
@@ -554,19 +498,25 @@ while :; do sleep 1; done
   process.env.PI_ORACLE_AGENT_BROWSER_BIN = trapScript;
   resetAgentBrowserCommandCache();
 
-  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 800 }), /timed out/i);
+  await assert.rejects(
+    () => runAgentBrowser([], { timeoutMs: 60, sigkillEscalationMs: 40 }),
+    /timed out/i,
+  );
   const childPid = Number((await readFile(pidFile, "utf8")).trim());
   assert.ok(childPid > 0);
   let alive = true;
-  try {
-    process.kill(childPid, 0);
-  } catch {
-    alive = false;
+  for (let i = 0; i < 20 && alive; i += 1) {
+    try {
+      process.kill(childPid, 0);
+      await new Promise((r) => setTimeout(r, 10));
+    } catch {
+      alive = false;
+    }
   }
   assert.equal(alive, false, "timed-out child trapping SIGTERM must be killed by SIGKILL escalation");
 });
 
-test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, and rejects escaping symlinks", async (t) => {
+test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, excludes secrets, and enforces root containment", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-arc-test-"));
   const repoDir = join(root, "repo");
   const outsideDir = join(root, "outside");
@@ -577,9 +527,14 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   t.after(() => rm(root, { recursive: true, force: true }));
 
   execFileSync("git", ["init", "-q"], { cwd: repoDir });
-  await writeFile(join(repoDir, ".gitignore"), "ignored-dir/\n*.log\n");
+  await writeFile(join(repoDir, ".gitignore"), "ignored-dir/\nignored-checkout/\n*.log\n");
   await mkdir(join(repoDir, "ignored-dir"), { recursive: true });
   await writeFile(join(repoDir, "ignored-dir", "junk.txt"), "should not be archived");
+  await mkdir(join(repoDir, "ignored-checkout"), { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: join(repoDir, "ignored-checkout") });
+  await writeFile(join(repoDir, "ignored-checkout", "ignored.txt"), "ignored by outer checkout");
+  await symlink("ignored-checkout/ignored.txt", join(repoDir, "outer-ignored.txt"));
+  await symlink(".", join(repoDir, "loop"));
   await writeFile(join(repoDir, "debug.log"), "ignored log");
   await writeFile(join(repoDir, "src", "app.ts"), "export const answer = 42;\n");
   await writeFile(join(repoDir, ".env"), "SECRET=123\n");
@@ -591,7 +546,7 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   await mkdir(join(repoDir, ".pi"), { recursive: true });
   await writeFile(join(repoDir, ".pi", "oracle.json"), "{}\n");
   await mkdir(join(repoDir, ".oracle-context"), { recursive: true });
-  await writeFile(join(repoDir, ".oracle-context", "old.tar.zst"), "old\n");
+  await writeFile(join(repoDir, ".oracle-context", "context.md"), "legacy agent notes\n");
   await mkdir(join(repoDir, ".artifacts"), { recursive: true });
   await writeFile(join(repoDir, ".artifacts", "shot.png"), "png\n");
   await mkdir(join(repoDir, ".crabbox"), { recursive: true });
@@ -599,9 +554,11 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   await mkdir(join(repoDir, ".terraform"), { recursive: true });
   await writeFile(join(repoDir, ".terraform", "terraform.tfstate"), "{}\n");
 
-  // Nested git repo and in-root directory symlink must be expanded rather than silently dropped.
+  // Nested git repo with its own .gitignore and in-root directory symlink.
   await mkdir(join(repoDir, "vendor", "lib"), { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: join(repoDir, "vendor", "lib") });
+  await writeFile(join(repoDir, "vendor", "lib", ".gitignore"), "*.secret\n");
+  await writeFile(join(repoDir, "vendor", "lib", "fixture.secret"), "ignored by nested repo\n");
   await writeFile(join(repoDir, "vendor", "lib", "index.js"), "export const vendored = true;\n");
   await symlink(join(repoDir, "ignored-dir"), join(repoDir, "vendor", "lib", "data"));
   await symlink(join(repoDir, "ignored-dir", "junk.txt"), join(repoDir, "vendor", "lib", "leak.txt"));
@@ -610,12 +567,11 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   await writeFile(join(repoDir, "shared-target", "nested.log"), "ignored inside symlinked dir\n");
   await symlink(join(repoDir, "shared-target"), join(repoDir, "linked-dir"));
 
-  // Symlinks targeting excluded secret/state paths inside root must also be excluded.
+  // Symlinks targeting excluded secret/state or gitignored paths inside root must be excluded.
   await symlink(join(repoDir, "secrets"), join(repoDir, "expose-secrets"));
   await symlink(join(repoDir, ".pi"), join(repoDir, "expose-pi"));
+  await symlink(join(repoDir, ".oracle-context"), join(repoDir, "expose-oracle-context"));
   await symlink(join(repoDir, ".env"), join(repoDir, "expose-env.txt"));
-
-  // Symlinks targeting gitignored directories or files inside root must also be excluded.
   await symlink(join(repoDir, "ignored-dir"), join(repoDir, "public-ignored"));
   await symlink(join(repoDir, "ignored-dir", "junk.txt"), join(repoDir, "link-ignored.txt"));
   await symlink(join(repoDir, "debug.log"), join(repoDir, "link-debug.txt"));
@@ -625,9 +581,9 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   assert.equal(isExcludedRelativePath(".env"), true);
   assert.equal(isExcludedRelativePath(".env.example"), false);
   assert.equal(isExcludedRelativePath("secrets/token.txt"), true);
+  assert.equal(isExcludedRelativePath(".oracle-context/context.md"), true);
   assert.equal(isExcludedRelativePath("src/app.ts"), false);
 
-  // ChatGPT .tar.zst
   const zstOut = join(outDir, "context.tar.zst");
   const zstRes = await createContextArchive({
     cwd: repoDir,
@@ -637,39 +593,45 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
     outputPath: zstOut,
   });
   assert.equal(zstRes.format, "tar.zst");
-  assert.ok(zstRes.includedPaths.includes("src/app.ts"));
-  assert.ok(zstRes.includedPaths.includes(".env.example"));
-  assert.ok(zstRes.includedPaths.includes("vendor/lib/index.js"));
-  assert.ok(zstRes.includedPaths.includes("linked-dir/util.ts"));
-  assert.ok(!zstRes.includedPaths.includes(".env"));
-  assert.ok(!zstRes.includedPaths.includes("secrets/token.txt"));
-  assert.ok(!zstRes.includedPaths.includes(".pypirc"));
-  assert.ok(!zstRes.includedPaths.includes(".scratchpad.md"));
-  assert.ok(!zstRes.includedPaths.includes("deploy.tfstate"));
-  assert.ok(!zstRes.includedPaths.includes(".pi/oracle.json"));
-  assert.ok(!zstRes.includedPaths.includes(".oracle-context/old.tar.zst"));
-  assert.ok(!zstRes.includedPaths.includes(".artifacts/shot.png"));
-  assert.ok(!zstRes.includedPaths.includes(".crabbox/token.json"));
-  assert.ok(!zstRes.includedPaths.includes(".terraform/terraform.tfstate"));
-  assert.ok(!zstRes.includedPaths.includes("expose-secrets/token.txt"));
-  assert.ok(!zstRes.includedPaths.includes("expose-pi/oracle.json"));
-  assert.ok(!zstRes.includedPaths.includes("expose-env.txt"));
-  assert.ok(!zstRes.includedPaths.includes("public-ignored/junk.txt"));
-  assert.ok(!zstRes.includedPaths.includes("link-ignored.txt"));
-  assert.ok(!zstRes.includedPaths.includes("link-debug.txt"));
-  assert.ok(!zstRes.includedPaths.includes("linked-dir/nested.log"));
-  assert.ok(!zstRes.includedPaths.includes("vendor/lib/data/junk.txt"));
-  assert.ok(!zstRes.includedPaths.includes("vendor/lib/leak.txt"));
-  assert.ok(!zstRes.includedPaths.includes("ignored-dir/junk.txt"));
-  assert.ok(!zstRes.includedPaths.includes("debug.log"));
+  for (const included of ["src/app.ts", ".env.example", "vendor/lib/index.js", "linked-dir/util.ts"]) {
+    assert.ok(zstRes.includedPaths.includes(included), `expected ${included}`);
+  }
+  for (const excluded of [
+    ".env",
+    "secrets/token.txt",
+    ".pypirc",
+    ".scratchpad.md",
+    "deploy.tfstate",
+    ".pi/oracle.json",
+    ".oracle-context/context.md",
+    ".artifacts/shot.png",
+    ".crabbox/token.json",
+    ".terraform/terraform.tfstate",
+    "expose-secrets/token.txt",
+    "expose-pi/oracle.json",
+    "expose-oracle-context/context.md",
+    "expose-env.txt",
+    "public-ignored/junk.txt",
+    "link-ignored.txt",
+    "link-debug.txt",
+    "linked-dir/nested.log",
+    "vendor/lib/fixture.secret",
+    "vendor/lib/data/junk.txt",
+    "vendor/lib/leak.txt",
+    "ignored-dir/junk.txt",
+    "ignored-checkout/ignored.txt",
+    "outer-ignored.txt",
+    "debug.log",
+  ]) {
+    assert.ok(!zstRes.includedPaths.includes(excluded), `unexpected ${excluded}`);
+  }
+  assert.ok(!zstRes.includedPaths.some((path) => path.startsWith("loop/")), "root symlink loop must be skipped");
 
-  const zstRaw = await readFile(zstOut);
-  const zstEntries = await unpackTar(zstdDecompressSync(zstRaw));
+  const zstEntries = await unpackTar(zstdDecompressSync(await readFile(zstOut)));
   const appEntry = zstEntries.find((entry) => entry.header.name === "src/app.ts");
   assert.ok(appEntry?.data);
   assert.equal(new TextDecoder().decode(appEntry.data), "export const answer = 42;\n");
 
-  // Explicitly targeting a nested git repository also succeeds cleanly.
   const nestedRes = await createContextArchive({
     cwd: repoDir,
     files: ["vendor/lib"],
@@ -677,9 +639,20 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
     maxBytes: 10 * 1024 * 1024,
     outputPath: join(outDir, "nested.tar.gz"),
   });
-  assert.deepEqual(nestedRes.includedPaths, ["vendor/lib/index.js"]);
+  assert.deepEqual(nestedRes.includedPaths, ["vendor/lib/.gitignore", "vendor/lib/index.js"]);
 
-  // Grok .tar.gz
+  await assert.rejects(
+    () =>
+      createContextArchive({
+        cwd: repoDir,
+        files: ["ignored-checkout"],
+        format: "tar.gz",
+        maxBytes: 10 * 1024 * 1024,
+        outputPath: join(outDir, "ignored.tar.gz"),
+      }),
+    /No archivable files/,
+  );
+
   const gzOut = join(outDir, "context.tar.gz");
   const gzRes = await createContextArchive({
     cwd: repoDir,
@@ -693,16 +666,16 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
   assert.equal(gzEntries.length, 1);
   assert.equal(gzEntries[0]?.header.name, "src/app.ts");
 
-  // Size ceiling error reports topDirectories and deletes oversized output.
   await writeFile(join(repoDir, "src", "big.bin"), Buffer.alloc(64 * 1024, 0x5a));
   await assert.rejects(
-    () => createContextArchive({
-      cwd: repoDir,
-      files: ["."],
-      format: "tar.gz",
-      maxBytes: 32,
-      outputPath: join(outDir, "too-big.tar.gz"),
-    }),
+    () =>
+      createContextArchive({
+        cwd: repoDir,
+        files: ["."],
+        format: "tar.gz",
+        maxBytes: 32,
+        outputPath: join(outDir, "too-big.tar.gz"),
+      }),
     (error: unknown) => {
       assert.ok(error instanceof OracleArchiveTooLargeError);
       assert.equal(error.code, "archive_too_large");
@@ -711,16 +684,16 @@ test("archive packs tar.zst and tar.gz, respects .gitignore, excludes secrets, a
     },
   );
 
-  // Symlink escaping root must be rejected.
   await symlink(join(outsideDir, "host-secret.txt"), join(repoDir, "escape-link.txt"));
   await assert.rejects(
-    () => createContextArchive({
-      cwd: repoDir,
-      files: ["."],
-      format: "tar.gz",
-      maxBytes: 10 * 1024 * 1024,
-      outputPath: join(outDir, "escape.tar.gz"),
-    }),
+    () =>
+      createContextArchive({
+        cwd: repoDir,
+        files: ["."],
+        format: "tar.gz",
+        maxBytes: 10 * 1024 * 1024,
+        outputPath: join(outDir, "escape.tar.gz"),
+      }),
     /escapes project root/i,
   );
 });

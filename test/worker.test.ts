@@ -1,0 +1,608 @@
+import assert from "node:assert/strict";
+import childProcess, { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { existsSync } from "node:fs";
+import fs, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test, { type TestContext } from "node:test";
+import { setImmediate, setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { BrowserSession } from "../extensions/oracle/browser.ts";
+import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../extensions/oracle/config.ts";
+import {
+  cancelJob,
+  createJobRecord,
+  getCancelMarkerPath,
+  getJobJsonPath,
+  getProcessIdentity,
+  getWorkerLockPath,
+  readJob,
+  spawnDetachedWorker,
+  writeJsonAtomic,
+  type OracleJob,
+} from "../extensions/oracle/jobs.ts";
+import type { ProviderDriver } from "../extensions/oracle/providers/types.ts";
+import { runWorkerJob, type RunWorkerOptions } from "../extensions/oracle/worker.ts";
+
+const WORKER_SCRIPT = fileURLToPath(new URL("../extensions/oracle/worker.ts", import.meta.url));
+
+async function getProcessStartToken(pid: number): Promise<string> {
+  const identity = await getProcessIdentity(pid);
+  assert.equal(identity.status, "verified");
+  return identity.token;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function mockStartTokenQuery(
+  t: TestContext,
+  platform: "darwin" | "win32",
+  lookup: (options: { timeout: number; signal?: AbortSignal }) => Promise<string>,
+) {
+  t.mock.property(process, "platform", platform);
+  const query = t.mock.fn(async (_file: string, _args: string[], options: { timeout: number; signal?: AbortSignal }) => ({
+    stdout: await lookup(options),
+    stderr: "",
+  }));
+  t.mock.property(
+    childProcess as { execFile: unknown },
+    "execFile",
+    Object.assign(
+      () => {
+        throw new Error("Expected promisified execFile");
+      },
+      { [promisify.custom]: query },
+    ),
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return query;
+}
+
+function setTestEnv(t: TestContext, name: string, value: string) {
+  const previous = process.env[name];
+  process.env[name] = value;
+  t.after(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+}
+
+for (const { platform, recover, queries } of [
+  { platform: "win32", recover: true, queries: 2 },
+  { platform: "win32", recover: false, queries: 3 },
+  { platform: "darwin", recover: false, queries: 1 },
+] as const) {
+  test(
+    recover
+      ? "Windows worker launch retries identity and publishes it before starting the child"
+      : `${platform} worker launch kills the waiting child without publishing an unverified PID`,
+    async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "oracle-worker-launch-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const { job, jobDir } = await createJobRecord({
+        provider: "chatgpt",
+        cwd: root,
+        prompt: "Worker launch",
+        config: DEFAULT_ORACLE_CONFIG,
+        agentDir: root,
+      });
+      const worker = join(root, "worker.mjs");
+      const started = join(jobDir, "started");
+      await writeFile(
+        worker,
+        `
+        import { readFileSync, writeFileSync } from "node:fs";
+        import { join } from "node:path";
+        process.once("message", (message) => {
+          if (message === "start") {
+            writeFileSync(join(process.argv[2], "started"), readFileSync(join(process.argv[2], "job.json")));
+          }
+          process.exit();
+        });
+        process.once("disconnect", () => process.exit(2));
+      `,
+      );
+
+      const pidsDuringLookup: (number | undefined)[] = [];
+      const ticks = "639000000000000001";
+      mockStartTokenQuery(t, platform, async () => {
+        pidsDuringLookup.push(readJob(job.id, root)?.workerPid);
+        if (pidsDuringLookup.length === 1 || !recover) throw new Error("creation-time query failed");
+        return `${ticks}\r\n`;
+      });
+      const spawnReal = spawn;
+      let child: ReturnType<typeof spawn> | undefined;
+      let exited: Promise<unknown[]> | undefined;
+      t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+        child = spawnReal(...args);
+        exited = once(child, "exit");
+        return child;
+      });
+      syncBuiltinESMExports();
+      t.after(() => {
+        child?.kill();
+      });
+
+      const launching = spawnDetachedWorker(worker, jobDir, { agentDir: root, identityRetryMs: 5 });
+      if (recover) {
+        const launched = await launching;
+        child?.ref();
+        assert.equal(launched.startToken, `win32:${ticks}`);
+        assert.deepEqual(await exited, [0, null]);
+        const published = JSON.parse(await readFile(started, "utf8")) as OracleJob;
+        assert.equal(published.workerPid, launched.pid);
+        assert.equal(published.workerStartToken, launched.startToken);
+      } else {
+        await assert.rejects(launching, /Could not establish Oracle worker process identity/);
+        child?.ref();
+        assert.deepEqual(await exited, [null, "SIGTERM"]);
+        assert.equal(existsSync(started), false);
+        assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
+      }
+      assert.deepEqual(pidsDuringLookup, Array(queries).fill(undefined));
+      assert.equal(child?.connected, false);
+    },
+  );
+}
+
+test("Windows worker launch aborts without releasing the waiting child when submission signal fires", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-win-abort-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "Windows abort",
+    config: DEFAULT_ORACLE_CONFIG,
+    agentDir: root,
+  });
+  const worker = join(root, "worker.mjs");
+  const started = join(jobDir, "started");
+  await writeFile(
+    worker,
+    `
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    process.once("message", (message) => {
+      if (message === "start") writeFileSync(join(process.argv[2], "started"), "started");
+      process.exit();
+    });
+    process.once("disconnect", () => process.exit(2));
+  `,
+  );
+
+  const controller = new AbortController();
+  let resolveLookup!: (value: string) => void;
+  const lookupStarted = new Promise<void>((done) => {
+    mockStartTokenQuery(t, "win32", async ({ signal }) => {
+      assert.equal(signal, controller.signal);
+      done();
+      return await new Promise<string>((finish) => {
+        resolveLookup = finish;
+      });
+    });
+  });
+
+  const spawnReal = spawn;
+  let child: ReturnType<typeof spawn> | undefined;
+  let exited: Promise<unknown[]> | undefined;
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    child = spawnReal(...args);
+    exited = once(child, "exit");
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    child?.kill();
+  });
+
+  const launching = spawnDetachedWorker(worker, jobDir, {
+    agentDir: root,
+    signal: controller.signal,
+    identityRetryMs: 5,
+  });
+  await lookupStarted;
+  controller.abort();
+  resolveLookup("639000000000000001\r\n");
+
+  await assert.rejects(launching, (error: unknown) => error instanceof Error && error.name === "AbortError");
+  child?.ref();
+  assert.deepEqual(await exited, [null, "SIGTERM"]);
+  assert.equal(existsSync(started), false);
+  assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
+  assert.equal(child?.connected, false);
+});
+
+test("a running worker aborts and releases its browser and lock after the cancel marker is written", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-cancel-marker-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const close = t.mock.method(BrowserSession.prototype, "close", async () => {});
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "cancel by marker",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  let observedAbort = false;
+  const worker = await runWorkerJob(jobDir, {
+    skipAuthStateCheck: true,
+    driver: {
+      async run({ signal }) {
+        assert.equal(readJob(job.id)?.status, "running");
+        assert.equal(signal.aborted, false);
+        await writeFile(getCancelMarkerPath(jobDir), "");
+        await sleep(2_000, undefined, { signal }).catch((error: unknown) => {
+          if (!signal.aborted) throw error;
+        });
+        observedAbort = signal.aborted;
+        return { responseText: "cancelled response must not be written", artifacts: [] };
+      },
+    },
+  });
+  assert.equal(observedAbort, true);
+  assert.equal(worker.status, "cancelled");
+  assert.equal(readJob(job.id)?.status, "cancelled");
+  assert.equal(existsSync(job.responsePath), false);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(existsSync(getWorkerLockPath(jobDir)), false);
+});
+
+test("a running worker still aborts on the cancel marker when directory watching fails", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-cancel-watch-fail-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const close = t.mock.method(BrowserSession.prototype, "close", async () => {});
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "cancel when watch fails",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  let observedAbort = false;
+  const worker = await runWorkerJob(jobDir, {
+    skipAuthStateCheck: true,
+    watchDirectory: (() => ({
+      async *[Symbol.asyncIterator]() {
+        throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+      },
+    })) as unknown as RunWorkerOptions["watchDirectory"],
+    driver: {
+      async run({ signal }) {
+        assert.equal(signal.aborted, false);
+        await setImmediate();
+        await writeFile(getCancelMarkerPath(jobDir), "");
+        await sleep(2_000, undefined, { signal }).catch((error: unknown) => {
+          if (!signal.aborted) throw error;
+        });
+        observedAbort = signal.aborted;
+        return { responseText: "cancelled response must not be written", artifacts: [] };
+      },
+    },
+  });
+  assert.equal(observedAbort, true);
+  assert.equal(worker.status, "cancelled");
+  assert.equal(readJob(job.id)?.status, "cancelled");
+  assert.equal(existsSync(job.responsePath), false);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(existsSync(getWorkerLockPath(jobDir)), false);
+});
+
+test("Windows cancelJob gives the worker time to exit and only escalates after rechecking identity", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-win-cancel-poll-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  for (const scenario of ["graceful exit", "force kill", "reused PID"] as const) {
+    await t.test(scenario, async (t) => {
+      const fixturePid = 987_654;
+      const ticks = "639000000000000002";
+      const events: string[] = [];
+      const query = mockStartTokenQuery(t, "win32", async () => {
+        if (scenario === "reused PID" && events.includes("identity")) return "639000000000000003\n";
+        events.push("identity");
+        return `${ticks}\r\n`;
+      });
+      const { job, jobDir } = await createJobRecord({
+        provider: "chatgpt",
+        cwd: root,
+        prompt: "cancel poll",
+        config: DEFAULT_ORACLE_CONFIG,
+      });
+      await writeJsonAtomic(getJobJsonPath(jobDir), {
+        ...job,
+        status: "running",
+        workerPid: fixturePid,
+        workerStartToken: `win32:${ticks}`,
+      } satisfies OracleJob);
+
+      let now = Date.now();
+      let probes = 0;
+      t.mock.method(Date, "now", () => now);
+      const realKill = process.kill.bind(process);
+      t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+        if (pid !== fixturePid) return realKill(pid, signal);
+        if (signal !== 0) {
+          events.push(String(signal));
+          return true;
+        }
+        if (events.includes("identity") && ++probes === 3) {
+          assert.equal(existsSync(getCancelMarkerPath(jobDir)), true);
+          events.push("grace period");
+          if (scenario !== "graceful exit") now += 5_000;
+        }
+        if ((scenario === "graceful exit" && probes >= 3) || events.includes("SIGKILL")) {
+          throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+        }
+        return true;
+      });
+
+      assert.equal((await cancelJob(job.id, undefined, { pollMs: 1 })).status, "cancelled");
+      assert.deepEqual(
+        events,
+        scenario === "force kill"
+          ? ["identity", "grace period", "identity", "SIGKILL"]
+          : ["identity", "grace period"],
+      );
+      assert.equal(query.mock.callCount(), scenario === "graceful exit" ? 1 : scenario === "force kill" ? 2 : 3);
+    });
+  }
+});
+
+test("a detached worker's completion survives a slow launcher record write", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-launch-race-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "fast worker",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  const driverPath = join(root, "quick-driver.ts");
+  await writeFile(driverPath, 'export const run = async () => ({ responseText: "finished", artifacts: [] });\n');
+  await mkdir(join(root, "data", "state"), { recursive: true });
+  await writeFile(join(root, "data", "state", "chatgpt.json"), '{"cookies":[]}');
+
+  // Delay the launcher's initial job.json rename long enough for an unguarded detached worker to finish,
+  // proving --wait-for-launch holds the child until the launcher publishes identity (preventing a stale
+  // queued rename from overwriting worker completion).
+  const rename = fs.rename;
+  let releaseLauncherRename: (() => void) | undefined;
+  const launcherPaused = deferred<void>();
+  t.mock.method(fs, "rename", async (from: Parameters<typeof rename>[0], to: Parameters<typeof rename>[1]) => {
+    if (to === getJobJsonPath(jobDir) && !releaseLauncherRename) {
+      const unblock = deferred<void>();
+      releaseLauncherRename = unblock.resolve;
+      launcherPaused.resolve();
+      await unblock.promise;
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+
+  const launchPromise = spawnDetachedWorker(WORKER_SCRIPT, jobDir, {
+    env: {
+      PI_ORACLE_DATA_DIR: join(root, "data"),
+      PI_ORACLE_DRIVER_MODULE: driverPath,
+      PI_ORACLE_AGENT_BROWSER_BIN: "/usr/bin/true",
+    },
+  });
+  await launcherPaused.promise;
+  for (let attempt = 0; attempt < 20 && readJob(job.id)?.status === "queued"; attempt++) {
+    await sleep(15);
+  }
+  assert.equal(readJob(job.id)?.status, "queued", "worker must wait for IPC start until launcher writes identity");
+  assert.equal(readJob(job.id)?.workerPid, undefined);
+  releaseLauncherRename!();
+  await launchPromise;
+
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline && readJob(job.id)?.status !== "complete") {
+    await sleep(15);
+  }
+  assert.equal(readJob(job.id)?.status, "complete");
+});
+
+test("a follow-up waiting for its conversation does not take an unrelated job's slot", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-capacity-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", "/usr/bin/true");
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const config = { ...DEFAULT_ORACLE_CONFIG, browser: { ...DEFAULT_ORACLE_CONFIG.browser, maxConcurrentJobs: 2 } };
+  const shared = { provider: "chatgpt" as const, cwd: root, prompt: "capacity", config };
+  const chatUrl = "https://chatgpt.com/c/same-conversation";
+  const running = await createJobRecord({ ...shared, id: "aaaa-running", chatUrl });
+  const followUp = await createJobRecord({ ...shared, id: "bbbb-follow-up", chatUrl });
+  const independent = await createJobRecord({ ...shared, id: "cccc-independent" });
+  const identity = { workerPid: process.pid, workerStartToken: await getProcessStartToken(process.pid) };
+  await writeJsonAtomic(getJobJsonPath(running.jobDir), { ...running.job, ...identity, status: "running" });
+  await writeJsonAtomic(getJobJsonPath(followUp.jobDir), { ...followUp.job, ...identity });
+
+  const events = new EventEmitter();
+  const started = once(events, "start");
+  const run = runWorkerJob(independent.jobDir, {
+    skipAuthStateCheck: true,
+    driver: {
+      run: async () => {
+        events.emit("start");
+        return { responseText: "unrelated job ran", artifacts: [] };
+      },
+    },
+  });
+  const startedWithoutWaiting = await Promise.race([
+    started.then(() => true),
+    sleep(2_000, false, { ref: false }),
+  ]);
+  await writeJsonAtomic(getJobJsonPath(running.jobDir), { ...running.job, status: "complete" });
+  await run;
+  assert.equal(startedWithoutWaiting, true, "the unrelated worker should start while the conversation is busy");
+});
+
+test("two workers cannot both claim the last slot before either publishes running", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-admission-race-"));
+  const jobsDir = join(root, "jobs");
+  await mkdir(jobsDir, { recursive: true });
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", jobsDir);
+  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", "/usr/bin/true");
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const config = { ...DEFAULT_ORACLE_CONFIG, browser: { ...DEFAULT_ORACLE_CONFIG.browser, maxConcurrentJobs: 1 } };
+  const input = { provider: "chatgpt" as const, cwd: root, prompt: "admission", config };
+  const earlier = await createJobRecord({ ...input, id: "aaaa-earlier" });
+  const later = await createJobRecord({ ...input, id: "bbbb-later" });
+  const events = new EventEmitter();
+  const beforePublish = once(events, "publishing");
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (from: Parameters<typeof rename>[0], to: Parameters<typeof rename>[1]) => {
+    if (to === getJobJsonPath(later.jobDir) && JSON.parse(await readFile(from, "utf8")).status === "running") {
+      events.emit("publishing");
+      await once(events, "publish");
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+
+  let running = 0;
+  let maxRunning = 0;
+  const firstEnteredDriver = deferred<void>();
+  const releaseFirstDriver = deferred<void>();
+  const options: RunWorkerOptions = {
+    skipAuthStateCheck: true,
+    driver: {
+      run: async () => {
+        maxRunning = Math.max(maxRunning, ++running);
+        if (maxRunning === 1 && running === 1) {
+          firstEnteredDriver.resolve();
+          await releaseFirstDriver.promise;
+        }
+        running--;
+        return { responseText: "finished", artifacts: [] };
+      },
+    },
+  };
+
+  const first = runWorkerJob(later.jobDir, options);
+  await beforePublish;
+  const second = runWorkerJob(earlier.jobDir, options);
+  for (let attempt = 0; attempt < 50 && !readJob(earlier.job.id)?.workerPid; attempt++) await sleep(5);
+  await setImmediate();
+  events.emit("publish");
+  await firstEnteredDriver.promise;
+  assert.equal(readJob(earlier.job.id)?.status, "queued");
+  assert.equal(running, 1);
+  releaseFirstDriver.resolve();
+
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results.map((job) => job.status), ["complete", "complete"]);
+  assert.equal(maxRunning, 1);
+});
+
+test("worker enforces single-writer lock and cancelJob waits for detached worker exit cleanly", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-worker-rt-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await mkdir(join(root, "data", "state"), { recursive: true });
+  await writeFile(getOracleStatePath("chatgpt"), JSON.stringify({ cookies: [] }));
+
+  // 1. In-process single-writer lock prevents duplicate concurrent execution.
+  const archivePath = join(root, "context.tar.zst");
+  await writeFile(archivePath, "dummy-archive");
+  const { jobDir: dir1 } = await createJobRecord({
+    provider: "chatgpt",
+    tier: "instant",
+    cwd: root,
+    prompt: "Explain this code",
+    archivePath,
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+
+  let runCount = 0;
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const gatedDriver: ProviderDriver = {
+    async run(ctx) {
+      runCount += 1;
+      entered.resolve();
+      await release.promise;
+      await ctx.onArchiveUploaded();
+      await ctx.onConversation({ chatUrl: "https://chatgpt.com/c/abc-123" });
+      return { responseText: "Clean greenfield answer.", chatUrl: "https://chatgpt.com/c/abc-123", artifacts: [] };
+    },
+  };
+
+  const p1 = runWorkerJob(dir1, { driver: gatedDriver });
+  await entered.promise;
+  const p2 = runWorkerJob(dir1, { driver: gatedDriver });
+  await p2;
+  release.resolve();
+  const r1 = await p1;
+  assert.equal(runCount, 1);
+  assert.equal(r1.status, "complete");
+  assert.equal(r1.conversationId, "abc-123");
+  assert.equal(r1.archiveDeletedAfterUpload, true);
+  assert.equal(existsSync(archivePath), false);
+  assert.equal((await readFile(r1.responsePath, "utf8")).trim(), "Clean greenfield answer.");
+
+  // 2. Verified SIGTERM cancellation of a live detached worker waits until process exit and lock cleanup.
+  const hangingDriverPath = join(root, "hang-driver.ts");
+  await writeFile(
+    hangingDriverPath,
+    `import { setTimeout as sleep } from "node:timers/promises";
+    export async function run(ctx: any) {
+      await ctx.onPhase("awaiting_response");
+      await sleep(60_000, undefined, { signal: ctx.signal });
+      return { responseText: "never", artifacts: [] };
+    }\n`,
+  );
+  const { job: job2, jobDir: dir2 } = await createJobRecord({
+    provider: "chatgpt",
+    tier: "instant",
+    cwd: root,
+    prompt: "cancel-me",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  const spawned = await spawnDetachedWorker(resolve(WORKER_SCRIPT), dir2, {
+    env: {
+      PI_ORACLE_JOBS_DIR: join(root, "jobs"),
+      PI_ORACLE_DATA_DIR: join(root, "data"),
+      PI_ORACLE_DRIVER_MODULE: hangingDriverPath,
+      PI_ORACLE_AGENT_BROWSER_BIN: "/usr/bin/true",
+    },
+  });
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline && readJob(job2.id)?.phase !== "awaiting_response") {
+    await sleep(15);
+  }
+  const cancelled = await cancelJob(job2.id);
+  assert.equal(cancelled.status, "cancelled");
+  assert.ok(cancelled.completedAt);
+  assert.equal(readJob(job2.id)?.status, "cancelled");
+  assert.equal(existsSync(getWorkerLockPath(dir2)), false);
+  assert.throws(() => process.kill(spawned.pid, 0), { code: "ESRCH" });
+});

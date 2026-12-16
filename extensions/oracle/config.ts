@@ -119,33 +119,6 @@ export const DEFAULT_ORACLE_CONFIG: OracleConfig = {
   },
 };
 
-function normalizeLookupKey(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[_-]+/g, " ")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ");
-}
-
-const PROVIDER_ALIASES: Readonly<Record<string, OracleProvider>> = {
-  chatgpt: "chatgpt",
-  "chat gpt": "chatgpt",
-  openai: "chatgpt",
-  grok: "grok",
-  xai: "grok",
-  "x ai": "grok",
-};
-
-const GROK_MODE_ALIASES: Readonly<Record<string, GrokMode>> = {
-  auto: "auto",
-  fast: "fast",
-  expert: "expert",
-  build: "build",
-  heavy: "heavy",
-  "supergrok heavy": "heavy",
-};
-
 export function normalizeProvider(value: unknown, fallback?: OracleProvider): OracleProvider {
   if (value === undefined) {
     if (fallback) return fallback;
@@ -154,7 +127,8 @@ export function normalizeProvider(value: unknown, fallback?: OracleProvider): Or
   if (typeof value !== "string") {
     throw new Error("Provider must be a string (chatgpt or grok).");
   }
-  const matched = PROVIDER_ALIASES[normalizeLookupKey(value)];
+  const normalized = value.trim().toLowerCase();
+  const matched = ORACLE_PROVIDERS.find((provider) => provider === normalized);
   if (!matched) {
     throw new Error(`Unknown provider "${value}". Use chatgpt or grok.`);
   }
@@ -184,7 +158,8 @@ export function normalizeGrokMode(value: unknown, fallback?: GrokMode): GrokMode
   if (typeof value !== "string") {
     throw new Error(`Grok mode must be a string (${GROK_MODES.join(", ")}).`);
   }
-  const matched = GROK_MODE_ALIASES[normalizeLookupKey(value)];
+  const normalized = value.trim().toLowerCase();
+  const matched = GROK_MODES.find((mode) => mode === normalized);
   if (!matched) {
     throw new Error(`Unknown Grok mode "${value}". Use one of: ${GROK_MODES.join(", ")}.`);
   }

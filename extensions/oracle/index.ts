@@ -45,7 +45,6 @@ import {
 
 const BUNDLED_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.mjs", import.meta.url));
 const SOURCE_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
-const CHATGPT_ALLOWED_HOSTS = new Set(["chatgpt.com", "chat.openai.com"]);
 
 export function resolveWorkerScriptPath(
   sourcePath = SOURCE_WORKER_SCRIPT_PATH,
@@ -74,7 +73,7 @@ export function parseChatGptConversationTarget(rawInput: string): { chatUrl: str
     return undefined;
   }
   if (parsed.protocol !== "https:") return undefined;
-  if (!CHATGPT_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
+  if (parsed.hostname.toLowerCase() !== "chatgpt.com") return undefined;
   const match = parsed.pathname.match(/^\/c\/([A-Za-z0-9_-]+)\/?$/);
   if (!match) return undefined;
   const conversationId = match[1]!;
@@ -369,7 +368,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       let provider: OracleProvider;
       let followUpJob: OracleJob | undefined;
 
-      if (params.provider === "grok" && params.chatGptConversationId) {
+      if (typeof params.provider === "string" && params.provider.trim().toLowerCase() === "grok" && params.chatGptConversationId) {
         const payload = {
           ready: false,
           blocker: "A ChatGPT conversation ID requires ChatGPT as the provider.",
@@ -558,7 +557,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       let chatUrl: string | undefined;
       let conversationId: string | undefined;
 
-      if (params.provider === "grok" && params.chatGptConversationId) {
+      if (typeof params.provider === "string" && params.provider.trim().toLowerCase() === "grok" && params.chatGptConversationId) {
         const err = { code: "provider_mismatch", message: "A ChatGPT conversation ID requires ChatGPT as the provider." };
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }

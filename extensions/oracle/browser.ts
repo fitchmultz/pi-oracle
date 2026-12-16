@@ -514,6 +514,8 @@ export interface ExecResult {
 
 export interface ExecOptions {
   timeoutMs?: number;
+  sigkillEscalationMs?: number;
+  cwd?: string;
   signal?: AbortSignal;
   allowFailure?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -577,8 +579,7 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
 }
 
 export function resolveAgentBrowserCommand(): AgentBrowserCommand {
-  const override =
-    process.env.PI_ORACLE_AGENT_BROWSER_BIN?.trim() || process.env.AGENT_BROWSER_PATH?.trim();
+  const override = process.env.PI_ORACLE_AGENT_BROWSER_BIN?.trim();
   if (override) {
     if ((override.includes("/") || override.includes("\\")) && /\.(?:m|c)?js$/iu.test(override)) {
       return { command: process.execPath, prefixArgs: [override], source: "env" };
@@ -665,6 +666,7 @@ export async function runAgentBrowser(
       command,
       [...prefixArgs, ...extraArgs, ...args],
       {
+        cwd: options.cwd,
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
@@ -711,7 +713,7 @@ export async function runAgentBrowser(
       child.kill("SIGTERM");
       killEscalation = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      }, SIGKILL_ESCALATION_MS);
+      }, options.sigkillEscalationMs ?? SIGKILL_ESCALATION_MS);
       killEscalation.unref();
     };
 

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { BrowserSession, resetAgentBrowserCommandCache, type ExecOptions } from "../extensions/oracle/browser.ts";
 import { DEFAULT_ORACLE_CONFIG } from "../extensions/oracle/config.ts";
@@ -80,7 +83,7 @@ test("waitUntil retries transient navigation errors and fails fast on non-transi
       }
       return "ok";
     },
-    { timeoutMs: 2_000, pollMs: 10, description: "transient recovery" },
+    { timeoutMs: 2_000, pollMs: 5, description: "transient recovery" },
   );
   assert.equal(recovered, "ok");
   assert.equal(transientCalls, 3);
@@ -103,7 +106,6 @@ test("waitUntil retries transient navigation errors and fails fast on non-transi
 });
 
 test("follow-up send acceptance, artifact-only completion, and Grok stop label matching", () => {
-  // Follow-up job already on /c/<id> must NOT accept a no-op send click just because URL matches /c/.
   assert.equal(
     isSendAccepted({
       isFollowUp: true,
@@ -135,7 +137,6 @@ test("follow-up send acceptance, artifact-only completion, and Grok stop label m
     true,
   );
 
-  // Artifact-only responses (empty markdown text + assistant artifact) complete cleanly.
   assert.equal(
     isTurnComplete({
       isGenerating: false,
@@ -166,7 +167,6 @@ test("follow-up send acceptance, artifact-only completion, and Grok stop label m
     }),
     false,
   );
-  // Partial text accompanied by a response error banner must NEVER count as clean completion.
   assert.equal(
     isTurnComplete({
       isGenerating: false,
@@ -179,7 +179,6 @@ test("follow-up send acceptance, artifact-only completion, and Grok stop label m
     false,
   );
 
-  // Shared Grok stop-button pattern covers current "Stop model response" label as well as "Stop" / "Stop generating".
   assert.equal(isGrokStopLabel("Stop model response"), true);
   assert.equal(isGrokStopLabel("Stop generating"), true);
   assert.equal(isGrokStopLabel("Stop"), true);
@@ -225,7 +224,6 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     classifyPageReadiness({ authenticated: true, bodyText: "Ask anything", hasComposer: true, hasModelButton: true }),
     "ready",
   );
-  // Authenticated thread whose conversation text mentions Cloudflare/captcha is still "ready", not a challenge.
   assert.equal(
     classifyPageReadiness({
       authenticated: true,
@@ -239,7 +237,6 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     classifyPageReadiness({ authenticated: false, authReason: "login_required", bodyText: "Log in", hasComposer: false, hasModelButton: false }),
     "login_required",
   );
-  // Off-origin HTTP(S) redirects (e.g. auth/SSO login pages) classify as login_required; about:blank stays loading.
   assert.equal(
     classifyPageReadiness({
       authenticated: false,
@@ -275,7 +272,6 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     "loading",
   );
 
-  // Upload error detection catches inline composer text and known oaiusercontent/network failures without stale alerts.
   assert.match(
     detectUploadErrorText({ formText: "context.tar.zst\nCould not upload context.tar.zst", newAlerts: [] }) ?? "",
     /Could not upload/i,
@@ -295,18 +291,45 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
 });
 
 test("provider drivers read completed turns through real Chromium DOM", { timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-dom-"));
+  const homeDir = join(root, "home");
+  const dataDir = join(root, "data");
+  const sockDir = await mkdtemp(join(process.platform === "win32" ? tmpdir() : "/tmp", "ora-d-"));
+  await mkdir(homeDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  const oldEnv = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    PI_ORACLE_DATA_DIR: process.env.PI_ORACLE_DATA_DIR,
+    AGENT_BROWSER_SOCKET_DIR: process.env.AGENT_BROWSER_SOCKET_DIR,
+  };
+  Object.assign(process.env, {
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    PI_ORACLE_DATA_DIR: dataDir,
+    AGENT_BROWSER_SOCKET_DIR: sockDir,
+  });
+
   class FixtureSession extends BrowserSession {
     html = "";
     override open(_url: string, opts?: ExecOptions) {
       return super.open(`data:text/html,${encodeURIComponent(this.html)}`, opts);
     }
     override evalJson<T>(js: string, opts?: ExecOptions): Promise<T> {
-      // Only sign-in is substituted: the driver runs the model, composer and turn scripts in Chrome.
-      return super.evalJson<T>(js.includes("const authenticated = ") ? '({ authenticated: true })' : js, opts);
+      return super.evalJson<T>(js.includes("const authenticated = ") ? "({ authenticated: true })" : js, opts);
     }
   }
-  const session = new FixtureSession(`oracle-fixture-${randomUUID()}`);
-  t.after(() => session.close());
+  const session = new FixtureSession(`oracle-fixture-${randomUUID().slice(0, 8)}`);
+  t.after(async () => {
+    await session.close();
+    for (const [k, v] of Object.entries(oldEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await rm(sockDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  });
   try {
     await session.open("");
   } catch (error) {
@@ -318,20 +341,36 @@ test("provider drivers read completed turns through real Chromium DOM", { timeou
   }
   const markdown = '<div class="prose"><div class="markdown">First block</div></div><div class="markdown">Second block</div>';
   const copyButton = '<button aria-label="Copy"></button>';
-  const run = (provider: "chatgpt" | "grok", html: string) => {
+  const run = (provider: "chatgpt" | "grok", html: string, completionTimeoutMs = 750, pollMs = 30) => {
     session.html = html;
     return (provider === "chatgpt" ? chatgptDriver : grokDriver).run({
       session,
       job: {
-        id: "turn-fixture", provider, status: "running", phase: "awaiting_response",
-        tier: "instant", mode: "auto", cwd: "/tmp", promptPath: "/tmp/prompt",
-        createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-        responsePath: "/tmp/response", workerLogPath: "/tmp/log", artifactsDir: "/tmp/artifacts",
-        artifacts: [], artifactsCapture: false, browserConfig: DEFAULT_ORACLE_CONFIG.browser,
-        workerConfig: { ...DEFAULT_ORACLE_CONFIG.worker, pollMs: 50, completionTimeoutMs: 750 },
+        id: "turn-fixture",
+        provider,
+        status: "running",
+        phase: "awaiting_response",
+        tier: "instant",
+        mode: "auto",
+        cwd: root,
+        promptPath: join(root, "prompt"),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        responsePath: join(root, "response"),
+        workerLogPath: join(root, "log"),
+        artifactsDir: join(root, "artifacts"),
+        artifacts: [],
+        artifactsCapture: false,
+        browserConfig: DEFAULT_ORACLE_CONFIG.browser,
+        workerConfig: { ...DEFAULT_ORACLE_CONFIG.worker, pollMs, completionTimeoutMs },
       },
-      prompt: "Test prompt", artifactsDir: "/tmp/artifacts", signal: AbortSignal.timeout(7_000),
-      log: async () => {}, onPhase: async () => {}, onArchiveUploaded: async () => {}, onConversation: async () => {},
+      prompt: "Test prompt",
+      artifactsDir: join(root, "artifacts"),
+      signal: AbortSignal.timeout(7_000),
+      log: async () => {},
+      onPhase: async () => {},
+      onArchiveUploaded: async () => {},
+      onConversation: async () => {},
     });
   };
   const chatHtml = (assistant: string, { sidebar = "", user = "", copy = true } = {}) => `
@@ -354,19 +393,25 @@ test("provider drivers read completed turns through real Chromium DOM", { timeou
     assert.equal(result.responseText, "Done");
   });
   await t.test("ChatGPT cannot complete with only the user's copy control", async () => {
-    await assert.rejects(run("chatgpt", chatHtml("Partial answer", { user: copyButton, copy: false })), /waiting for ChatGPT response completion/);
+    await assert.rejects(
+      run("chatgpt", chatHtml("Partial answer", { user: copyButton, copy: false }), 150, 20),
+      /waiting for ChatGPT response completion/,
+    );
   });
   await t.test("ChatGPT reads all markdown blocks once", async () => {
     const result = await run("chatgpt", chatHtml(markdown));
     assert.equal(result.responseText, "First block\n\nSecond block");
   });
   await t.test("Grok reads all markdown blocks once", async () => {
-    const result = await run("grok", `
+    const result = await run(
+      "grok",
+      `
       <button aria-label="Model: Auto">Auto</button><textarea aria-label="Message Grok"></textarea>
       <button aria-label="Submit" onclick="document.body.append(document.querySelector('#turn').content.cloneNode(true))">Send</button>
       <template id="turn"><div id="response-1"><div data-testid="assistant-message" class="prose"><span>Grok</span>${markdown}</div>
         <button aria-label="Copy response"></button></div></template>
-    `);
+    `,
+    );
     assert.equal(result.responseText, "First block\n\nSecond block");
   });
 });
@@ -402,7 +447,6 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
     browserConfig: DEFAULT_ORACLE_CONFIG.browser,
   });
 
-  // Stub ChatGPT session where artifact candidate enumeration throws after turn completion.
   let chatGptSent = false;
   const chatGptSession = {
     sessionName: "test-chatgpt",
@@ -415,18 +459,10 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
     getUrl: async () => "https://chatgpt.com/c/conv-1",
     run: async () => ({ stdout: "", stderr: "", code: 0 }),
     evalJson: async (js: string) => {
-      if (js.includes("waiting_for_session")) {
-        return { authenticated: true, accountHint: "test@example.com" };
-      }
-      if (js.includes("hasModelButton")) {
-        return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true };
-      }
-      if (js.includes("role=\"slider\"")) {
-        return { found: true, min: 0, max: 4, now: 0, announcement: "Instant, 1 of 5" };
-      }
-      if (js.includes("send-button")) {
-        return { selector: 'button[data-testid="send-button"]' };
-      }
+      if (js.includes("waiting_for_session")) return { authenticated: true, accountHint: "test@example.com" };
+      if (js.includes("hasModelButton")) return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true };
+      if (js.includes('role="slider"')) return { found: true, min: 0, max: 4, now: 0, announcement: "Instant, 1 of 5" };
+      if (js.includes("send-button")) return { selector: 'button[data-testid="send-button"]' };
       if (js.includes("latestArtifactCount")) {
         return {
           url: "https://chatgpt.com/c/conv-1",
@@ -437,12 +473,8 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
           latestArtifactCount: 0,
         };
       }
-      if (js.includes("headingCount")) {
-        return { headingCount: 0, copyCount: 0, alertCount: 0 };
-      }
-      if (js.includes("a[download]") || js.includes("candidate")) {
-        throw new Error("Execution context was destroyed");
-      }
+      if (js.includes("headingCount")) return { headingCount: 0, copyCount: 0, alertCount: 0 };
+      if (js.includes("a[download]") || js.includes("candidate")) throw new Error("Execution context was destroyed");
       return { ok: true };
     },
   } as unknown as BrowserSession;
@@ -462,7 +494,6 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
   assert.deepEqual(chatResult.artifacts, []);
   assert.ok(chatResult.artifactWarnings?.some((w) => /Execution context was destroyed/.test(w)));
 
-  // Stub Grok session where artifact enumeration throws after turn completion.
   let grokSent = false;
   const grokSession = {
     sessionName: "test-grok",
@@ -475,18 +506,10 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
     getUrl: async () => "https://grok.com/c/grok-1",
     run: async () => ({ stdout: "", stderr: "", code: 0 }),
     evalJson: async (js: string) => {
-      if (js.includes("waiting_for_session")) {
-        return { authenticated: true, accountHint: "Account menu" };
-      }
-      if (js.includes("hasModelButton")) {
-        return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true };
-      }
-      if (js.includes('button[aria-label^="Model:"]')) {
-        return { label: "Model: Auto" };
-      }
-      if (js.includes('aria-label="Submit"')) {
-        return { selector: 'button[aria-label="Submit"]' };
-      }
+      if (js.includes("waiting_for_session")) return { authenticated: true, accountHint: "Account menu" };
+      if (js.includes("hasModelButton")) return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true };
+      if (js.includes('button[aria-label^="Model:"]')) return { label: "Model: Auto" };
+      if (js.includes('aria-label="Submit"')) return { selector: 'button[aria-label="Submit"]' };
       if (js.includes("latestCopyReady")) {
         return {
           url: "https://grok.com/c/grok-1",
@@ -497,12 +520,8 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
           latestArtifactCount: 0,
         };
       }
-      if (js.includes("responseCount")) {
-        return { responseCount: 0, alertCount: 0 };
-      }
-      if (js.includes("a[download]") || js.includes("candidate")) {
-        throw new Error("Target page closed");
-      }
+      if (js.includes("responseCount")) return { responseCount: 0, alertCount: 0 };
+      if (js.includes("a[download]") || js.includes("candidate")) throw new Error("Target page closed");
       return { ok: true };
     },
   } as unknown as BrowserSession;

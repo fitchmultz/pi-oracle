@@ -259,14 +259,7 @@ async function preparePackedProject({ runDir, provider, model, timeoutMs }) {
   mkdirSync(piProject, { recursive: true });
   const npm = "npm";
 
-  const pack = await mustRun(installDir, "npm-pack", npm, ["pack", "--silent", "--pack-destination", packDir], {
-    cwd: process.cwd(),
-    env: process.env,
-    timeoutMs: 120_000,
-  });
-  const tarballName = pack.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1);
-  let tarballPath = tarballName ? join(packDir, tarballName) : undefined;
-  if (!tarballPath || !existsSync(tarballPath)) throw new Error(`npm pack did not produce a tarball in ${packDir}`);
+  let tarballPath;
   if (env("PI_ORACLE_RELEASE_TARBALL")) {
     tarballPath = join(packDir, "release-candidate.tgz");
     copyFileSync(resolve(env("PI_ORACLE_RELEASE_TARBALL")), tarballPath);
@@ -274,6 +267,15 @@ async function preparePackedProject({ runDir, provider, model, timeoutMs }) {
     const expected = env("PI_ORACLE_RELEASE_SHA256");
     if (expected && hash !== expected) throw new Error("Retained release candidate checksum changed");
     console.log(`ORACLE_RELEASE_CANDIDATE_SHA256=${hash}`);
+  } else {
+    const pack = await mustRun(installDir, "npm-pack", npm, ["pack", "--silent", "--pack-destination", packDir], {
+      cwd: process.cwd(),
+      env: process.env,
+      timeoutMs: 120_000,
+    });
+    const tarballName = pack.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1);
+    tarballPath = tarballName ? join(packDir, tarballName) : undefined;
+    if (!tarballPath || !existsSync(tarballPath)) throw new Error(`npm pack did not produce a tarball in ${packDir}`);
   }
   writeFileSync(join(installDir, "packed-tarball.txt"), `${tarballPath}\n`);
 

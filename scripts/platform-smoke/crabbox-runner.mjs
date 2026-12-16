@@ -4,7 +4,7 @@
 
 import { spawn } from "node:child_process";
 
-const CRABBOX_BIN = process.env.PI_ORACLE_SMOKE_CRABBOX || process.env.PLATFORM_SMOKE_CRABBOX || "crabbox";
+const CRABBOX_BIN = process.env.PI_ORACLE_SMOKE_CRABBOX || "crabbox";
 
 function env(name) {
   return process.env[name] ?? "";
@@ -57,10 +57,10 @@ export function execCrabbox(args, opts = {}) {
 export function buildTargetBaseArgs(targetName, config = {}) {
   switch (targetName) {
     case "macos": {
-      const host = env("PI_ORACLE_SMOKE_MAC_HOST") || env("PLATFORM_SMOKE_MAC_HOST") || "localhost";
-      const port = env("PI_ORACLE_SMOKE_MAC_PORT") || env("PLATFORM_SMOKE_MAC_PORT") || "22";
-      const user = env("PI_ORACLE_SMOKE_MAC_USER") || env("PLATFORM_SMOKE_MAC_USER") || env("USER");
-      const workRoot = env("PI_ORACLE_SMOKE_MAC_WORK_ROOT") || env("PLATFORM_SMOKE_MAC_WORK_ROOT") || `/Users/${env("USER")}/crabbox/${config.packageName ?? "pi-oracle"}`;
+      const host = env("PI_ORACLE_SMOKE_MAC_HOST") || "localhost";
+      const port = env("PI_ORACLE_SMOKE_MAC_PORT") || "22";
+      const user = env("PI_ORACLE_SMOKE_MAC_USER") || env("USER");
+      const workRoot = env("PI_ORACLE_SMOKE_MAC_WORK_ROOT") || `/Users/${env("USER")}/crabbox/${config.packageName ?? "pi-oracle"}`;
       return [
         "--provider", "ssh",
         "--target", "macos",
@@ -71,7 +71,7 @@ export function buildTargetBaseArgs(targetName, config = {}) {
       ];
     }
     case "ubuntu": {
-      const image = env("PI_ORACLE_SMOKE_UBUNTU_IMAGE") || env("PLATFORM_SMOKE_UBUNTU_IMAGE") || config.ubuntuContainerImage || "pi-oracle-platform-smoke:node24.22.3";
+      const image = env("PI_ORACLE_SMOKE_UBUNTU_IMAGE") || config.ubuntuContainerImage || "pi-oracle-platform-smoke:node24.22.3";
       return [
         "--provider", "local-container",
         "--target", "linux",
