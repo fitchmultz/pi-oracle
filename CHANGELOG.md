@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.60 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(submit): reject ChatGPT tier on Grok jobs with provider_mismatch (#138) ([eb8e8b9](https://github.com/fitchmultz/pi-oracle/commit/eb8e8b97283940503776a4bb0c47cf6605fc1a29))
+
+### What's Changed
+* fix(submit): reject ChatGPT tier on Grok jobs with provider_mismatch by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/138
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.59...v0.7.60
+
 ## 0.7.59 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
