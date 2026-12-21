@@ -83,9 +83,9 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
-    "@earendil-works/pi-tui": "1.10.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@types/node": "^24.19.4",
     "esbuild": "^0.28.0",
     "typebox": "1.4.8",
@@ -108,8 +108,5 @@
     "typebox": {
       "optional": true
     }
-  },
-  "overrides": {
-    "minimatch": "11.0.10"
   }
 }
