@@ -308,6 +308,18 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       const result = await submit.execute("grok-mode", { provider: "chatgpt", mode: "fast", prompt: "test" });
       assert.partialDeepStrictEqual(result.structuredContent, { code: "provider_mismatch" });
     });
+    await t.test("rejects ChatGPT tier on a Grok job", async () => {
+      const result = await submit.execute("chatgpt-tier", {
+        provider: "grok",
+        tier: "pro",
+        prompt: "test",
+        files: ["README.md"],
+      });
+      assert.equal(result.isError, true);
+      assert.partialDeepStrictEqual(result.structuredContent, { code: "provider_mismatch" });
+      verifyOutput("oracle_submit", result);
+      assert.equal(listJobs({ includeAllProjects: true }).length, 0);
+    });
     await t.test("removes the job directory when the archive cannot be published", async (subtest) => {
       const before = (await readdir(jobsDir)).sort();
       const rename = fs.rename;

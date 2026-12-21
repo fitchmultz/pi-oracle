@@ -611,6 +611,10 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         const err = { code: "provider_mismatch", message: "Grok mode can only be used with the Grok provider. For ChatGPT, use tier." };
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
+      if (provider === "grok" && params.tier !== undefined) {
+        const err = { code: "provider_mismatch", message: "ChatGPT tier can only be used with the ChatGPT provider. For Grok, use mode." };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
 
       const spec = getProviderSpec(provider);
       if (!hasProviderAuthState(provider)) {
