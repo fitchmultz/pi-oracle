@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.61 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: sync Pi development dependencies to 1.11.0 (PIF-421) (#139) ([0aa59b9](https://github.com/fitchmultz/pi-oracle/commit/0aa59b99e22e9edc6e66a909341d571c2c45ac6a))
+
+### What's Changed
+* chore: sync Pi development dependencies to 1.11.0 (PIF-421) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/139
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.60...v0.7.61
+
 ## 0.7.60 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->
