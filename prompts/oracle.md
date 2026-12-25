@@ -8,7 +8,7 @@ Workflow:
 1. Call `oracle_preflight` immediately (pass `provider: "grok"` or `"chatgpt"` when requested, and `chatGptConversationId` when continuing an explicit `chatgpt.com/c/...` thread).
 2. If `oracle_preflight` reports `ready: false`, stop immediately and report the blocker and suggested command (such as `/oracle-auth chatgpt` or `/oracle-auth grok`). Never run `/oracle-auth` automatically.
 3. Inspect relevant project context to choose `files` and write a self-contained `prompt`:
-   - Archive `["."]` for broad/architectural questions (staying within **512 MB** `.tar.zst` for ChatGPT or **150 MB** `.tar.gz` for Grok; `.gitignore`, `.git`, `.pi`, and secrets are excluded automatically).
+   - Archive `["."]` for broad/architectural questions (staying within **512 MiB** `.tar.zst` for ChatGPT or **150 MiB** `.tar.gz` for Grok). Git ignore rules and built-in exclusions omit Git/Pi state and common credential files. Review the selected paths before uploading.
    - When uncommitted changes matter, include `git status` / `git diff` context in `prompt` since `.git` is excluded.
 4. Call `oracle_submit` with `prompt`, `files`, and any requested `provider`, `tier`, `mode`, or `chatGptConversationId`.
 5. If `oracle_submit` fails with `code: "archive_too_large"`, narrow `files` using `topDirectories` and retry once; if the retry fails or `oracle_submit` returns any other error, stop and report it instead of announcing dispatch.

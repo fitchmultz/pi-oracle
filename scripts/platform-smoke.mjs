@@ -55,7 +55,7 @@ Environment:
   PI_ORACLE_RELEASE_TARBALL      Use this retained tarball for the packed platform suites
   PI_ORACLE_RELEASE_SHA256       Expected SHA-256 of the retained tarball, when supplied
   PI_ORACLE_REAL_TEST_PROVIDER   Real smoke provider (default: zai)
-  PI_ORACLE_REAL_TEST_MODEL      Real smoke model (default: glm-5.2)
+  PI_ORACLE_REAL_TEST_MODEL      Real smoke model (default: ${config?.realSmoke?.defaultModel ?? "unavailable"})
   ZAI_API_KEY                    Default real-smoke provider API key for optional model-agent debugging
 `);
 }

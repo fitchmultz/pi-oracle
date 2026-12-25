@@ -842,7 +842,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "oracle_status",
     label: "Oracle Status",
-    description: "Inspect status of Oracle jobs (all jobs in this project or a single job by ID/prefix).",
+    description: "Inspect the status of recent jobs in this project (default 20, maximum 100), or a single job by ID/prefix.",
     parameters: Type.Object({
       jobId: Type.Optional(Type.String({ description: "Optional job ID or unambiguous prefix." })),
       includeAllProjects: Type.Optional(Type.Boolean({ description: "Include jobs from other projects." })),

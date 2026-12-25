@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import defaultConfig from "../../platform-smoke.config.mjs";
 import { runAssertions } from "./assertions.mjs";
 import { createSuiteDir, scanArtifacts, scanForSecrets, writeCommand, writeExitCode, writeManifest, writeSummary } from "./artifacts.mjs";
 import { runOnLease, stopLease, warmupLease } from "./crabbox-runner.mjs";
@@ -53,7 +54,7 @@ function realSmokeProvider(config = {}) {
 }
 
 function realSmokeModel(config = {}) {
-  return process.env.PI_ORACLE_REAL_TEST_MODEL || config.realSmoke?.defaultModel || "glm-5.2";
+  return process.env.PI_ORACLE_REAL_TEST_MODEL || config.realSmoke?.defaultModel || defaultConfig.realSmoke.defaultModel;
 }
 
 function truthy(value) {
