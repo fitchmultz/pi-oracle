@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.62 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: use the catalogued GLM-5.4 smoke model and correct Oracle guidance (#140) ([5e68464](https://github.com/fitchmultz/pi-oracle/commit/5e68464224585cf00979bfd7511de9309780e9ef))
+
+### What's Changed
+* fix: switch smoke default to catalogued glm-5.4 and align docs/help by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/140
+
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.61...v0.7.62
+
 ## 0.7.61 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->
