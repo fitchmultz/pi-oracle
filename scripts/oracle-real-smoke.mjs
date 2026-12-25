@@ -9,9 +9,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
+import config from "../platform-smoke.config.mjs";
 
 const DEFAULT_PROVIDER = "zai";
-const DEFAULT_MODEL = "glm-5.2";
+const DEFAULT_MODEL = config.realSmoke.defaultModel;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const EXPECTED_PI_VERSION = process.env.PI_COMPAT_EXPECTED_VERSION
   ?? JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).devDependencies["@earendil-works/pi-coding-agent"];
@@ -35,7 +36,7 @@ Environment:
   PI_ORACLE_REAL_TEST_ARTIFACT_ROOT artifact root (default: .artifacts/real-smoke)
   PI_ORACLE_REAL_TEST_KEEP_TMP   keep temporary fixture directory when set to 1/true/yes
   PI_ORACLE_REAL_TEST_MODEL_AGENT run oracle_submit through a credentialed model-agent turn instead of the safe loader command (off by default)
-  PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK run optional second-agent symlink rejection check (off by default; covered by npm run test:core)
+  PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK run a credentialed symlink rejection check (direct script only; off by default)
 `);
 }
 

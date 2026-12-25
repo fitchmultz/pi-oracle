@@ -353,7 +353,7 @@ const isDirectEntry =
 if (isDirectEntry) {
   const targetJobDir = process.argv[2];
   if (!targetJobDir) {
-    console.error("Usage: node worker.ts <job-dir>");
+    console.error(`Usage: node ${basename(process.argv[1] || "worker.mjs")} <job-dir>`);
     process.exit(2);
   }
   if (process.argv[3] === "--wait-for-launch") {

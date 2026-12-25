@@ -19,6 +19,8 @@ Crabbox runs the packed-tarball platform smoke across `macos` (Apple Silicon) an
 
 Set `PI_ORACLE_RELEASE_TARBALL` (and optional `PI_ORACLE_RELEASE_SHA256`) to test a retained release candidate tarball locally; hosted release qualification (`.github/workflows/npm-release.yml`) runs the packed retained-tarball `/oracle-status` loader smoke directly against both official Pi and Fitch Pi hosts.
 
-Default `real-extension` smoke installs the packed tarball into a clean trusted Pi project (`pi install -l ./node_modules/pi-oracle --approve`) and executes deterministic `/oracle-status` through Pi's loader with zero provider keys. Opt into live model-agent or negative-symlink smoke debugging only when needed via `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` (`ZAI_API_KEY` / `PI_ORACLE_REAL_TEST_PROVIDER` / `PI_ORACLE_REAL_TEST_MODEL`) or `PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK=1`.
+Default `real-extension` smoke installs the packed tarball into a clean trusted Pi project (`pi install -l ./node_modules/pi-oracle --approve`) and executes deterministic `/oracle-status` through Pi's loader with zero provider keys. For a live model-agent run, set `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` and supply `ZAI_API_KEY` or credentials for the provider selected with `PI_ORACLE_REAL_TEST_PROVIDER`. Override the model with `PI_ORACLE_REAL_TEST_MODEL`.
+
+The symlink rejection diagnostic also requires provider credentials. Run it directly with `PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK=1 node scripts/oracle-real-smoke.mjs run`. The platform-smoke runner does not forward this flag.
 
 Evidence writes to gitignored `.artifacts/platform-smoke/<run-id>/<target>/<suite>/` with automatic bearer/API-key/cookie secret scanning; do not commit or share raw artifacts without redaction.
