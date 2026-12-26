@@ -41,14 +41,10 @@ function compareVersions(actual, required) {
   return 0;
 }
 
-function realSmokeProvider(config) {
-  return process.env.PI_ORACLE_REAL_TEST_PROVIDER || config.realSmoke?.defaultProvider || "zai";
-}
-
 function requiredRealSmokeAuthEnv(config) {
   if (!(config.requiredSuites ?? []).includes("real-extension")) return [];
   if (!truthy(process.env.PI_ORACLE_REAL_TEST_MODEL_AGENT)) return [];
-  const provider = realSmokeProvider(config);
+  const provider = process.env.PI_ORACLE_REAL_TEST_PROVIDER || config.realSmoke?.defaultProvider;
   return config.realSmoke?.authEnvByProvider?.[provider] ?? [];
 }
 

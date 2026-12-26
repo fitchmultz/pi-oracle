@@ -50,7 +50,7 @@ function posixSection(name, command) {
 }
 
 function realSmokeProvider(config = {}) {
-  return process.env.PI_ORACLE_REAL_TEST_PROVIDER || config.realSmoke?.defaultProvider || "zai";
+  return process.env.PI_ORACLE_REAL_TEST_PROVIDER || config.realSmoke?.defaultProvider || defaultConfig.realSmoke.defaultProvider;
 }
 
 function realSmokeModel(config = {}) {
@@ -269,7 +269,7 @@ export async function runTargetSuite(config, targetName, suiteName, leaseSession
       "assertions.json",
     ];
   } else {
-    const provider = process.env.PI_ORACLE_REAL_TEST_PROVIDER || "zai";
+    const provider = realSmokeProvider(config);
     checks = [
       { id: "real-smoke-exit-zero", fn: () => result.code === 0, error: `exit ${result.code}` },
       { id: "real-smoke-doctor", fn: () => stdout.includes("Oracle real smoke doctor") && stdout.includes(`provider: ${provider}`) },

@@ -20,6 +20,7 @@ try {
 }
 
 function printHelp() {
+  const smoke = config?.realSmoke;
   console.log(`Usage: node scripts/platform-smoke.mjs <command> [options]
 
 Commands:
@@ -54,9 +55,10 @@ Environment:
   PI_ORACLE_SMOKE_UBUNTU_IMAGE   Optional local-container image override
   PI_ORACLE_RELEASE_TARBALL      Use this retained tarball for the packed platform suites
   PI_ORACLE_RELEASE_SHA256       Expected SHA-256 of the retained tarball, when supplied
-  PI_ORACLE_REAL_TEST_PROVIDER   Real smoke provider (default: zai)
-  PI_ORACLE_REAL_TEST_MODEL      Real smoke model (default: ${config?.realSmoke?.defaultModel ?? "unavailable"})
-  ZAI_API_KEY                    Default real-smoke provider API key for optional model-agent debugging
+  PI_ORACLE_REAL_TEST_MODEL_AGENT Set to 1 for a live model-agent run (off by default)
+  PI_ORACLE_REAL_TEST_PROVIDER   Real smoke provider (default: ${smoke?.defaultProvider ?? "unavailable"})
+  PI_ORACLE_REAL_TEST_MODEL      Real smoke model (default: ${smoke?.defaultModel ?? "unavailable"})
+  ${smoke?.authEnvByProvider[smoke.defaultProvider]?.[0] ?? "unavailable"}                 Default provider API key for optional model-agent runs
 `);
 }
 
