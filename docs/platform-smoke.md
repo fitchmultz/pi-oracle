@@ -21,7 +21,7 @@ Set `PI_ORACLE_RELEASE_TARBALL` (and optional `PI_ORACLE_RELEASE_SHA256`) to tes
 
 Default `real-extension` smoke installs the packed tarball into a clean trusted Pi project (`pi install -l ./node_modules/pi-oracle --approve`) and executes deterministic `/oracle-status` through Pi's loader with zero provider keys.
 
-For a live model-agent run, set `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` and supply `OPENAI_API_KEY`. The default is `openai` with `gpt-5.4-mini`. To use another provider, set `PI_ORACLE_REAL_TEST_PROVIDER` and `PI_ORACLE_REAL_TEST_MODEL` to a matching pair and supply that provider's credentials.
+For a live model-agent run, set `PI_ORACLE_REAL_TEST_MODEL_AGENT=1` and supply `OPENAI_API_KEY`. The default is `openai` with `gpt-6-luna`. To use another provider, set `PI_ORACLE_REAL_TEST_PROVIDER` and `PI_ORACLE_REAL_TEST_MODEL` to a matching pair and supply that provider's credentials.
 
 The symlink rejection diagnostic also requires provider credentials. Run it directly with `PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK=1 node scripts/oracle-real-smoke.mjs run`. The platform-smoke runner does not forward this flag.
 
