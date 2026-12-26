@@ -271,7 +271,7 @@ function testLeaseStopFailureSurfacesAndRescansEvidence() {
     assert.match(cleanArgv, /--allow-env OPENAI_API_KEY/, "opt-in model-agent runs should forward the default provider key");
     const cleanCommand = readFileSync(join(cleanSuite.suiteDir, "command.txt"), "utf8");
     assert.match(cleanCommand, /export PI_ORACLE_REAL_TEST_PROVIDER='openai'/);
-    assert.match(cleanCommand, /export PI_ORACLE_REAL_TEST_MODEL='gpt-5\.4-mini'/);
+    assert.match(cleanCommand, /export PI_ORACLE_REAL_TEST_MODEL='gpt-6-luna'/);
 
     const override = runFakeLeaseSuites({ dir, modelAgent: true, provider: "google", model: "custom-model" });
     assert.equal(override.payload.ok, true, "the doctor check should follow the provider override");

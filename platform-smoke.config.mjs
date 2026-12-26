@@ -16,7 +16,7 @@ export default {
   nodeValidationMajor: 24,
   realSmoke: {
     defaultProvider: "openai",
-    defaultModel: "gpt-5.4-mini",
+    defaultModel: "gpt-6-luna",
     authEnvByProvider: {
       openai: ["OPENAI_API_KEY"],
       anthropic: ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"],
