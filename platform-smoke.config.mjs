@@ -15,10 +15,9 @@ export default {
 
   nodeValidationMajor: 24,
   realSmoke: {
-    defaultProvider: "zai",
-    defaultModel: "glm-5.4",
+    defaultProvider: "openai",
+    defaultModel: "gpt-5.4-mini",
     authEnvByProvider: {
-      zai: ["ZAI_API_KEY"],
       openai: ["OPENAI_API_KEY"],
       anthropic: ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"],
       google: ["GEMINI_API_KEY"],
@@ -36,6 +35,7 @@ export default {
       nvidia: ["NVIDIA_API_KEY"],
       moonshot: ["MOONSHOT_API_KEY"],
       kimi: ["KIMI_API_KEY"],
+      zai: ["ZAI_API_KEY"],
     },
   },
 };

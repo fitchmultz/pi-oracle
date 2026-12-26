@@ -11,7 +11,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import config from "../platform-smoke.config.mjs";
 
-const DEFAULT_PROVIDER = "zai";
+const DEFAULT_PROVIDER = config.realSmoke.defaultProvider;
 const DEFAULT_MODEL = config.realSmoke.defaultModel;
 const DEFAULT_TIMEOUT_MS = 180_000;
 const EXPECTED_PI_VERSION = process.env.PI_COMPAT_EXPECTED_VERSION
@@ -83,26 +83,9 @@ function commandExists(command, args = ["--version"]) {
 }
 
 function apiKeyNameForProvider(provider) {
-  return {
-    zai: "ZAI_API_KEY",
-    openai: "OPENAI_API_KEY",
-    anthropic: "ANTHROPIC_API_KEY",
-    google: "GEMINI_API_KEY",
-    xai: "XAI_API_KEY",
-    groq: "GROQ_API_KEY",
-    deepseek: "DEEPSEEK_API_KEY",
-    cerebras: "CEREBRAS_API_KEY",
-    fireworks: "FIREWORKS_API_KEY",
-    together: "TOGETHER_API_KEY",
-    ai_gateway: "AI_GATEWAY_API_KEY",
-    mistral: "MISTRAL_API_KEY",
-    minimax: "MINIMAX_API_KEY",
-    "minimax-cn": "MINIMAX_CN_API_KEY",
-    "ant-ling": "ANT_LING_API_KEY",
-    nvidia: "NVIDIA_API_KEY",
-    moonshot: "MOONSHOT_API_KEY",
+  // The remaining keys are checked locally but not forwarded to Crabbox.
+  return config.realSmoke.authEnvByProvider[provider]?.[0] ?? {
     opencode: "OPENCODE_API_KEY",
-    kimi: "KIMI_API_KEY",
     cloudflare: "CLOUDFLARE_API_KEY",
     xiaomi: "XIAOMI_API_KEY",
   }[provider];

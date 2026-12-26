@@ -159,7 +159,7 @@ const DRIVER_SOURCE = [
   "const config = {",
   "  packageName: 'pi-oracle',",
   "  artifactRoot,",
-  "  realSmoke: { authEnvByProvider: { zai: ['ZAI_API_KEY'] } },",
+  `  realSmoke: ${JSON.stringify(config.realSmoke)},`,
   "};",
   "const result = await runTargetSuites(config, 'ubuntu', ['real-extension']);",
   "writeFileSync(payloadPath, `${JSON.stringify({",
@@ -178,7 +178,7 @@ function fakeCrabboxScript(argvLogPath) {
     "    exit 0",
     "    ;;",
     "  run)",
-    "    printf '%s\\n' 'Oracle real smoke doctor ok provider: zai'",
+    '    printf "Oracle real smoke doctor ok provider: %s\\n" "${PI_ORACLE_REAL_TEST_PROVIDER:-openai}"',
     "    printf '%s\\n' 'mode=packed extension=./node_modules/pi-oracle'",
     "    printf '%s\\n' 'Oracle real smoke passed: invariants-fake-run'",
     "    exit 0",
@@ -202,7 +202,7 @@ function fakeCrabboxScript(argvLogPath) {
   ].join("\n");
 }
 
-function runFakeLeaseSuites({ dir, modelAgent }) {
+function runFakeLeaseSuites({ dir, modelAgent, provider, model }) {
   const runRoot = mkdtempSync(join(dir, "run-"));
   const argvLog = join(runRoot, "argv.log");
   const fakeCrabbox = join(runRoot, "crabbox");
@@ -219,6 +219,8 @@ function runFakeLeaseSuites({ dir, modelAgent }) {
   delete childEnv.PI_ORACLE_REAL_TEST_MODEL;
   delete childEnv.PI_ORACLE_REAL_TEST_MODEL_AGENT;
   if (modelAgent) childEnv.PI_ORACLE_REAL_TEST_MODEL_AGENT = "1";
+  if (provider) childEnv.PI_ORACLE_REAL_TEST_PROVIDER = provider;
+  if (model) childEnv.PI_ORACLE_REAL_TEST_MODEL = model;
   const result = spawnSync(process.execPath, [driverPath, join(repoRoot, "scripts", "platform-smoke", "targets.mjs"), artifactRoot, payloadPath], {
     cwd: repoRoot,
     encoding: "utf8",
@@ -266,13 +268,27 @@ function testLeaseStopFailureSurfacesAndRescansEvidence() {
     assert.ok(cleanLeaseStop && cleanLeaseStop.ok === true, "a clean stop must be recorded as a passing lease-stop assertion");
     assert.ok(!existsSync(join(cleanSuite.suiteDir, "redaction-violations.json")), "clean stop evidence must not create redaction violations");
     const cleanArgv = readFileSync(clean.argvLog, "utf8");
-    assert.match(cleanArgv, /--allow-env ZAI_API_KEY/, "provider auth env may only be forwarded on the opt-in model-agent path");
+    assert.match(cleanArgv, /--allow-env OPENAI_API_KEY/, "opt-in model-agent runs should forward the default provider key");
+    const cleanCommand = readFileSync(join(cleanSuite.suiteDir, "command.txt"), "utf8");
+    assert.match(cleanCommand, /export PI_ORACLE_REAL_TEST_PROVIDER='openai'/);
+    assert.match(cleanCommand, /export PI_ORACLE_REAL_TEST_MODEL='gpt-5\.4-mini'/);
+
+    const override = runFakeLeaseSuites({ dir, modelAgent: true, provider: "google", model: "custom-model" });
+    assert.equal(override.payload.ok, true, "the doctor check should follow the provider override");
+    const overrideArgv = readFileSync(override.argvLog, "utf8");
+    assert.match(overrideArgv, /--allow-env GEMINI_API_KEY/);
+    assert.doesNotMatch(overrideArgv, /--allow-env OPENAI_API_KEY/);
+    const overrideCommand = readFileSync(join(override.payload.results[0].suiteDir, "command.txt"), "utf8");
+    assert.match(overrideCommand, /export PI_ORACLE_REAL_TEST_PROVIDER='google'/);
+    assert.match(overrideCommand, /export PI_ORACLE_REAL_TEST_MODEL='custom-model'/);
 
     const off = runFakeLeaseSuites({ dir, modelAgent: false });
     assert.equal(off.payload.ok, true, "default (non-model-agent) run with a clean stop should stay green");
     const offArgv = readFileSync(off.argvLog, "utf8");
-    const offRunLines = offArgv.split("\n").filter((line) => line.startsWith("run "));
-    assert.ok(offRunLines.length > 0 && offRunLines.every((line) => !line.includes("--allow-env ZAI_API_KEY")), "default real-extension runs must not forward provider auth env");
+    assert.match(offArgv, /^run /m);
+    for (const name of Object.values(config.realSmoke.authEnvByProvider).flat()) {
+      assert.ok(!offArgv.includes(`--allow-env ${name}`), `default real-extension runs must not forward ${name}`);
+    }
 
     // Clean stop (exit 0) that still emits a secret: the aggregate result must
     // fail with the persisted evidence, not just rewrite artifacts on disk.
