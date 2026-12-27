@@ -393,6 +393,64 @@ await test("jobs verify process start token (PID reuse safety), handle missing-P
   assert.equal(readJob(oldJob.id), undefined);
 });
 
+await test("session startup can share one scanned job snapshot across pruning and watching", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-shared-snapshot-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const oldCompleted = new Date(Date.now() - 40 * 86_400_000).toISOString();
+  const { job: expired, jobDir: expiredDir } = await createJobRecord({
+    provider: "chatgpt",
+    tier: "instant",
+    cwd: join(root, "proj-a"),
+    sessionId: "sess-shared-prune",
+    prompt: "Expired run",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await writeJsonAtomic(getJobJsonPath(expiredDir), {
+    ...expired,
+    status: "complete",
+    phase: "complete",
+    completedAt: oldCompleted,
+  } satisfies OracleJob);
+
+  const { job: snapshotJob, jobDir: snapshotDir } = await createJobRecord({
+    provider: "grok",
+    mode: "fast",
+    cwd: join(root, "proj-b"),
+    sessionId: "sess-shared-watch",
+    prompt: "Snapshot completion",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await writeJsonAtomic(getJobJsonPath(snapshotDir), {
+    ...snapshotJob,
+    status: "running",
+  } satisfies OracleJob);
+  const snapshot = listJobs({ includeAllProjects: true });
+  const completedSnapshotJob: OracleJob = {
+    ...snapshotJob,
+    status: "complete",
+    phase: "complete",
+    completedAt: new Date().toISOString(),
+  };
+  const shared = snapshot.map((job) => (job.id === snapshotJob.id ? completedSnapshotJob : job));
+
+  await rm(expiredDir, { recursive: true, force: true });
+  assert.equal(await pruneExpiredJobs(DEFAULT_ORACLE_CONFIG, undefined, shared), 1);
+
+  const delivered: string[] = [];
+  const watcher = new JobWatcher({
+    sessionId: "sess-shared-watch",
+    onJobTerminal: (job) => {
+      delivered.push(`${job.id}:${job.status}`);
+    },
+  });
+  t.after(() => watcher.dispose());
+  await watcher.syncSessionJobs(shared);
+  assert.deepEqual(delivered, [`${snapshotJob.id}:complete`]);
+  assert.equal(watcher.isWatching, false);
+});
+
 await test("JobWatcher uses event-driven fs.watch with zero idle watchers, handles errors safely, and recovers across restart", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-watcher-rt-"));
   setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));

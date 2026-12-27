@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, type Stats } from "node:fs";
 import { lstat, mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
 import { Transform } from "node:stream";
@@ -258,6 +258,7 @@ class ArchiveSelection {
   readonly signal: AbortSignal | undefined;
   readonly isGitIgnored: GitIgnoreChecker;
   readonly candidates = new Set<string>();
+  private readonly candidateStats = new Map<string, Stats>();
   readonly files: ArchiveFile[] = [];
   excludedCount = 0;
 
@@ -384,9 +385,10 @@ class ArchiveSelection {
       }
       await this.walk(entryReal, rel, ancestors);
     } else if (entry.isSymbolicLink()) {
-      await this.collectLink(entryAbs, rel, ancestors);
+      await this.collectLink(entryAbs, rel, ancestors, entry);
     } else if (entry.isFile()) {
       this.candidates.add(rel);
+      this.candidateStats.set(rel, entry);
     }
   }
 
@@ -394,6 +396,7 @@ class ArchiveSelection {
     entryAbs: string,
     rel: string,
     ancestors: ReadonlySet<string>,
+    entryInfo?: Stats,
   ): Promise<void> {
     const target = await this.linkTarget(entryAbs, rel);
     if (target === undefined) {
@@ -408,6 +411,9 @@ class ArchiveSelection {
       await this.walk(target, rel, ancestors);
     } else if (targetStat.isFile()) {
       this.candidates.add(rel);
+      if (entryInfo !== undefined) {
+        this.candidateStats.set(rel, entryInfo);
+      }
     }
   }
 
@@ -430,12 +436,13 @@ class ArchiveSelection {
   }
 
   private async resolveFile(relPath: string): Promise<void> {
-    if (isExcludedRelativePath(relPath)) {
+    const carried = this.candidateStats.get(relPath);
+    if (carried === undefined && isExcludedRelativePath(relPath)) {
       this.excludedCount += 1;
       return;
     }
     const absPath = resolve(this.root, relPath);
-    const info = await lstat(absPath).catch(() => undefined);
+    const info = carried ?? (await lstat(absPath).catch(() => undefined));
     if (!info) {
       return;
     }

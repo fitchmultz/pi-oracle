@@ -147,7 +147,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const resetWatcher = async (ctx: ExtensionContext) => {
+  const resetWatcher = async (ctx: ExtensionContext, scannedJobs?: readonly OracleJob[]) => {
     watcher?.dispose();
     activeCtx = ctx;
     const sessionId = ctx.sessionManager.getSessionId();
@@ -177,13 +177,14 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         // Never allow background watcher failures to crash the host session.
       },
     });
-    await watcher.syncSessionJobs();
+    await watcher.syncSessionJobs(scannedJobs);
   };
 
   pi.on("session_start", async (_event, ctx) => {
     const config = getConfig(ctx);
-    void pruneExpiredJobs(config).catch(() => undefined);
-    await resetWatcher(ctx);
+    const scannedJobs = listJobs({ includeAllProjects: true });
+    void pruneExpiredJobs(config, undefined, scannedJobs).catch(() => undefined);
+    await resetWatcher(ctx, scannedJobs);
   });
 
   pi.on("session_shutdown", () => {
