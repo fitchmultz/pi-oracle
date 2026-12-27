@@ -115,6 +115,7 @@ export async function spawnDetachedWorker(
     [workerScriptPath, jobDir, "--wait-for-launch"],
     {
       detached: true,
+      windowsHide: true,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       env: workerEnvironment(options, nonce),
     },

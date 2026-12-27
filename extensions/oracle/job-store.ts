@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import * as v from "valibot";
 import {
@@ -24,8 +24,12 @@ const artifactSchema = v.object({
 });
 export type DownloadedArtifact = v.InferOutput<typeof artifactSchema>;
 
+function isJobId(id: string): boolean {
+  return id !== "" && !id.includes("..") && !/[/\\]/.test(id);
+}
+
 const jobSchema = v.object({
-  id: v.string(),
+  id: v.pipe(v.string(), v.check(isJobId)),
   provider: v.picklist(ORACLE_PROVIDERS),
   tier: v.optional(v.picklist(CHATGPT_TIERS)),
   mode: v.optional(v.picklist(GROK_MODES)),
@@ -86,7 +90,12 @@ export type OracleJobStatus = OracleJob["status"];
 export type OracleJobPhase = OracleJob["phase"];
 
 export function getJobDir(jobId: string, agentDir?: string): string {
-  return join(getOracleJobsDir(agentDir), `oracle-${jobId}`);
+  const root = resolve(getOracleJobsDir(agentDir));
+  const jobDir = resolve(root, `oracle-${jobId}`);
+  if (!isJobId(jobId) || dirname(jobDir) !== root) {
+    throw new Error("Invalid Oracle job ID.");
+  }
+  return jobDir;
 }
 
 export function getJobJsonPath(jobDir: string): string {
@@ -96,8 +105,13 @@ export function getJobJsonPath(jobDir: string): string {
 export async function writeTextAtomic(filePath: string, text: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-  await writeFile(tempPath, text, { mode: 0o600 });
-  await rename(tempPath, filePath);
+  try {
+    await writeFile(tempPath, text, { mode: 0o600 });
+    await rename(tempPath, filePath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
@@ -232,7 +246,7 @@ export function resolveJobByIdOrPrefix(
   const notFound = {
     error: { code: "job_not_found" as const, message: `Oracle job not found: ${idOrPrefix}` },
   };
-  if (needle === "") {
+  if (!isJobId(needle)) {
     return notFound;
   }
 

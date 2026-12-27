@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { lstat, mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
-import { PassThrough } from "node:stream";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { createGzip, createZstdCompress } from "node:zlib";
@@ -130,7 +130,6 @@ export class OracleArchiveTooLargeError extends Error {
     fileCount: number;
     topDirectories: ArchiveDirectorySummary[];
   }) {
-    const actualMiB = (args.archiveBytes / (1024 * 1024)).toFixed(1);
     const limitMiB = (args.maxBytes / (1024 * 1024)).toFixed(1);
     const summary = args.topDirectories
       .slice(0, 6)
@@ -140,7 +139,7 @@ export class OracleArchiveTooLargeError extends Error {
       )
       .join(", ");
     super(
-      `Archive is ${actualMiB} MiB, exceeding the ${limitMiB} MiB provider limit` +
+      `Archive exceeds the ${limitMiB} MiB provider limit` +
         (summary !== "" ? `. Largest paths: ${summary}` : "."),
     );
     this.name = "OracleArchiveTooLargeError";
@@ -501,10 +500,23 @@ export async function createContextArchive(
   const hash = createHash("sha256");
   let compressedBytes = 0;
 
-  const meter = new PassThrough();
-  meter.on("data", (chunk: Buffer) => {
-    compressedBytes += chunk.length;
-    hash.update(chunk);
+  const meter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      compressedBytes += chunk.length;
+      if (compressedBytes > maxBytes) {
+        callback(
+          new OracleArchiveTooLargeError({
+            archiveBytes: compressedBytes,
+            maxBytes,
+            fileCount: resolvedFiles.length,
+            topDirectories: summarizeTopDirectories(resolvedFiles),
+          }),
+        );
+        return;
+      }
+      hash.update(chunk);
+      callback(null, chunk);
+    },
   });
 
   const tarSources = resolvedFiles.map((file) => ({
@@ -518,22 +530,11 @@ export async function createContextArchive(
     const compressor = format === "tar.zst" ? createZstdCompress() : createGzip();
     const writer = createWriteStream(tempPath, { mode: 0o600 });
     await pipeline(tarStream, compressor, meter, writer, { signal });
+    await rename(tempPath, outputPath);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
-
-  if (compressedBytes > maxBytes) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw new OracleArchiveTooLargeError({
-      archiveBytes: compressedBytes,
-      maxBytes,
-      fileCount: resolvedFiles.length,
-      topDirectories: summarizeTopDirectories(resolvedFiles),
-    });
-  }
-
-  await rename(tempPath, outputPath);
 
   const rawBytes = resolvedFiles.reduce((sum, file) => sum + file.size, 0);
   return {

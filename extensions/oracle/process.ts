@@ -15,6 +15,8 @@ export interface ProcessLockInfo {
 }
 
 const TERM_ESCALATION_MS = 5_000;
+// Allow for cold PowerShell startup while bounding both process identity queries.
+const IDENTITY_QUERY_LIMITS = { timeout: 3_000, maxBuffer: 4096 };
 
 export function hasErrorCode(error: unknown, code: string): boolean {
   return isRecord(error) && error.code === code;
@@ -85,9 +87,7 @@ async function readProcessStartToken(
         ],
         {
           encoding: "utf8",
-          // Conservative, unmeasured bound for a cold PowerShell startup.
-          timeout: 3_000,
-          maxBuffer: 4096,
+          ...IDENTITY_QUERY_LIMITS,
           windowsHide: true,
           signal,
         },
@@ -103,6 +103,7 @@ async function readProcessStartToken(
     const { stdout } = await promisify(execFile)("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
       env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+      ...IDENTITY_QUERY_LIMITS,
       signal,
     });
     const out = stdout.trim();
@@ -253,9 +254,8 @@ export async function acquireExclusiveProcessLock(
   };
   const tempPath = `${lockPath}.tmp-${process.pid}-${info.nonce.slice(0, 8)}`;
   const reclaimPath = `${lockPath}.reclaim`;
-  await writeFile(tempPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
-
   try {
+    await writeFile(tempPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
     for (let attempt = 0; attempt < 3; attempt += 1) {
       // link() publishes a complete lock file without an empty-file window.
       if (await tryLink(tempPath, lockPath)) {

@@ -17,6 +17,7 @@ import {
   isTransientNavigationError,
   readProviderAuthMeta,
 } from "../../extensions/oracle/auth.ts";
+import { BrowserSession } from "../../extensions/oracle/browser.ts";
 import {
   DEFAULT_ORACLE_CONFIG,
   getOracleStateMetaPath,
@@ -29,6 +30,7 @@ import {
   claimJobNotification,
   cleanJobDir,
   createJobRecord,
+  getJobDir,
   getJobJsonPath,
   getProcessIdentity,
   getWorkerLockPath,
@@ -42,8 +44,14 @@ import {
   releaseExclusiveProcessLock,
   resolveJobByIdOrPrefix,
   writeJsonAtomic,
+  writeTextAtomic,
   type OracleJob,
 } from "../../extensions/oracle/jobs.ts";
+import {
+  formatWakeupContent,
+  fullResponseText,
+  terminalJobResult,
+} from "../../extensions/oracle/results.ts";
 
 async function getProcessStartToken(pid: number): Promise<string> {
   const identity = await getProcessIdentity(pid);
@@ -69,6 +77,36 @@ await test("only a boolean sign-in result and string profile fields are trusted"
   });
   const valid = { authenticated: true, accountHint: "account", userAgent: "agent" };
   assert.deepEqual(authProbeFields(valid), valid);
+});
+
+await test("auth probes fail immediately on closed tabs, CLI failures and malformed results", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-probe-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", root);
+  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", "/usr/bin/true");
+  const config = { ...DEFAULT_ORACLE_CONFIG, auth: { pollMs: 5, timeoutMs: 100 } };
+  for (const [result, expected] of [
+    [new Error("Target page closed"), /sign-in window was closed/],
+    [new Error("Tab closed"), /sign-in window was closed/],
+    [
+      new Error("agent-browser exited 1 (--session oracle-auth-chatgpt eval): command not found"),
+      /ChatGPT.*agent-browser exited 1.*command not found/,
+    ],
+    ["{", /ChatGPT.*invalid JSON/i],
+    ["undefined", /ChatGPT.*invalid/i],
+  ] as const) {
+    await t.test(String(result), async (subtest) => {
+      const probe = subtest.mock.method(BrowserSession.prototype, "evalRaw", async () => {
+        if (result instanceof Error) {
+          throw result;
+        }
+        return result;
+      });
+      await assert.rejects(authenticateProvider("chatgpt", config), expected);
+      assert.equal(probe.mock.callCount(), 1);
+      assert.equal(existsSync(getAuthLockPath("chatgpt")), false);
+    });
+  }
 });
 
 await test("process start tokens are normalized to UTC across time zones", async (t) => {
@@ -126,6 +164,81 @@ await test("auth helpers read saved state/meta, enforce exclusive auth lock, and
   assert.equal(isTransientNavigationError(new Error("Execution context was destroyed")), true);
   assert.equal(isTransientNavigationError(new Error("Inspected target navigated or closed")), true);
   assert.equal(isTransientNavigationError(new Error("Browser closed by user")), false);
+});
+
+await test("job IDs and prefixes cannot escape the jobs directory", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-job-id-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  const { job } = await createJobRecord({
+    id: "valid-id",
+    provider: "grok",
+    cwd: root,
+    prompt: "test",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await writeJsonAtomic(getJobJsonPath(join(root, "outside")), job);
+  for (const id of ["x/../../outside", "x/../oracle-valid-id", "x/y", "x\\y", "a..b"]) {
+    assert.partialDeepStrictEqual(resolveJobByIdOrPrefix(id), { error: { code: "job_not_found" } });
+    assert.throws(() => getJobDir(id), /invalid.*job/i);
+  }
+  assert.partialDeepStrictEqual(resolveJobByIdOrPrefix("valid"), { job: { id: job.id } });
+});
+
+await test("atomic writes remove temporary output when rename fails", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-rename-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = join(root, "target");
+  await mkdir(target);
+  await assert.rejects(writeTextAtomic(target, "new"), /EISDIR|EEXIST|EPERM/);
+  assert.deepEqual(await fs.readdir(root), ["target"]);
+});
+
+await test("atomic writes and lock creation clean up partially written files", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-partial-write-"));
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+  const target = join(root, "target");
+  const write = fs.writeFile;
+  t.mock.method(fs, "writeFile", async (path: string) => {
+    await write(path, "partial");
+    throw new Error("disk full");
+  });
+  syncBuiltinESMExports();
+  await assert.rejects(writeTextAtomic(target, "new"), /disk full/);
+  await assert.rejects(acquireExclusiveProcessLock(join(root, "lock")), /disk full/);
+  assert.deepEqual(await fs.readdir(root), []);
+});
+
+await test("wakeups and reads distinguish missing and unreadable saved answers", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-unreadable-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { job } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "test",
+    config: DEFAULT_ORACLE_CONFIG,
+    agentDir: root,
+  });
+  job.status = "complete";
+  assert.match(formatWakeupContent(job), /empty response/);
+  assert.partialDeepStrictEqual(terminalJobResult(job).details, { responseText: "" });
+  await mkdir(job.responsePath);
+  const result = terminalJobResult(job);
+  assert.equal(result.isError, true);
+  assert.ok("error" in result.details);
+  assert.match(result.details.error ?? "", /could not read the saved answer.*EISDIR/i);
+  for (const text of [
+    formatWakeupContent(job),
+    fullResponseText(job),
+    JSON.stringify(result.content),
+  ]) {
+    assert.match(text, /could not read the saved answer.*EISDIR/i);
+    assert.doesNotMatch(text, /empty response/);
+  }
 });
 
 await test("jobs verify process start token (PID reuse safety), handle missing-PID reconciliation, and clean external archives", async (t) => {
@@ -602,7 +715,7 @@ await test("JobWatcher isolates per-job read errors in the fallback sweep so oth
 
 await test("a live POSIX lock stays exclusive when its identity is unavailable", async (t) => {
   let available = true;
-  mockStartTokenQuery(t, "darwin", async () => {
+  const query = mockStartTokenQuery(t, "darwin", async () => {
     if (!available) {
       throw Object.assign(new Error("ps unavailable"), { code: "ENOENT" });
     }
@@ -615,6 +728,10 @@ await test("a live POSIX lock stays exclusive when its identity is unavailable",
   const acquired = await acquireExclusiveProcessLock(lockPath);
   assert.ok(acquired);
   assert.equal(acquired.startToken, "ps-utc:Thu Dec 10 20:00:00 2026");
+  assert.partialDeepStrictEqual(query.mock.calls[0]?.arguments[2], {
+    timeout: 3_000,
+    maxBuffer: 4096,
+  });
   available = false;
   assert.deepEqual(await getProcessIdentity(process.pid), { status: "unavailable" });
   assert.equal(await isTrackedProcessAlive(process.pid, acquired.startToken), false);

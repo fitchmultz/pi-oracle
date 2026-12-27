@@ -3,6 +3,11 @@ import type { DownloadedArtifact, OracleJob, OracleJobPhase } from "../jobs.ts";
 
 export type { DownloadedArtifact };
 
+export interface Conversation {
+  chatUrl: string;
+  conversationId?: string;
+}
+
 export interface ProviderRunContext {
   job: OracleJob;
   session: BrowserSession;
@@ -11,7 +16,7 @@ export interface ProviderRunContext {
   artifactsDir: string;
   signal: AbortSignal;
   onPhase: (phase: OracleJobPhase) => Promise<void>;
-  onConversation: (info: { chatUrl: string; conversationId?: string }) => Promise<void>;
+  onConversation: (info: Conversation) => Promise<void>;
   onArchiveUploaded: () => Promise<void>;
   log: (line: string) => Promise<void>;
 }

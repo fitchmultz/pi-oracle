@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { existsSync } from "node:fs";
+import nativeFs, { existsSync } from "node:fs";
 import fs, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setImmediate, setTimeout as sleep } from "node:timers/promises";
+import timers, { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { failedWatch, mockStartTokenQuery, parseRecord, withDeadline } from "../support.ts";
 import { BrowserSession } from "../../extensions/oracle/browser.ts";
 import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../../extensions/oracle/config.ts";
 import {
+  acquireExclusiveProcessLock,
   cancelJob,
   createJobRecord,
   getCancelMarkerPath,
@@ -20,6 +21,7 @@ import {
   getProcessIdentity,
   getWorkerLockPath,
   readJob,
+  releaseExclusiveProcessLock,
   spawnDetachedWorker,
   writeJsonAtomic,
   type OracleJob,
@@ -95,7 +97,7 @@ for (const { platform, recover, queries } of [
       const spawnReal = spawn;
       let child: ReturnType<typeof spawn> | undefined;
       let exited: Promise<unknown[]> | undefined;
-      t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+      const launch = t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
         child = spawnReal(...args);
         exited = once(child, "exit");
         return child;
@@ -122,6 +124,7 @@ for (const { platform, recover, queries } of [
         assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
       }
       assert.deepEqual(pidsDuringLookup, Array(queries).fill(undefined));
+      assert.partialDeepStrictEqual(launch.mock.calls[0]?.arguments[2], { windowsHide: true });
       assert.equal(child?.connected, false);
     },
   );
@@ -411,6 +414,49 @@ await test("a detached worker's completion survives a slow launcher record write
   }
   assert.equal(readJob(job.id)?.status, "complete");
 });
+
+for (const failure of ["open", "event"]) {
+  await test(`capacity polling survives a watcher ${failure} failure`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "oracle-capacity-watch-"));
+    setTestEnv(t, "PI_ORACLE_JOBS_DIR", root);
+    t.after(async () => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      await rm(root, { recursive: true, force: true });
+    });
+    const { jobDir } = await createJobRecord({
+      provider: "chatgpt",
+      cwd: root,
+      prompt: "wait",
+      config: DEFAULT_ORACLE_CONFIG,
+    });
+    const lockPath = join(root, "admission.lock");
+    const lock = await acquireExclusiveProcessLock(lockPath);
+    assert.ok(lock);
+    const close = t.mock.fn();
+    t.mock.method(nativeFs, "watch", () => {
+      const error = new Error("ENOSPC");
+      if (failure === "open") {
+        throw error;
+      }
+      const watcher = Object.assign(new EventEmitter(), { close });
+      queueMicrotask(() => watcher.emit("error", error));
+      return watcher;
+    });
+    const poll = t.mock.method(timers, "setTimeout", async () => {
+      await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    });
+    syncBuiltinESMExports();
+    t.mock.method(BrowserSession.prototype, "close", async () => undefined);
+    const job = await runWorkerJob(jobDir, {
+      skipAuthStateCheck: true,
+      driver: { run: async () => ({ responseText: "done", artifacts: [] }) },
+    });
+    assert.equal(job.status, "complete", job.error);
+    assert.equal(poll.mock.calls[0]?.arguments[0], 15_000);
+    assert.equal(close.mock.callCount(), failure === "open" ? 0 : 1);
+  });
+}
 
 await test("a follow-up waiting for its conversation does not take an unrelated job's slot", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-capacity-"));
