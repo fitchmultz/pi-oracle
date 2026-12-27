@@ -2,6 +2,7 @@ import { on } from "node:events";
 import { existsSync, realpathSync, watch } from "node:fs";
 import { appendFile, readFile, rm, watch as watchDir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
 import { BrowserSession } from "./browser.ts";
@@ -94,36 +95,31 @@ function isCapacityEvent(filename: unknown): boolean {
   );
 }
 
-async function waitForCapacity(
-  jobsRoot: string,
-  signal: AbortSignal,
-  tryStart: () => Promise<boolean>,
-): Promise<boolean> {
+const CAPACITY_POLL_MS = 15_000;
+
+async function* capacityChecks(jobsRoot: string, signal: AbortSignal) {
   // Re-check periodically in case a competing worker dies via SIGKILL without touching jobsRoot.
-  const cycleSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-  const watcher = watch(jobsRoot, { recursive: true });
-  const events = on(watcher, "change", { signal: cycleSignal, close: ["close"] });
+  const cycleSignal = AbortSignal.any([signal, AbortSignal.timeout(CAPACITY_POLL_MS)]);
+  let watcher;
   try {
-    if (await tryStart()) {
-      return true;
-    }
+    watcher = watch(jobsRoot, { recursive: true });
+    const events = on(watcher, "change", { signal: cycleSignal, close: ["close"] });
+    // Recheck after arming the watcher so no change can be missed.
+    yield;
     for await (const [, filename] of events) {
-      if (isCapacityEvent(filename) && (await tryStart())) {
-        return true;
+      if (isCapacityEvent(filename)) {
+        yield;
       }
     }
-  } catch (error) {
-    if (
-      signal.aborted ||
-      !(error instanceof Error) ||
-      (error.name !== "AbortError" && error.name !== "TimeoutError")
-    ) {
-      throw error;
-    }
+  } catch {
+    signal.throwIfAborted();
   } finally {
-    watcher.close();
+    watcher?.close();
   }
-  return false;
+  if (!cycleSignal.aborted) {
+    // Native watching failed. Keep the worker alive without spinning on repeated errors.
+    await sleep(CAPACITY_POLL_MS, undefined, { signal });
+  }
 }
 
 async function claimCapacitySlot(
@@ -161,13 +157,11 @@ async function claimCapacitySlot(
       await releaseExclusiveProcessLock(lockPath, lock.nonce);
     }
   };
-  if (await tryStart()) {
-    return;
-  }
-
-  while (!signal.aborted) {
-    if (await waitForCapacity(jobsRoot, signal, tryStart)) {
-      return;
+  while (!(await tryStart())) {
+    for await (const _ of capacityChecks(jobsRoot, signal)) {
+      if (await tryStart()) {
+        return;
+      }
     }
   }
 }

@@ -6,7 +6,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as v from "valibot";
 import { isTransientNavigationError } from "../auth.ts";
 import { runAgentBrowser, type BrowserSession } from "../browser.ts";
-import type { DownloadedArtifact } from "./types.ts";
+import { getProviderSpec, type OracleProvider } from "../config.ts";
+import type { Conversation, DownloadedArtifact } from "./types.ts";
 
 export const parsePage = v.parser(
   v.object({
@@ -255,43 +256,41 @@ export function sanitizeArtifactName(
   return unique;
 }
 
-export function extractChatGptConversation(rawUrl: string): {
-  chatUrl: string;
-  conversationId?: string;
-} {
-  try {
-    const parsed = new URL(rawUrl);
-    const match = parsed.pathname.match(/\/c\/([A-Za-z0-9_-]+)/);
-    const conversationId = match?.[1];
-    if (conversationId === undefined) {
-      return { chatUrl: parsed.href };
-    }
-    return {
-      chatUrl: `${parsed.origin}/c/${conversationId}`,
-      conversationId,
-    };
-  } catch {
-    return { chatUrl: rawUrl };
+function providerUrl(rawUrl: string, provider: OracleProvider): URL | undefined {
+  const url = URL.parse(rawUrl);
+  if (url?.protocol === "https:" && url.origin === new URL(getProviderSpec(provider).url).origin) {
+    return url;
   }
+  return undefined;
 }
 
-export function canonicalizeGrokUrl(rawUrl: string): { chatUrl: string; conversationId?: string } {
-  try {
-    const parsed = new URL(rawUrl);
-    parsed.searchParams.delete("rid");
-    const match = parsed.pathname.match(/\/(c|chat)\/([A-Za-z0-9_-]+)/i);
-    const prefix = match?.[1]?.toLowerCase();
-    const conversationId = match?.[2];
-    if (prefix !== undefined && conversationId !== undefined) {
-      return {
-        chatUrl: `${parsed.origin}/${prefix}/${conversationId}`,
-        conversationId,
-      };
-    }
-    return { chatUrl: parsed.href };
-  } catch {
-    return { chatUrl: rawUrl };
+export function extractChatGptConversation(rawUrl: string): Conversation | undefined {
+  const parsed = providerUrl(rawUrl, "chatgpt");
+  if (!parsed) {
+    return undefined;
   }
+  const conversationId = parsed.pathname.match(/\/c\/([A-Za-z0-9_-]+)/)?.[1];
+  return conversationId === undefined
+    ? { chatUrl: parsed.href }
+    : { chatUrl: `${parsed.origin}/c/${conversationId}`, conversationId };
+}
+
+export function canonicalizeGrokUrl(rawUrl: string): Conversation | undefined {
+  const parsed = providerUrl(rawUrl, "grok");
+  if (!parsed) {
+    return undefined;
+  }
+  parsed.searchParams.delete("rid");
+  const match = parsed.pathname.match(/\/(c|chat)\/([A-Za-z0-9_-]+)/i);
+  const prefix = match?.[1]?.toLowerCase();
+  const conversationId = match?.[2];
+  if (prefix !== undefined && conversationId !== undefined) {
+    return {
+      chatUrl: `${parsed.origin}/${prefix}/${conversationId}`,
+      conversationId,
+    };
+  }
+  return { chatUrl: parsed.href };
 }
 
 export async function captureArtifactsOrWarn(

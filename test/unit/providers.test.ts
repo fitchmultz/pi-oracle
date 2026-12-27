@@ -58,6 +58,23 @@ await test("provider conversation URL helpers parse ChatGPT and strip Grok ?rid=
   });
 });
 
+await test("conversation URLs must belong to the provider's HTTPS origin", () => {
+  for (const [host, parse] of [
+    ["chatgpt.com", extractChatGptConversation],
+    ["grok.com", canonicalizeGrokUrl],
+  ] as const) {
+    for (const url of [
+      `http://${host}/c/abc`,
+      `https://${host}.example.org/c/abc`,
+      `https://${host}:8443/c/abc`,
+      `blob:https://${host}/c/abc`,
+      "not a URL",
+    ]) {
+      assert.equal(parse(url), undefined);
+    }
+  }
+});
+
 await test("sanitizeArtifactName prevents path traversal and deduplicates repeated names", () => {
   const used = new Set<string>();
   assert.equal(sanitizeArtifactName("../../etc/passwd", 0, used), "passwd");

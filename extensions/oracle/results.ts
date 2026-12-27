@@ -11,6 +11,7 @@ import { ORACLE_PROVIDERS, type OracleConfig } from "./config.ts";
 import type { Static } from "typebox";
 import type { READ_OUTPUT } from "./tool-output.ts";
 import { isTerminalStatus, type OracleJob, type CreateJobInput } from "./jobs.ts";
+import { hasErrorCode } from "./process.ts";
 
 type ReadOutput = Static<typeof READ_OUTPUT>;
 type CompleteResponse = Extract<ReadOutput, { responsePath: string }>;
@@ -106,7 +107,17 @@ export function formatJobSummaryLine(job: OracleJob): string {
 }
 
 function readResponse(job: OracleJob) {
-  return existsSync(job.responsePath) ? readFileSync(job.responsePath, "utf8").trim() : "";
+  try {
+    return { text: readFileSync(job.responsePath, "utf8").trim(), failed: false };
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return { text: "", failed: false };
+    }
+    return {
+      text: `Could not read the saved answer at ${job.responsePath}: ${errorMessage(error)}`,
+      failed: true,
+    };
+  }
 }
 
 function formatResponse(job: OracleJob, text: string, wakeup: boolean) {
@@ -129,7 +140,7 @@ function formatResponse(job: OracleJob, text: string, wakeup: boolean) {
 export function formatWakeupContent(job: OracleJob): string {
   const header = `Oracle job ${job.id} (${modelLabel(job)}) finished with status: ${job.status}.`;
   if (job.status === "complete") {
-    const responseText = readResponse(job);
+    const { text: responseText } = readResponse(job);
     const preview =
       responseText.length > 8_000
         ? `${responseText.slice(0, 8_000)}\n\n...[truncated; read full file at ${job.responsePath}]`
@@ -200,7 +211,7 @@ function completedJobText(job: OracleJob, responseText: string, truncated = fals
 }
 
 export function fullResponseText(job: OracleJob): string {
-  return completedJobText(job, readResponse(job));
+  return completedJobText(job, readResponse(job).text);
 }
 
 export function terminalJobResult(job: OracleJob): ToolReply<ReadOutput> {
@@ -213,7 +224,14 @@ export function terminalJobResult(job: OracleJob): ToolReply<ReadOutput> {
     };
     return reply(failedJobText(job), payload, true);
   }
-  const response = readResponse(job);
+  const { text: response, failed } = readResponse(job);
+  if (failed) {
+    return reply(
+      completedJobText(job, response),
+      { jobId: job.id, status: job.status, error: response, workerLogPath: job.workerLogPath },
+      true,
+    );
+  }
   const preview = truncateHead(response);
   const suffixBytes = Buffer.byteLength(truncateLine("ab", 1).text.slice(1), "utf8");
   const responseText = preview.firstLineExceedsLimit

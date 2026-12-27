@@ -368,11 +368,6 @@ export class BrowserSession {
     return res.stdout.trim();
   }
 
-  async snapshot(opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.sessionArgs(), "snapshot", "-i"], opts);
-    return res.stdout;
-  }
-
   async evalRaw(js: string, opts?: ExecOptions): Promise<string> {
     const res = await runAgentBrowser([...this.sessionArgs(), "eval", js], opts);
     return res.stdout.trim();
@@ -397,20 +392,6 @@ export class BrowserSession {
 
   async fill(selector: string, text: string, opts?: ExecOptions): Promise<void> {
     await runAgentBrowser([...this.sessionArgs(), "fill", selector, text], opts);
-  }
-
-  async fillRole(role: string, name: string, text: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser(
-      [...this.sessionArgs(), "find", "role", role, "fill", "--name", name, text],
-      opts,
-    );
-  }
-
-  async clickRole(role: string, name: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser(
-      [...this.sessionArgs(), "find", "role", role, "click", "--name", name],
-      opts,
-    );
   }
 
   async press(key: string, opts?: ExecOptions): Promise<void> {

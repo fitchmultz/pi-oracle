@@ -740,7 +740,7 @@ export const chatgptDriver: ProviderDriver = {
           signal,
         );
         const conv = extractChatGptConversation(snap.url);
-        if (conv.conversationId !== undefined && conv.chatUrl !== recordedUrl) {
+        if (conv?.conversationId !== undefined && conv.chatUrl !== recordedUrl) {
           recordedUrl = conv.chatUrl;
           await onConversation(conv);
         }
@@ -801,8 +801,7 @@ export const chatgptDriver: ProviderDriver = {
 
     return {
       responseText: finalSnap.latestText,
-      chatUrl: finalConv.chatUrl,
-      conversationId: finalConv.conversationId,
+      ...finalConv,
       artifacts,
       artifactWarnings,
     };

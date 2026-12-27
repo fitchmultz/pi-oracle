@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -604,6 +605,40 @@ while :; do sleep 1; done
     false,
     "timed-out child trapping SIGTERM must be killed by SIGKILL escalation",
   );
+});
+
+await test("archive stops at the first oversized chunk and removes failed output", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "oracle-archive-limit-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const input = randomBytes(1024 * 1024);
+  await writeFile(join(cwd, "data.bin"), input);
+  for (const format of ["tar.gz", "tar.zst"] as const) {
+    const outputPath = join(cwd, `context.${format}`);
+    const maxBytes = 32 * 1024;
+    await assert.rejects(
+      createContextArchive({ cwd, files: ["data.bin"], format, maxBytes, outputPath }),
+      (error: unknown) => {
+        assert.ok(error instanceof OracleArchiveTooLargeError);
+        assert.ok(error.archiveBytes > maxBytes && error.archiveBytes < input.length);
+        assert.ok(error.message.includes(`${error.archiveBytes} bytes, a lower bound`));
+        return true;
+      },
+    );
+    assert.deepEqual(await readdir(cwd), ["data.bin"]);
+  }
+});
+
+await test("archive removes temporary output when rename fails", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "oracle-archive-rename-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "input"), "context");
+  const outputPath = join(cwd, "existing");
+  await mkdir(outputPath);
+  await assert.rejects(
+    createContextArchive({ cwd, files: ["input"], format: "tar.gz", maxBytes: 4096, outputPath }),
+    /EISDIR|EEXIST|EPERM/,
+  );
+  assert.deepEqual((await readdir(cwd)).sort(), ["existing", "input"]);
 });
 
 await test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, excludes secrets, and enforces root containment", async (t) => {

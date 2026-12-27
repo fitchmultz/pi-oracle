@@ -176,13 +176,25 @@ function handleProbeError(error: unknown, label: string, signal?: AbortSignal): 
   if (signal?.aborted === true) {
     throw new Error(`${label} authentication cancelled.`, { cause: error });
   }
+  if (error instanceof SyntaxError) {
+    throw new Error(`Could not check ${label} sign-in: agent-browser returned invalid JSON.`, {
+      cause: error,
+    });
+  }
   if (isTransientNavigationError(error)) {
     return;
   }
   const message = error instanceof Error ? error.message : String(error);
-  if (/browser closed|no page|session.*not found|disconnected/i.test(message)) {
-    throw new Error(`The ${label} sign-in window was closed before authentication completed.`);
+  if (
+    /(?:browser|page|tab|target) (?:was |has been )?closed|no page|(?:^|\s)session.*not found|disconnected/i.test(
+      message,
+    )
+  ) {
+    throw new Error(`The ${label} sign-in window was closed before authentication completed.`, {
+      cause: error,
+    });
   }
+  throw new Error(`Could not check ${label} sign-in: ${message}`, { cause: error });
 }
 
 async function waitForProviderAuth(
@@ -200,11 +212,14 @@ async function waitForProviderAuth(
     }
     try {
       const raw = await probeProviderAuthInPage(session, spec.provider, signal);
+      if (!isRecord(raw) || typeof raw.authenticated !== "boolean") {
+        throw new Error("Invalid authentication result from agent-browser.");
+      }
       const probe = authProbeFields(raw);
       if (probe.authenticated) {
         return probe;
       }
-      if (prompt && raw !== undefined && raw !== null) {
+      if (prompt) {
         const notify = prompt;
         prompt = undefined;
         notify(`Waiting for ${spec.label} sign-in in the open browser window...`);
