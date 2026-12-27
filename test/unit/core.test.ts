@@ -843,6 +843,41 @@ await test("archive packs tar.zst and tar.gz, respects outer and nested .gitigno
   );
 });
 
+await test("archive rejects a selected file replaced by a directory before packing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-archive-replaced-"));
+  const file = join(root, "report.txt");
+  const outDir = join(root, "out");
+  await writeFile(file, "selected");
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+  // The output directory is created after selection and before modern-tar starts.
+  const makeDirectory = fs.mkdir;
+  t.mock.method(fs, "mkdir", async (path: Parameters<typeof mkdir>[0], ...rest: never[]) => {
+    if (path === outDir) {
+      await rm(file);
+      await makeDirectory(file);
+      await writeFile(join(file, ".env"), "excluded");
+    }
+    return makeDirectory(path, ...rest);
+  });
+  syncBuiltinESMExports();
+
+  await assert.rejects(
+    createContextArchive({
+      cwd: root,
+      files: ["."],
+      format: "tar.gz",
+      maxBytes: 1024 * 1024,
+      outputPath: join(outDir, "context.tar.gz"),
+    }),
+    /no longer a regular file/,
+  );
+  assert.deepEqual(await readdir(outDir), []);
+});
+
 await test("archive carries collected lstat metadata into resolution instead of statting files twice", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-archive-lstat-once-"));
   const repoDir = join(root, "repo");
@@ -851,6 +886,7 @@ await test("archive carries collected lstat metadata into resolution instead of 
   await writeFile(join(repoDir, "src", "a.ts"), "export const a = 1;\n");
   await writeFile(join(repoDir, "src", "b.ts"), "export const b = 2;\n");
   await writeFile(join(repoDir, "src", "secret.pem"), "private\n");
+  await writeFile(join(repoDir, "explicit.ts"), "export {};\n");
   t.after(async () => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
@@ -867,16 +903,16 @@ await test("archive carries collected lstat metadata into resolution instead of 
 
   const result = await createContextArchive({
     cwd: repoDir,
-    files: ["src"],
+    files: ["src", "explicit.ts"],
     format: "tar.gz",
     maxBytes: 10 * 1024 * 1024,
     outputPath: join(outDir, "context.tar.gz"),
   });
 
-  assert.deepEqual(result.includedPaths, ["src/a.ts", "src/b.ts"]);
+  assert.deepEqual(result.includedPaths, ["explicit.ts", "src/a.ts", "src/b.ts"]);
   assert.equal(result.excludedCount, 1);
   const realRepoDir = await fs.realpath(repoDir);
-  for (const file of ["src/a.ts", "src/b.ts", "src/secret.pem"]) {
+  for (const file of ["explicit.ts", "src/a.ts", "src/b.ts", "src/secret.pem"]) {
     assert.equal(
       counts.get(join(realRepoDir, file)) ?? 0,
       file === "src/secret.pem" ? 0 : 2,

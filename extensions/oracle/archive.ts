@@ -257,8 +257,7 @@ class ArchiveSelection {
   readonly root: string;
   readonly signal: AbortSignal | undefined;
   readonly isGitIgnored: GitIgnoreChecker;
-  readonly candidates = new Set<string>();
-  private readonly candidateStats = new Map<string, Stats>();
+  private readonly candidates = new Map<string, number | "link" | undefined>();
   readonly files: ArchiveFile[] = [];
   excludedCount = 0;
 
@@ -278,7 +277,7 @@ class ArchiveSelection {
         await this.selectInput(rawInput, resolve(this.root, trimmed));
       }
     }
-    for (const path of Array.from(this.candidates).sort((a, b) => a.localeCompare(b))) {
+    for (const path of Array.from(this.candidates.keys()).sort((a, b) => a.localeCompare(b))) {
       if (this.signal?.aborted === true) {
         throw new Error("Archive creation aborted");
       }
@@ -308,13 +307,22 @@ class ArchiveSelection {
       );
       return;
     }
-    if (!candidateLstat.isFile() && !isLink) {
+    this.selectFile(rawInput, relToRoot, candidateLstat);
+  }
+
+  private selectFile(rawInput: string, relToRoot: string, info: Stats): void {
+    if (!info.isFile() && !info.isSymbolicLink()) {
       throw new Error(`Unsupported archive input type for ${rawInput}`);
     }
     if (relToRoot === "") {
       throw new Error(`Archive input must be a file or directory inside project root: ${rawInput}`);
     }
-    this.candidates.add(relToRoot);
+    if (isExcludedRelativePath(relToRoot)) {
+      this.excludedCount += 1;
+      return;
+    }
+    // An explicit link is keyed by its resolved target, not the link we inspected.
+    this.candidates.set(relToRoot, info.isSymbolicLink() ? undefined : info.size);
   }
 
   private async selectDirectory(
@@ -385,10 +393,9 @@ class ArchiveSelection {
       }
       await this.walk(entryReal, rel, ancestors);
     } else if (entry.isSymbolicLink()) {
-      await this.collectLink(entryAbs, rel, ancestors, entry);
+      await this.collectLink(entryAbs, rel, ancestors);
     } else if (entry.isFile()) {
-      this.candidates.add(rel);
-      this.candidateStats.set(rel, entry);
+      this.candidates.set(rel, entry.size);
     }
   }
 
@@ -396,7 +403,6 @@ class ArchiveSelection {
     entryAbs: string,
     rel: string,
     ancestors: ReadonlySet<string>,
-    entryInfo?: Stats,
   ): Promise<void> {
     const target = await this.linkTarget(entryAbs, rel);
     if (target === undefined) {
@@ -410,10 +416,7 @@ class ArchiveSelection {
       }
       await this.walk(target, rel, ancestors);
     } else if (targetStat.isFile()) {
-      this.candidates.add(rel);
-      if (entryInfo !== undefined) {
-        this.candidateStats.set(rel, entryInfo);
-      }
+      this.candidates.set(rel, "link");
     }
   }
 
@@ -436,33 +439,36 @@ class ArchiveSelection {
   }
 
   private async resolveFile(relPath: string): Promise<void> {
-    const carried = this.candidateStats.get(relPath);
-    if (carried === undefined && isExcludedRelativePath(relPath)) {
+    let candidate = this.candidates.get(relPath);
+    const absPath = resolve(this.root, relPath);
+    if (candidate === undefined) {
+      const info = await lstat(absPath).catch(() => undefined);
+      if (!info || !(info.isFile() || info.isSymbolicLink())) {
+        return;
+      }
+      candidate = info.isSymbolicLink() ? "link" : info.size;
+    }
+    if (candidate === "link") {
+      await this.resolveLink(absPath, relPath);
+    } else {
+      this.files.push({ relPath, absPath, size: candidate });
+    }
+  }
+
+  private async resolveLink(absPath: string, relPath: string): Promise<void> {
+    const target = await this.linkTarget(absPath, relPath);
+    if (target === undefined) {
+      return;
+    }
+    const targetStat = await stat(target);
+    if (!targetStat.isFile()) {
+      return;
+    }
+    if (await this.excludedTarget(target)) {
       this.excludedCount += 1;
       return;
     }
-    const absPath = resolve(this.root, relPath);
-    const info = carried ?? (await lstat(absPath).catch(() => undefined));
-    if (!info) {
-      return;
-    }
-    if (info.isSymbolicLink()) {
-      const target = await this.linkTarget(absPath, relPath);
-      if (target === undefined) {
-        return;
-      }
-      const targetStat = await stat(target);
-      if (!targetStat.isFile()) {
-        return;
-      }
-      if (await this.excludedTarget(target)) {
-        this.excludedCount += 1;
-        return;
-      }
-      this.files.push({ relPath, absPath: target, size: targetStat.size });
-    } else if (info.isFile()) {
-      this.files.push({ relPath, absPath, size: info.size });
-    }
+    this.files.push({ relPath, absPath: target, size: targetStat.size });
   }
 }
 
@@ -534,7 +540,15 @@ export async function createContextArchive(
   }));
 
   try {
-    const tarStream = packTar(tarSources);
+    const tarStream = packTar(tarSources, {
+      // modern-tar checks this same lstat before recursing or opening a verified file handle.
+      filter(path, info) {
+        if (!info.isFile()) {
+          throw new Error(`Archive input is no longer a regular file: ${path}`);
+        }
+        return true;
+      },
+    });
     const compressor = format === "tar.zst" ? createZstdCompress() : createGzip();
     const writer = createWriteStream(tempPath, { mode: 0o600 });
     await pipeline(tarStream, compressor, meter, writer, { signal });
