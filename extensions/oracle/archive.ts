@@ -49,7 +49,16 @@ const ALWAYS_EXCLUDED_DIR_NAMES = new Set([
   ".secrets",
 ]);
 
-const ROOT_EXCLUDED_DIR_NAMES = new Set(["coverage", "htmlcov", "tmp", "temp", ".tmp", "dist", "build", "out"]);
+const ROOT_EXCLUDED_DIR_NAMES = new Set([
+  "coverage",
+  "htmlcov",
+  "tmp",
+  "temp",
+  ".tmp",
+  "dist",
+  "build",
+  "out",
+]);
 
 const ALWAYS_EXCLUDED_FILE_NAMES = new Set([
   ".coverage",
@@ -74,7 +83,13 @@ const ALWAYS_EXCLUDED_FILE_PATTERNS: readonly RegExp[] = [
   /\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm|journal))?$/i,
 ];
 
-const ALLOWED_ENV_TEMPLATES = new Set([".env.dist", ".env.example", ".env.sample", ".env.template", ".env.defaults"]);
+const ALLOWED_ENV_TEMPLATES = new Set([
+  ".env.dist",
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.defaults",
+]);
 
 interface ArchiveDirectorySummary {
   path: string;
@@ -119,11 +134,14 @@ export class OracleArchiveTooLargeError extends Error {
     const limitMiB = (args.maxBytes / (1024 * 1024)).toFixed(1);
     const summary = args.topDirectories
       .slice(0, 6)
-      .map((entry) => `${entry.path} (${(entry.rawBytes / (1024 * 1024)).toFixed(1)} MiB, ${entry.fileCount} files)`)
+      .map(
+        (entry) =>
+          `${entry.path} (${(entry.rawBytes / (1024 * 1024)).toFixed(1)} MiB, ${entry.fileCount} files)`,
+      )
       .join(", ");
     super(
-      `Archive is ${actualMiB} MiB, exceeding the ${limitMiB} MiB provider limit`
-      + (summary ? `. Largest paths: ${summary}` : "."),
+      `Archive is ${actualMiB} MiB, exceeding the ${limitMiB} MiB provider limit` +
+        (summary !== "" ? `. Largest paths: ${summary}` : "."),
     );
     this.name = "OracleArchiveTooLargeError";
     this.archiveBytes = args.archiveBytes;
@@ -138,30 +156,51 @@ function toPosixPath(value: string): string {
 }
 
 function isInsideRoot(rootReal: string, candidateReal: string): boolean {
-  if (candidateReal === rootReal) return true;
+  if (candidateReal === rootReal) {
+    return true;
+  }
   return candidateReal.startsWith(rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`);
 }
 
 export function isExcludedRelativePath(relPosixPath: string): boolean {
   const segments = relPosixPath.split("/").filter(Boolean);
-  if (segments.length === 0) return false;
-  if (ROOT_EXCLUDED_DIR_NAMES.has(segments[0]!)) return true;
-
-  for (let i = 0; i < segments.length; i += 1) {
-    if (ALWAYS_EXCLUDED_DIR_NAMES.has(segments[i]!)) return true;
-    if (segments[i] === ".yarn" && segments[i + 1] === "cache") return true;
+  const root = segments[0];
+  const leaf = segments.at(-1);
+  if (root === undefined || leaf === undefined) {
+    return false;
+  }
+  if (ROOT_EXCLUDED_DIR_NAMES.has(root)) {
+    return true;
   }
 
-  const leaf = segments[segments.length - 1]!;
-  if (ALLOWED_ENV_TEMPLATES.has(leaf.toLowerCase())) return false;
-  if (ALWAYS_EXCLUDED_FILE_NAMES.has(leaf)) return true;
+  for (const [i, segment] of segments.entries()) {
+    if (ALWAYS_EXCLUDED_DIR_NAMES.has(segment)) {
+      return true;
+    }
+    if (segment === ".yarn" && segments[i + 1] === "cache") {
+      return true;
+    }
+  }
+
+  if (ALLOWED_ENV_TEMPLATES.has(leaf.toLowerCase())) {
+    return false;
+  }
+  if (ALWAYS_EXCLUDED_FILE_NAMES.has(leaf)) {
+    return true;
+  }
   return ALWAYS_EXCLUDED_FILE_PATTERNS.some((pattern) => pattern.test(leaf));
 }
 
-async function listGitFiles(cwd: string, signal?: AbortSignal, relTarget?: string): Promise<string[] | undefined> {
+async function listGitFiles(
+  cwd: string,
+  signal?: AbortSignal,
+  relTarget?: string,
+): Promise<string[] | undefined> {
   try {
     const args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
-    if (relTarget) args.push("--", relTarget);
+    if (relTarget !== undefined && relTarget !== "") {
+      args.push("--", relTarget);
+    }
     const { stdout } = await execFileAsync("git", args, {
       cwd,
       encoding: "utf8",
@@ -170,7 +209,9 @@ async function listGitFiles(cwd: string, signal?: AbortSignal, relTarget?: strin
     });
     return stdout.split("\0").filter(Boolean);
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted === true) {
+      throw error;
+    }
     return undefined;
   }
 }
@@ -181,7 +222,9 @@ function createGitIgnoreChecker(rootReal: string, signal?: AbortSignal): GitIgno
   const cache = new Map<string, boolean>();
   return async (absPath: string): Promise<boolean> => {
     const cached = cache.get(absPath);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      return cached;
+    }
     // Check the outer project and the nearest Git checkout for an ignored symlink target.
     for (const cwd of new Set([rootReal, dirname(absPath)])) {
       try {
@@ -193,7 +236,9 @@ function createGitIgnoreChecker(rootReal: string, signal?: AbortSignal): GitIgno
         cache.set(absPath, true);
         return true;
       } catch (error) {
-        if (signal?.aborted) throw error;
+        if (signal?.aborted === true) {
+          throw error;
+        }
         // git check-ignore exits 1 when not ignored, 128 outside a git repo or across a gitlink.
       }
     }
@@ -202,68 +247,221 @@ function createGitIgnoreChecker(rootReal: string, signal?: AbortSignal): GitIgno
   };
 }
 
-async function walkDirectory(
-  rootReal: string,
-  dirReal: string,
-  relPrefix: string,
-  out: Set<string>,
-  ancestorRealDirs: ReadonlySet<string>,
-  isGitIgnored: GitIgnoreChecker,
-  signal?: AbortSignal,
-  selectedEntries?: string[],
-): Promise<number> {
-  if (signal?.aborted) throw new Error("Archive collection aborted");
-  if (ancestorRealDirs.has(dirReal)) return 1;
-  const nextAncestors = new Set(ancestorRealDirs);
-  nextAncestors.add(dirReal);
-
-  // git ls-files is relative to its cwd and returns nested worktrees as directories.
-  // Running it again in each such directory uses that worktree's own ignore rules.
-  const names = selectedEntries ?? await listGitFiles(dirReal, signal) ?? await readdir(dirReal);
-  let excludedCount = 0;
-  for (const name of names) {
-    if (signal?.aborted) throw new Error("Archive collection aborted");
-    const entryRel = name.replace(/\/+$/, "");
-    const rel = relPrefix ? `${relPrefix}/${entryRel}` : entryRel;
-    if (isExcludedRelativePath(rel)) {
-      excludedCount += 1;
-      continue;
-    }
-    const entryAbs = join(dirReal, entryRel);
-    const entry = await lstat(entryAbs).catch(() => undefined);
-    if (!entry) continue;
-    if (entry.isDirectory()) {
-      const entryReal = await realpath(entryAbs);
-      if (!isInsideRoot(rootReal, entryReal)) throw new Error(`Directory escapes project root: ${rel}`);
-      excludedCount += await walkDirectory(rootReal, entryReal, rel, out, nextAncestors, isGitIgnored, signal);
-    } else if (entry.isSymbolicLink()) {
-      const targetReal = await realpath(entryAbs).catch(() => undefined);
-      if (!targetReal) {
-        excludedCount += 1;
-        continue;
-      }
-      if (!isInsideRoot(rootReal, targetReal)) {
-        throw new Error(`Symlink escapes project root: ${rel}`);
-      }
-      const targetStat = await stat(targetReal);
-      if (targetStat.isDirectory()) {
-        const targetRel = toPosixPath(relative(rootReal, targetReal));
-        if (isInsideRoot(targetReal, dirname(entryAbs)) || isExcludedRelativePath(targetRel) || await isGitIgnored(targetReal)) {
-          excludedCount += 1;
-          continue;
-        }
-        excludedCount += await walkDirectory(rootReal, targetReal, rel, out, nextAncestors, isGitIgnored, signal);
-      } else if (targetStat.isFile()) {
-        out.add(rel);
-      }
-    } else if (entry.isFile()) {
-      out.add(rel);
-    }
-  }
-  return excludedCount;
+interface ArchiveFile {
+  relPath: string;
+  absPath: string;
+  size: number;
 }
 
-function summarizeTopDirectories(files: ReadonlyArray<{ relPath: string; size: number }>): ArchiveDirectorySummary[] {
+class ArchiveSelection {
+  readonly root: string;
+  readonly signal: AbortSignal | undefined;
+  readonly isGitIgnored: GitIgnoreChecker;
+  readonly candidates = new Set<string>();
+  readonly files: ArchiveFile[] = [];
+  excludedCount = 0;
+
+  constructor(root: string, signal?: AbortSignal) {
+    this.root = root;
+    this.signal = signal;
+    this.isGitIgnored = createGitIgnoreChecker(root, signal);
+  }
+
+  async collect(inputs: readonly string[]): Promise<void> {
+    for (const rawInput of inputs) {
+      if (this.signal?.aborted === true) {
+        throw new Error("Archive creation aborted");
+      }
+      const trimmed = rawInput.trim();
+      if (trimmed !== "") {
+        await this.selectInput(rawInput, resolve(this.root, trimmed));
+      }
+    }
+    for (const path of Array.from(this.candidates).sort((a, b) => a.localeCompare(b))) {
+      if (this.signal?.aborted === true) {
+        throw new Error("Archive creation aborted");
+      }
+      await this.resolveFile(path);
+    }
+  }
+
+  private async selectInput(rawInput: string, absCandidate: string): Promise<void> {
+    const candidateLstat = await lstat(absCandidate).catch(() => {
+      throw new Error(`Archive input not found: ${rawInput}`);
+    });
+    const candidateReal = await realpath(absCandidate).catch(() => {
+      throw new Error(`Archive input could not be resolved: ${rawInput}`);
+    });
+    if (!isInsideRoot(this.root, candidateReal)) {
+      throw new Error(`Archive input escapes project root: ${rawInput}`);
+    }
+
+    const relToRoot = toPosixPath(relative(this.root, candidateReal));
+
+    const isLink = candidateLstat.isSymbolicLink();
+    if (candidateLstat.isDirectory() || (isLink && (await stat(candidateReal)).isDirectory())) {
+      await this.selectDirectory(
+        candidateReal,
+        relToRoot,
+        isLink && isInsideRoot(candidateReal, dirname(absCandidate)),
+      );
+      return;
+    }
+    if (!candidateLstat.isFile() && !isLink) {
+      throw new Error(`Unsupported archive input type for ${rawInput}`);
+    }
+    if (relToRoot === "") {
+      throw new Error(`Archive input must be a file or directory inside project root: ${rawInput}`);
+    }
+    this.candidates.add(relToRoot);
+  }
+
+  private async selectDirectory(
+    candidateReal: string,
+    relToRoot: string,
+    linksToAncestor: boolean,
+  ): Promise<void> {
+    if (isExcludedRelativePath(relToRoot) || linksToAncestor) {
+      this.excludedCount += 1;
+      return;
+    }
+    const gitFiles = await listGitFiles(this.root, this.signal, relToRoot);
+    if (gitFiles) {
+      await this.walk(this.root, "", new Set(), gitFiles);
+    } else {
+      await this.walk(candidateReal, relToRoot, new Set());
+    }
+  }
+
+  private checkCollection(): void {
+    if (this.signal?.aborted === true) {
+      throw new Error("Archive collection aborted");
+    }
+  }
+
+  private async walk(
+    dirReal: string,
+    relPrefix: string,
+    ancestors: ReadonlySet<string>,
+    selectedEntries?: string[],
+  ): Promise<void> {
+    this.checkCollection();
+    if (ancestors.has(dirReal)) {
+      this.excludedCount += 1;
+      return;
+    }
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(dirReal);
+
+    // Each nested Git worktree has its own ignore rules and paths relative to its cwd.
+    const names =
+      selectedEntries ?? (await listGitFiles(dirReal, this.signal)) ?? (await readdir(dirReal));
+    for (const name of names) {
+      this.checkCollection();
+      const entryRel = name.replace(/\/+$/, "");
+      const rel = relPrefix !== "" ? `${relPrefix}/${entryRel}` : entryRel;
+      await this.collectEntry(join(dirReal, entryRel), rel, nextAncestors);
+    }
+  }
+
+  private async collectEntry(
+    entryAbs: string,
+    rel: string,
+    ancestors: ReadonlySet<string>,
+  ): Promise<void> {
+    if (isExcludedRelativePath(rel)) {
+      this.excludedCount += 1;
+      return;
+    }
+    const entry = await lstat(entryAbs).catch(() => undefined);
+    if (!entry) {
+      return;
+    }
+    if (entry.isDirectory()) {
+      const entryReal = await realpath(entryAbs);
+      if (!isInsideRoot(this.root, entryReal)) {
+        throw new Error(`Directory escapes project root: ${rel}`);
+      }
+      await this.walk(entryReal, rel, ancestors);
+    } else if (entry.isSymbolicLink()) {
+      await this.collectLink(entryAbs, rel, ancestors);
+    } else if (entry.isFile()) {
+      this.candidates.add(rel);
+    }
+  }
+
+  private async collectLink(
+    entryAbs: string,
+    rel: string,
+    ancestors: ReadonlySet<string>,
+  ): Promise<void> {
+    const target = await this.linkTarget(entryAbs, rel);
+    if (target === undefined) {
+      return;
+    }
+    const targetStat = await stat(target);
+    if (targetStat.isDirectory()) {
+      if (isInsideRoot(target, dirname(entryAbs)) || (await this.excludedTarget(target))) {
+        this.excludedCount += 1;
+        return;
+      }
+      await this.walk(target, rel, ancestors);
+    } else if (targetStat.isFile()) {
+      this.candidates.add(rel);
+    }
+  }
+
+  private async linkTarget(path: string, rel: string): Promise<string | undefined> {
+    const target = await realpath(path).catch(() => undefined);
+    if (target === undefined) {
+      this.excludedCount += 1;
+      return undefined;
+    }
+    if (!isInsideRoot(this.root, target)) {
+      throw new Error(`Symlink escapes project root: ${rel}`);
+    }
+    return target;
+  }
+
+  private async excludedTarget(target: string): Promise<boolean> {
+    return (
+      isExcludedRelativePath(toPosixPath(relative(this.root, target))) || this.isGitIgnored(target)
+    );
+  }
+
+  private async resolveFile(relPath: string): Promise<void> {
+    if (isExcludedRelativePath(relPath)) {
+      this.excludedCount += 1;
+      return;
+    }
+    const absPath = resolve(this.root, relPath);
+    const info = await lstat(absPath).catch(() => undefined);
+    if (!info) {
+      return;
+    }
+    if (info.isSymbolicLink()) {
+      const target = await this.linkTarget(absPath, relPath);
+      if (target === undefined) {
+        return;
+      }
+      const targetStat = await stat(target);
+      if (!targetStat.isFile()) {
+        return;
+      }
+      if (await this.excludedTarget(target)) {
+        this.excludedCount += 1;
+        return;
+      }
+      this.files.push({ relPath, absPath: target, size: targetStat.size });
+    } else if (info.isFile()) {
+      this.files.push({ relPath, absPath, size: info.size });
+    }
+  }
+}
+
+function summarizeTopDirectories(
+  files: ReadonlyArray<{ relPath: string; size: number }>,
+): ArchiveDirectorySummary[] {
   const totals = new Map<string, { rawBytes: number; fileCount: number }>();
   for (const file of files) {
     const slash = file.relPath.indexOf("/");
@@ -275,99 +473,27 @@ function summarizeTopDirectories(files: ReadonlyArray<{ relPath: string; size: n
   }
   return Array.from(totals.entries())
     .map(([path, info]) => ({ path, rawBytes: info.rawBytes, fileCount: info.fileCount }))
-    .sort((a, b) => b.rawBytes - a.rawBytes || a.path.localeCompare(b.path))
+    .sort((a, b) =>
+      a.rawBytes === b.rawBytes ? a.path.localeCompare(b.path) : b.rawBytes - a.rawBytes,
+    )
     .slice(0, 12);
 }
 
-export async function createContextArchive(options: CreateArchiveOptions): Promise<CreateArchiveResult> {
+export async function createContextArchive(
+  options: CreateArchiveOptions,
+): Promise<CreateArchiveResult> {
   const { format, maxBytes, outputPath, signal } = options;
-  if (!options.files || options.files.length === 0) {
+  if (options.files.length === 0) {
     throw new Error("At least one file or directory path is required to build a context archive.");
   }
 
-  const rootReal = await realpath(options.cwd);
-  const candidateRelPaths = new Set<string>();
-  const emptyAncestors = new Set<string>();
-  let excludedCount = 0;
-  const isGitIgnored = createGitIgnoreChecker(rootReal, signal);
-
-  for (const rawInput of options.files) {
-    if (signal?.aborted) throw new Error("Archive creation aborted");
-    const trimmed = rawInput.trim();
-    if (!trimmed) continue;
-
-    const absCandidate = resolve(rootReal, trimmed);
-    const candidateLstat = await lstat(absCandidate).catch(() => {
-      throw new Error(`Archive input not found: ${rawInput}`);
-    });
-    const candidateReal = await realpath(absCandidate).catch(() => {
-      throw new Error(`Archive input could not be resolved: ${rawInput}`);
-    });
-    if (!isInsideRoot(rootReal, candidateReal)) {
-      throw new Error(`Archive input escapes project root: ${rawInput}`);
-    }
-
-    const relToRoot = toPosixPath(relative(rootReal, candidateReal));
-    const isDir = candidateLstat.isDirectory() || (candidateLstat.isSymbolicLink() && (await stat(candidateReal)).isDirectory());
-    if (isDir) {
-      if (isExcludedRelativePath(relToRoot) || (candidateLstat.isSymbolicLink() && isInsideRoot(candidateReal, dirname(absCandidate)))) {
-        excludedCount += 1;
-        continue;
-      }
-      const gitFiles = await listGitFiles(rootReal, signal, relToRoot);
-      excludedCount += gitFiles
-        ? await walkDirectory(rootReal, rootReal, "", candidateRelPaths, emptyAncestors, isGitIgnored, signal, gitFiles)
-        : await walkDirectory(rootReal, candidateReal, relToRoot, candidateRelPaths, emptyAncestors, isGitIgnored, signal);
-    } else if (candidateLstat.isFile() || candidateLstat.isSymbolicLink()) {
-      if (!relToRoot) throw new Error(`Archive input must be a file or directory inside project root: ${rawInput}`);
-      candidateRelPaths.add(relToRoot);
-    } else {
-      throw new Error(`Unsupported archive input type for ${rawInput}`);
-    }
-  }
-
-  const resolvedFiles: Array<{ relPath: string; absPath: string; size: number }> = [];
-  for (const relPath of Array.from(candidateRelPaths).sort((a, b) => a.localeCompare(b))) {
-    if (signal?.aborted) throw new Error("Archive creation aborted");
-    if (isExcludedRelativePath(relPath)) {
-      excludedCount += 1;
-      continue;
-    }
-
-    const absPath = resolve(rootReal, relPath);
-    let linkStat;
-    try {
-      linkStat = await lstat(absPath);
-    } catch {
-      continue;
-    }
-    if (linkStat.isSymbolicLink()) {
-      let targetReal: string;
-      try {
-        targetReal = await realpath(absPath);
-      } catch {
-        excludedCount += 1;
-        continue;
-      }
-      if (!isInsideRoot(rootReal, targetReal)) {
-        throw new Error(`Symlink escapes project root: ${relPath}`);
-      }
-      const targetStat = await stat(targetReal);
-      if (!targetStat.isFile()) continue;
-      const targetRel = toPosixPath(relative(rootReal, targetReal));
-      if (isExcludedRelativePath(targetRel) || await isGitIgnored(targetReal)) {
-        excludedCount += 1;
-        continue;
-      }
-      resolvedFiles.push({ relPath, absPath: targetReal, size: targetStat.size });
-      continue;
-    }
-    if (!linkStat.isFile()) continue;
-    resolvedFiles.push({ relPath, absPath, size: linkStat.size });
-  }
-
+  const selection = new ArchiveSelection(await realpath(options.cwd), signal);
+  await selection.collect(options.files);
+  const { files: resolvedFiles, excludedCount } = selection;
   if (resolvedFiles.length === 0) {
-    throw new Error("No archivable files matched the requested paths after safety and ignore exclusions.");
+    throw new Error(
+      "No archivable files matched the requested paths after safety and ignore exclusions.",
+    );
   }
 
   await mkdir(dirname(outputPath), { recursive: true, mode: 0o700 });

@@ -10,12 +10,12 @@ Crabbox runs the packed-tarball platform smoke across `macos` (Apple Silicon) an
 
 ## Validation commands
 
-| Scope | Command | Notes |
-| --- | --- | --- |
-| Everyday local gate | `npm run verify:oracle` | Worker bundle, extension bundle check, smoke invariants, `tsc --noEmit`, unit/native tests, and `pack:check`. |
-| Single target / suite | `node scripts/platform-smoke.mjs doctor --target <macos\|ubuntu>` then `node scripts/platform-smoke.mjs run --target <target> [--suite <platform-build\|real-extension>]` | Use for platform-sensitive changes (archiver, process locks, browser binary resolution, packaging, smoke harness). |
-| Full release gate | `npm run release:check` | Runs `verify:oracle` then doctor-first `smoke:platform:all` across `macos,ubuntu` (`prepublishOnly`). |
-| Source debug only | `npm run smoke:real:source` | Loads `extensions/oracle/index.ts` via `pi -e`; not release proof. |
+| Scope                 | Command                                                                                                                                                                   | Notes                                                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Everyday local gate   | `npm run verify:oracle`                                                                                                                                                   | Oxfmt, type-aware Oxlint, worker and extension builds, smoke invariants, `tsc --noEmit`, unit/native tests and `pack:check`. |
+| Single target / suite | `node scripts/platform-smoke.mjs doctor --target <macos\|ubuntu>` then `node scripts/platform-smoke.mjs run --target <target> [--suite <platform-build\|real-extension>]` | Use for platform-sensitive changes (archiver, process locks, browser binary resolution, packaging, smoke harness).           |
+| Full release gate     | `npm run release:check`                                                                                                                                                   | Runs `verify:oracle` then doctor-first `smoke:platform:all` across `macos,ubuntu` (`prepublishOnly`).                        |
+| Source debug only     | `npm run smoke:real:source`                                                                                                                                               | Loads `extensions/oracle/index.ts` via `pi -e`; not release proof.                                                           |
 
 Set `PI_ORACLE_RELEASE_TARBALL` (and optional `PI_ORACLE_RELEASE_SHA256`) to test a retained release candidate tarball locally; hosted release qualification (`.github/workflows/npm-release.yml`) runs the packed retained-tarball `/oracle-status` loader smoke directly against both official Pi and Fitch Pi hosts.
 

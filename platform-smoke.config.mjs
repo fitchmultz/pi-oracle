@@ -1,7 +1,7 @@
 // Platform smoke configuration for pi-oracle.
 // Crabbox is used as the local cross-platform release/readiness gate.
 
-export default {
+const config = {
   packageName: "pi-oracle",
   artifactRoot: ".artifacts/platform-smoke",
   requiredTargets: ["macos", "ubuntu"],
@@ -17,6 +17,7 @@ export default {
   realSmoke: {
     defaultProvider: "openai",
     defaultModel: "gpt-6-luna",
+    /** @type {Record<string, string[]>} */
     authEnvByProvider: {
       openai: ["OPENAI_API_KEY"],
       anthropic: ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"],
@@ -39,3 +40,9 @@ export default {
     },
   },
 };
+
+/** @typedef {{ path: string, sha256: string }} ReleaseCandidate */
+/** @typedef {Partial<Omit<typeof config, "realSmoke">> & { realSmoke?: Partial<typeof config.realSmoke>, releaseCandidate?: ReleaseCandidate }} SmokeOptions */
+/** @typedef {SmokeOptions & Pick<typeof config, "artifactRoot">} TargetConfig */
+
+export default config;

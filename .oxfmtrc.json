@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "printWidth": 100,
+  "tabWidth": 2,
+  "useTabs": false,
+  "semi": true,
+  "singleQuote": false,
+  "trailingComma": "all",
+  "endOfLine": "lf",
+  "insertFinalNewline": true,
+  "sortImports": false,
+  "sortPackageJson": true,
+  "sortTailwindcss": false,
+  "jsdoc": false,
+  "ignorePatterns": ["package-lock.json", "extensions/oracle/worker.mjs"]
+}

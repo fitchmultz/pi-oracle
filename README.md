@@ -35,13 +35,13 @@ Pi gives you a job ID. Use it to ask a follow-up after the reply arrives:
 
 These commands work directly in Pi:
 
-| Command | What it does |
-| --- | --- |
-| `/oracle-auth chatgpt` or `/oracle-auth grok` | Sign in or refresh a saved login. |
-| `/oracle-status` | Check sign-in and recent jobs. Add a job ID for details or `--all` for other projects. |
-| `/oracle-read <job-id>` | Read the answer and find downloaded files. |
-| `/oracle-cancel <job-id>` | Stop an active job. |
-| `/oracle-clean <job-id>` | Remove a finished job's local files. Use `all` instead of an ID to clean up finished jobs. |
+| Command                                       | What it does                                                                               |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `/oracle-auth chatgpt` or `/oracle-auth grok` | Sign in or refresh a saved login.                                                          |
+| `/oracle-status`                              | Check sign-in and recent jobs. Add a job ID for details or `--all` for other projects.     |
+| `/oracle-read <job-id>`                       | Read the answer and find downloaded files.                                                 |
+| `/oracle-cancel <job-id>`                     | Stop an active job.                                                                        |
+| `/oracle-clean <job-id>`                      | Remove a finished job's local files. Use `all` instead of an ID to clean up finished jobs. |
 
 ## Compatibility and limits
 

@@ -5,7 +5,9 @@ import { isAbsolute, join, resolve } from "node:path";
 const CONFIG_DIR_NAME = ".pi";
 
 export function expandHomePath(value: string, home: string): string {
-  if (value === "~") return home;
+  if (value === "~") {
+    return home;
+  }
   if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) {
     return join(home, value.slice(2));
   }
@@ -15,7 +17,9 @@ export function expandHomePath(value: string, home: string): string {
 /** Matches Pi's agent directory without importing host peers into the standalone worker. */
 function getAgentDir(): string {
   const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (fromEnv) return resolve(expandHomePath(fromEnv, homedir()));
+  if (fromEnv !== undefined && fromEnv !== "") {
+    return resolve(expandHomePath(fromEnv, homedir()));
+  }
   return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
 
@@ -121,7 +125,9 @@ export const DEFAULT_ORACLE_CONFIG: OracleConfig = {
 
 export function normalizeProvider(value: unknown, fallback?: OracleProvider): OracleProvider {
   if (value === undefined) {
-    if (fallback) return fallback;
+    if (fallback !== undefined) {
+      return fallback;
+    }
     throw new Error("Provider is required. Use chatgpt or grok.");
   }
   if (typeof value !== "string") {
@@ -129,7 +135,7 @@ export function normalizeProvider(value: unknown, fallback?: OracleProvider): Or
   }
   const normalized = value.trim().toLowerCase();
   const matched = ORACLE_PROVIDERS.find((provider) => provider === normalized);
-  if (!matched) {
+  if (matched === undefined) {
     throw new Error(`Unknown provider "${value}". Use chatgpt or grok.`);
   }
   return matched;
@@ -137,14 +143,16 @@ export function normalizeProvider(value: unknown, fallback?: OracleProvider): Or
 
 export function normalizeChatGptTier(value: unknown, fallback?: ChatGptTier): ChatGptTier {
   if (value === undefined) {
-    if (fallback) return fallback;
+    if (fallback !== undefined) {
+      return fallback;
+    }
     throw new Error(`ChatGPT tier is required. Use one of: ${CHATGPT_TIERS.join(", ")}.`);
   }
   if (typeof value !== "string") {
     throw new Error(`ChatGPT tier must be a string (${CHATGPT_TIERS.join(", ")}).`);
   }
   const matched = CHATGPT_TIERS.find((tier) => tier === value);
-  if (!matched) {
+  if (matched === undefined) {
     throw new Error(`Unknown ChatGPT tier "${value}". Use one of: ${CHATGPT_TIERS.join(", ")}.`);
   }
   return matched;
@@ -152,7 +160,9 @@ export function normalizeChatGptTier(value: unknown, fallback?: ChatGptTier): Ch
 
 export function normalizeGrokMode(value: unknown, fallback?: GrokMode): GrokMode {
   if (value === undefined) {
-    if (fallback) return fallback;
+    if (fallback !== undefined) {
+      return fallback;
+    }
     throw new Error(`Grok mode is required. Use one of: ${GROK_MODES.join(", ")}.`);
   }
   if (typeof value !== "string") {
@@ -160,7 +170,7 @@ export function normalizeGrokMode(value: unknown, fallback?: GrokMode): GrokMode
   }
   const normalized = value.trim().toLowerCase();
   const matched = GROK_MODES.find((mode) => mode === normalized);
-  if (!matched) {
+  if (matched === undefined) {
     throw new Error(`Unknown Grok mode "${value}". Use one of: ${GROK_MODES.join(", ")}.`);
   }
   return matched;
@@ -172,7 +182,9 @@ export function getProviderSpec(provider: OracleProvider): ProviderSpec {
 
 export function getOracleDataDir(agentDir?: string): string {
   const override = process.env.PI_ORACLE_DATA_DIR?.trim();
-  if (override) return resolve(override);
+  if (override !== undefined && override !== "") {
+    return resolve(override);
+  }
   return join(agentDir ?? getAgentDir(), "oracle");
 }
 
@@ -190,22 +202,26 @@ export function getOracleStateMetaPath(provider: OracleProvider, agentDir?: stri
 
 export function getOracleJobsDir(agentDir?: string): string {
   const override = process.env.PI_ORACLE_JOBS_DIR?.trim();
-  if (override) return resolve(override);
+  if (override !== undefined && override !== "") {
+    return resolve(override);
+  }
   return join(getOracleDataDir(agentDir), "jobs");
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function readJsonObject(filePath: string): Record<string, unknown> | undefined {
-  if (!existsSync(filePath)) return undefined;
+  if (!existsSync(filePath)) {
+    return undefined;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(filePath, "utf8"));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid JSON in Oracle config ${filePath}: ${message}`);
+    throw new Error(`Invalid JSON in Oracle config ${filePath}: ${message}`, { cause: error });
   }
   if (!isRecord(parsed)) {
     throw new Error(`Oracle config ${filePath} must contain a JSON object.`);
@@ -227,110 +243,137 @@ function nonNegativeInt(value: unknown, field: string): number {
   return value;
 }
 
-function applySafeOverrides(target: OracleConfig, raw: Record<string, unknown>, source: string): void {
-  if (raw.defaults !== undefined) {
-    if (!isRecord(raw.defaults)) throw new Error(`${source}: defaults must be an object.`);
-    if (raw.defaults.provider !== undefined) {
-      target.defaults.provider = normalizeProvider(raw.defaults.provider);
-    }
-    const rawTier = raw.defaults.chatgptTier;
-    if (rawTier !== undefined) {
-      target.defaults.chatgptTier = normalizeChatGptTier(rawTier);
-    }
-    if (raw.defaults.grokMode !== undefined) {
-      target.defaults.grokMode = normalizeGrokMode(raw.defaults.grokMode);
-    }
+function section(
+  raw: Record<string, unknown>,
+  name: keyof OracleConfig,
+  source: string,
+): Record<string, unknown> {
+  const value = raw[name];
+  if (value === undefined) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    throw new Error(`${source}: ${name} must be an object.`);
+  }
+  return value;
+}
+
+function applySafeOverrides(
+  config: OracleConfig,
+  raw: Record<string, unknown>,
+  source: string,
+): void {
+  const { defaults, worker, artifacts, cleanup } = config;
+  const model = section(raw, "defaults", source);
+  defaults.provider = normalizeProvider(model.provider, defaults.provider);
+  defaults.chatgptTier = normalizeChatGptTier(model.chatgptTier, defaults.chatgptTier);
+  defaults.grokMode = normalizeGrokMode(model.grokMode, defaults.grokMode);
+
+  const timing = section(raw, "worker", source);
+  if (timing.pollMs !== undefined) {
+    worker.pollMs = positiveInt(timing.pollMs, `${source}: worker.pollMs`);
+  }
+  if (timing.completionTimeoutMs !== undefined) {
+    worker.completionTimeoutMs = positiveInt(
+      timing.completionTimeoutMs,
+      `${source}: worker.completionTimeoutMs`,
+    );
   }
 
-  if (raw.worker !== undefined) {
-    if (!isRecord(raw.worker)) throw new Error(`${source}: worker must be an object.`);
-    if (raw.worker.pollMs !== undefined) {
-      target.worker.pollMs = positiveInt(raw.worker.pollMs, `${source}: worker.pollMs`);
+  const { capture } = section(raw, "artifacts", source);
+  if (capture !== undefined) {
+    if (typeof capture !== "boolean") {
+      throw new Error(`${source}: artifacts.capture must be a boolean.`);
     }
-    if (raw.worker.completionTimeoutMs !== undefined) {
-      target.worker.completionTimeoutMs = positiveInt(
-        raw.worker.completionTimeoutMs,
-        `${source}: worker.completionTimeoutMs`,
-      );
-    }
+    artifacts.capture = capture;
   }
 
-  if (raw.artifacts !== undefined) {
-    if (!isRecord(raw.artifacts)) throw new Error(`${source}: artifacts must be an object.`);
-    if (raw.artifacts.capture !== undefined) {
-      if (typeof raw.artifacts.capture !== "boolean") {
-        throw new Error(`${source}: artifacts.capture must be a boolean.`);
-      }
-      target.artifacts.capture = raw.artifacts.capture;
-    }
+  const retention = section(raw, "cleanup", source);
+  if (retention.completeJobRetentionMs !== undefined) {
+    cleanup.completeJobRetentionMs = nonNegativeInt(
+      retention.completeJobRetentionMs,
+      `${source}: cleanup.completeJobRetentionMs`,
+    );
   }
-
-  if (raw.cleanup !== undefined) {
-    if (!isRecord(raw.cleanup)) throw new Error(`${source}: cleanup must be an object.`);
-    if (raw.cleanup.completeJobRetentionMs !== undefined) {
-      target.cleanup.completeJobRetentionMs = nonNegativeInt(
-        raw.cleanup.completeJobRetentionMs,
-        `${source}: cleanup.completeJobRetentionMs`,
-      );
-    }
-    if (raw.cleanup.failedJobRetentionMs !== undefined) {
-      target.cleanup.failedJobRetentionMs = nonNegativeInt(
-        raw.cleanup.failedJobRetentionMs,
-        `${source}: cleanup.failedJobRetentionMs`,
-      );
-    }
+  if (retention.failedJobRetentionMs !== undefined) {
+    cleanup.failedJobRetentionMs = nonNegativeInt(
+      retention.failedJobRetentionMs,
+      `${source}: cleanup.failedJobRetentionMs`,
+    );
   }
 }
 
-function applyPrivilegedOverrides(target: OracleConfig, raw: Record<string, unknown>, source: string): void {
-  if (raw.browser !== undefined) {
-    if (!isRecord(raw.browser)) throw new Error(`${source}: browser must be an object.`);
-    if (raw.browser.runMode !== undefined) {
-      if (raw.browser.runMode !== "headless" && raw.browser.runMode !== "headed") {
-        throw new Error(`${source}: browser.runMode must be "headless" or "headed".`);
-      }
-      target.browser.runMode = raw.browser.runMode;
-    }
-    if (raw.browser.maxConcurrentJobs !== undefined) {
-      target.browser.maxConcurrentJobs = positiveInt(
-        raw.browser.maxConcurrentJobs,
-        `${source}: browser.maxConcurrentJobs`,
-      );
-    }
-    if (raw.browser.idleTimeout !== undefined) {
-      if (typeof raw.browser.idleTimeout !== "string" || !raw.browser.idleTimeout.trim()) {
-        throw new Error(`${source}: browser.idleTimeout must be a non-empty string (e.g. "2m" or "0").`);
-      }
-      target.browser.idleTimeout = raw.browser.idleTimeout.trim();
-    }
-    if (raw.browser.executablePath !== undefined) {
-      if (typeof raw.browser.executablePath !== "string" || !isAbsolute(raw.browser.executablePath.trim())) {
-        throw new Error(`${source}: browser.executablePath must be an absolute path.`);
-      }
-      target.browser.executablePath = raw.browser.executablePath.trim();
-    }
-    if (raw.browser.userAgent !== undefined) {
-      if (typeof raw.browser.userAgent !== "string" || !raw.browser.userAgent.trim()) {
-        throw new Error(`${source}: browser.userAgent must be a non-empty string.`);
-      }
-      target.browser.userAgent = raw.browser.userAgent.trim();
-    }
-    if (raw.browser.args !== undefined) {
-      if (!Array.isArray(raw.browser.args) || raw.browser.args.some((item) => typeof item !== "string")) {
-        throw new Error(`${source}: browser.args must be an array of strings.`);
-      }
-      target.browser.args = [...raw.browser.args];
-    }
+function browserString(value: unknown, message: string): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error(message);
   }
+  return value.trim();
+}
 
-  if (raw.auth !== undefined) {
-    if (!isRecord(raw.auth)) throw new Error(`${source}: auth must be an object.`);
-    if (raw.auth.pollMs !== undefined) {
-      target.auth.pollMs = positiveInt(raw.auth.pollMs, `${source}: auth.pollMs`);
+function browserArgs(value: unknown, source: string): string[] {
+  if (!Array.isArray(value) || !value.every((item: unknown) => typeof item === "string")) {
+    throw new Error(`${source}: browser.args must be an array of strings.`);
+  }
+  return value;
+}
+
+function applyBrowserOverrides(
+  config: OracleConfig,
+  raw: Record<string, unknown>,
+  source: string,
+): void {
+  const { browser } = config;
+  const settings = section(raw, "browser", source);
+  if (settings.runMode !== undefined) {
+    if (settings.runMode !== "headless" && settings.runMode !== "headed") {
+      throw new Error(`${source}: browser.runMode must be "headless" or "headed".`);
     }
-    if (raw.auth.timeoutMs !== undefined) {
-      target.auth.timeoutMs = positiveInt(raw.auth.timeoutMs, `${source}: auth.timeoutMs`);
+    browser.runMode = settings.runMode;
+  }
+  if (settings.maxConcurrentJobs !== undefined) {
+    browser.maxConcurrentJobs = positiveInt(
+      settings.maxConcurrentJobs,
+      `${source}: browser.maxConcurrentJobs`,
+    );
+  }
+  if (settings.idleTimeout !== undefined) {
+    browser.idleTimeout = browserString(
+      settings.idleTimeout,
+      `${source}: browser.idleTimeout must be a non-empty string (e.g. "2m" or "0").`,
+    );
+  }
+  if (settings.executablePath !== undefined) {
+    const message = `${source}: browser.executablePath must be an absolute path.`;
+    const path = browserString(settings.executablePath, message);
+    if (!isAbsolute(path)) {
+      throw new Error(message);
     }
+    browser.executablePath = path;
+  }
+  if (settings.userAgent !== undefined) {
+    browser.userAgent = browserString(
+      settings.userAgent,
+      `${source}: browser.userAgent must be a non-empty string.`,
+    );
+  }
+  if (settings.args !== undefined) {
+    browser.args = browserArgs(settings.args, source);
+  }
+}
+
+function applyPrivilegedOverrides(
+  config: OracleConfig,
+  raw: Record<string, unknown>,
+  source: string,
+): void {
+  applyBrowserOverrides(config, raw, source);
+  const { auth } = config;
+  const settings = section(raw, "auth", source);
+  if (settings.pollMs !== undefined) {
+    auth.pollMs = positiveInt(settings.pollMs, `${source}: auth.pollMs`);
+  }
+  if (settings.timeoutMs !== undefined) {
+    auth.timeoutMs = positiveInt(settings.timeoutMs, `${source}: auth.timeoutMs`);
   }
 }
 
@@ -360,7 +403,9 @@ export function loadOracleConfig(cwd: string, options: LoadOracleConfigOptions =
   if (options.projectTrusted === true) {
     const projectPath = join(cwd, CONFIG_DIR_NAME, "oracle.json");
     const projectConfig = readJsonObject(projectPath);
-    if (projectConfig) applySafeOverrides(config, projectConfig, projectPath);
+    if (projectConfig) {
+      applySafeOverrides(config, projectConfig, projectPath);
+    }
   }
 
   return config;

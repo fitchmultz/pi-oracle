@@ -3,9 +3,40 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import * as v from "valibot";
 import { isTransientNavigationError } from "../auth.ts";
 import { runAgentBrowser, type BrowserSession } from "../browser.ts";
 import type { DownloadedArtifact } from "./types.ts";
+
+export const parsePage = v.parser(
+  v.object({
+    url: v.string(),
+    bodyText: v.string(),
+    hasComposer: v.boolean(),
+    hasModelButton: v.boolean(),
+  }),
+);
+export const parseSelector = v.parser(v.object({ selector: v.string() }));
+export const parseInjection = v.parser(
+  v.object({ ok: v.boolean(), reason: v.optional(v.string()) }),
+);
+export const parseAlertCount = v.parser(v.object({ alertCount: v.number() }));
+export const parseUpload = v.parser(
+  v.object({
+    attached: v.boolean(),
+    uploading: v.boolean(),
+    formText: v.string(),
+    newAlerts: v.array(v.string()),
+  }),
+);
+export const turnFields = {
+  url: v.string(),
+  isGenerating: v.boolean(),
+  latestText: v.string(),
+  latestArtifactCount: v.number(),
+  errorBanner: v.exactOptional(v.string()),
+};
+export const artifactFields = { index: v.number(), rawName: v.string() };
 
 /** Matches agent-browser's documented AGENT_BROWSER_DEFAULT_TIMEOUT (25s). */
 export const DEFAULT_UI_WAIT_MS = 25_000;
@@ -32,6 +63,10 @@ export async function waitForPageFn(
   });
 }
 
+function waitAborted({ signal }: WaitUntilOptions): boolean {
+  return signal?.aborted === true;
+}
+
 /**
  * Multi-phase wait for conditions that must survive cross-origin/route navigation,
  * stream progress updates, or fail fast on explicit provider error banners.
@@ -44,15 +79,17 @@ export async function waitUntil<T>(
   const deadline = Date.now() + options.timeoutMs;
 
   while (Date.now() < deadline) {
-    if (options.signal?.aborted) {
+    if (waitAborted(options)) {
       throw new Error(`Aborted while waiting for ${options.description}`);
     }
     try {
       const value = await check();
-      if (value !== undefined) return value;
+      if (value !== undefined) {
+        return value;
+      }
     } catch (error) {
-      if (options.signal?.aborted) {
-        throw new Error(`Aborted while waiting for ${options.description}`);
+      if (waitAborted(options)) {
+        throw new Error(`Aborted while waiting for ${options.description}`, { cause: error });
       }
       if (!isTransientNavigationError(error)) {
         throw error;
@@ -61,7 +98,9 @@ export async function waitUntil<T>(
     await sleep(options.pollMs, undefined, { signal: options.signal });
   }
 
-  throw new Error(`Timed out waiting for ${options.description} after ${Math.round(options.timeoutMs / 1000)}s`);
+  throw new Error(
+    `Timed out waiting for ${options.description} after ${Math.round(options.timeoutMs / 1000)}s`,
+  );
 }
 
 export function isSendAccepted(args: {
@@ -71,8 +110,12 @@ export function isSendAccepted(args: {
   isGenerating: boolean;
   hasNewTurn: boolean;
 }): boolean {
-  if (args.isGenerating || args.hasNewTurn) return true;
-  if (args.isFollowUp) return false;
+  if (args.isGenerating || args.hasNewTurn) {
+    return true;
+  }
+  if (args.isFollowUp) {
+    return false;
+  }
   return args.currentUrl !== args.preSendUrl && /\/c\//.test(args.currentUrl);
 }
 
@@ -82,11 +125,11 @@ export function isTurnComplete(args: {
   copyReady: boolean;
   latestText: string;
   latestArtifactCount: number;
-  errorBanner?: string;
+  errorBanner?: string | undefined;
 }): boolean {
   return (
     !args.isGenerating &&
-    !args.errorBanner &&
+    (args.errorBanner ?? "") === "" &&
     args.hasNewTurn &&
     args.copyReady &&
     (args.latestText.length > 0 || args.latestArtifactCount > 0)
@@ -105,7 +148,8 @@ export const READ_TURN_MARKDOWN_JS = String.raw`(container, selector) => {
 }`;
 
 /** Single source of truth for Grok's stop-button matcher (used by both grok.ts page eval and unit tests). */
-export const GROK_STOP_LABEL_PATTERN = "^stop$|\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b";
+export const GROK_STOP_LABEL_PATTERN =
+  "^stop$|\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b";
 const GROK_STOP_LABEL_RE = new RegExp(GROK_STOP_LABEL_PATTERN, "i");
 
 export function isGrokStopLabel(label: string): boolean {
@@ -123,22 +167,30 @@ const UPLOAD_ERROR_RE =
 
 export function classifyPageReadiness(info: {
   authenticated: boolean;
-  authReason?: string;
+  authReason?: string | undefined;
   url?: string;
   bodyText: string;
   hasComposer: boolean;
   hasModelButton: boolean;
 }): PageReadinessState {
   // Authenticated pages with rendered composer + model controls are live app views, never interstitials.
-  if (info.authenticated && info.hasComposer && info.hasModelButton) return "ready";
-  if (CHALLENGE_RE.test(info.bodyText)) return "challenge";
+  if (info.authenticated && info.hasComposer && info.hasModelButton) {
+    return "ready";
+  }
+  if (CHALLENGE_RE.test(info.bodyText)) {
+    return "challenge";
+  }
   if (
     info.authReason === "login_required" ||
-    (info.authReason === "redirected" && typeof info.url === "string" && /^https?:\/\//i.test(info.url.trim()))
+    (info.authReason === "redirected" &&
+      typeof info.url === "string" &&
+      /^https?:\/\//i.test(info.url.trim()))
   ) {
     return "login_required";
   }
-  if (OUTAGE_RE.test(info.bodyText)) return "outage";
+  if (OUTAGE_RE.test(info.bodyText)) {
+    return "outage";
+  }
   return "loading";
 }
 
@@ -148,11 +200,15 @@ export function detectUploadErrorText(info: {
 }): string | undefined {
   for (const alert of info.newAlerts) {
     const trimmed = alert.trim();
-    if (trimmed && UPLOAD_ERROR_RE.test(trimmed)) return trimmed;
+    if (UPLOAD_ERROR_RE.test(trimmed)) {
+      return trimmed;
+    }
   }
   for (const line of info.formText.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (trimmed && UPLOAD_ERROR_RE.test(trimmed)) return trimmed;
+    if (UPLOAD_ERROR_RE.test(trimmed)) {
+      return trimmed;
+    }
   }
   return undefined;
 }
@@ -169,33 +225,47 @@ export async function sha256File(filePath: string): Promise<{ bytes: number; sha
   return { bytes: info.size, sha256: hash.digest("hex") };
 }
 
-export function sanitizeArtifactName(rawName: string, index: number, usedNames: Set<string>): string {
-  const segments = rawName.trim().split(/[\\/]+/).filter(Boolean);
+export function sanitizeArtifactName(
+  rawName: string,
+  index: number,
+  usedNames: Set<string>,
+): string {
+  const segments = rawName
+    .trim()
+    .split(/[\\/]+/)
+    .filter(Boolean);
   const lastSegment = segments[segments.length - 1] ?? "";
   const base = basename(lastSegment)
     .replace(/[^A-Za-z0-9._ -]/g, "_")
     .replace(/^\.+/, "")
     .trim();
-  const initial = base || `artifact-${index + 1}.bin`;
+  const initial = base !== "" ? base : `artifact-${index + 1}.bin`;
   if (!usedNames.has(initial)) {
     usedNames.add(initial);
     return initial;
   }
   const ext = extname(initial);
-  const stem = ext ? initial.slice(0, -ext.length) : initial;
+  const stem = ext !== "" ? initial.slice(0, -ext.length) : initial;
   let suffix = 2;
-  while (usedNames.has(`${stem}-${suffix}${ext}`)) suffix += 1;
+  while (usedNames.has(`${stem}-${suffix}${ext}`)) {
+    suffix += 1;
+  }
   const unique = `${stem}-${suffix}${ext}`;
   usedNames.add(unique);
   return unique;
 }
 
-export function extractChatGptConversation(rawUrl: string): { chatUrl: string; conversationId?: string } {
+export function extractChatGptConversation(rawUrl: string): {
+  chatUrl: string;
+  conversationId?: string;
+} {
   try {
     const parsed = new URL(rawUrl);
     const match = parsed.pathname.match(/\/c\/([A-Za-z0-9_-]+)/);
-    if (!match) return { chatUrl: parsed.href };
-    const conversationId = match[1]!;
+    const conversationId = match?.[1];
+    if (conversationId === undefined) {
+      return { chatUrl: parsed.href };
+    }
     return {
       chatUrl: `${parsed.origin}/c/${conversationId}`,
       conversationId,
@@ -212,7 +282,7 @@ export function canonicalizeGrokUrl(rawUrl: string): { chatUrl: string; conversa
     const match = parsed.pathname.match(/\/(c|chat)\/([A-Za-z0-9_-]+)/i);
     const prefix = match?.[1]?.toLowerCase();
     const conversationId = match?.[2];
-    if (prefix && conversationId) {
+    if (prefix !== undefined && conversationId !== undefined) {
       return {
         chatUrl: `${parsed.origin}/${prefix}/${conversationId}`,
         conversationId,
@@ -232,7 +302,9 @@ export async function captureArtifactsOrWarn(
   try {
     return await runCapture();
   } catch (error) {
-    if (signal.aborted) throw error;
+    if (signal.aborted) {
+      throw error;
+    }
     const message = error instanceof Error ? error.message : String(error);
     const warning = `Artifact capture failed (response preserved): ${message}`;
     await log(warning);

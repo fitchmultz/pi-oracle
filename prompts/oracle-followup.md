@@ -2,9 +2,11 @@
 description: Continue an earlier oracle job in the same provider thread
 argument-hint: <job-id> <request>
 ---
+
 You are preparing an `/oracle-followup` job in the prior job's provider thread.
 
 Workflow:
+
 1. Parse `<job-id> <follow-up request>`. If either is missing, stop and reply:
    `Usage: /oracle-followup <job-id> <request>. Find the job ID in the earlier oracle response or via /oracle-status.`
 2. Call `oracle_preflight` with `followUpJobId: "<job-id>"`; if `ready: false`, stop and report the blocker and next step.

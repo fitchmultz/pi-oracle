@@ -3,23 +3,30 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BrowserSession, ensureChromeInstalled, resolveAuthProfileDir } from "./browser.ts";
+import { BrowserSession, ensureChromeInstalled } from "./browser.ts";
+import { resolveAuthProfileDir, trimmedString } from "./browser-config.ts";
 import {
   getOracleDataDir,
   getOracleStateDir,
   getOracleStateMetaPath,
   getOracleStatePath,
   getProviderSpec,
+  isRecord,
   type OracleConfig,
   type OracleProvider,
+  type ProviderSpec,
 } from "./config.ts";
-import { acquireExclusiveProcessLock, releaseExclusiveProcessLock, writeJsonAtomic } from "./jobs.ts";
+import {
+  acquireExclusiveProcessLock,
+  releaseExclusiveProcessLock,
+  writeJsonAtomic,
+} from "./jobs.ts";
 
 export interface ProviderAuthMeta {
   provider: OracleProvider;
   authenticatedAt: string;
-  userAgent?: string;
-  accountHint?: string;
+  userAgent?: string | undefined;
+  accountHint?: string | undefined;
 }
 
 export interface ProviderAuthProbe {
@@ -29,12 +36,20 @@ export interface ProviderAuthProbe {
   reason?: string;
 }
 
-export interface AuthenticateResult {
-  provider: OracleProvider;
+export function authProbeFields(value: unknown): ProviderAuthProbe {
+  if (!isRecord(value)) {
+    return { authenticated: false };
+  }
+  return {
+    authenticated: value.authenticated === true,
+    ...(typeof value.userAgent === "string" ? { userAgent: value.userAgent } : {}),
+    ...(typeof value.accountHint === "string" ? { accountHint: value.accountHint } : {}),
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+  };
+}
+
+export interface AuthenticateResult extends ProviderAuthMeta {
   statePath: string;
-  authenticatedAt: string;
-  userAgent?: string;
-  accountHint?: string;
 }
 
 export interface AuthenticateOptions {
@@ -53,7 +68,9 @@ export function isTransientNavigationError(error: unknown): boolean {
 
 export function hasProviderAuthState(provider: OracleProvider, agentDir?: string): boolean {
   const statePath = getOracleStatePath(provider, agentDir);
-  if (!existsSync(statePath)) return false;
+  if (!existsSync(statePath)) {
+    return false;
+  }
   try {
     return statSync(statePath).size > 2;
   } catch {
@@ -61,18 +78,28 @@ export function hasProviderAuthState(provider: OracleProvider, agentDir?: string
   }
 }
 
-export function readProviderAuthMeta(provider: OracleProvider, agentDir?: string): ProviderAuthMeta | undefined {
+export function readProviderAuthMeta(
+  provider: OracleProvider,
+  agentDir?: string,
+): ProviderAuthMeta | undefined {
   const metaPath = getOracleStateMetaPath(provider, agentDir);
-  if (!existsSync(metaPath)) return undefined;
+  if (!existsSync(metaPath)) {
+    return undefined;
+  }
   try {
-    const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<ProviderAuthMeta>;
-    if (parsed.provider !== provider || typeof parsed.authenticatedAt !== "string") return undefined;
+    const parsed: unknown = JSON.parse(readFileSync(metaPath, "utf8"));
+    if (
+      !isRecord(parsed) ||
+      parsed.provider !== provider ||
+      typeof parsed.authenticatedAt !== "string"
+    ) {
+      return undefined;
+    }
     return {
       provider,
       authenticatedAt: parsed.authenticatedAt,
-      userAgent: typeof parsed.userAgent === "string" && parsed.userAgent.trim() ? parsed.userAgent.trim() : undefined,
-      accountHint:
-        typeof parsed.accountHint === "string" && parsed.accountHint.trim() ? parsed.accountHint.trim() : undefined,
+      userAgent: trimmedString(parsed.userAgent),
+      accountHint: trimmedString(parsed.accountHint),
     };
   } catch {
     return undefined;
@@ -91,9 +118,9 @@ export async function probeProviderAuthInPage(
   session: BrowserSession,
   provider: OracleProvider,
   signal?: AbortSignal,
-): Promise<ProviderAuthProbe> {
+): Promise<unknown> {
   if (provider === "chatgpt") {
-    return session.evalJson<ProviderAuthProbe>(
+    return session.evalJson(
       `(async () => {
         const onOrigin = location.protocol === "https:" && location.hostname === "chatgpt.com";
         if (!onOrigin) return JSON.stringify({ authenticated: false, reason: "redirected" });
@@ -121,7 +148,7 @@ export async function probeProviderAuthInPage(
     );
   }
 
-  return session.evalJson<ProviderAuthProbe>(
+  return session.evalJson(
     `(() => {
       if (location.protocol !== "https:" || location.hostname !== "grok.com") {
         return JSON.stringify({ authenticated: false, reason: "redirected" });
@@ -145,6 +172,53 @@ export async function probeProviderAuthInPage(
   );
 }
 
+function handleProbeError(error: unknown, label: string, signal?: AbortSignal): void {
+  if (signal?.aborted === true) {
+    throw new Error(`${label} authentication cancelled.`, { cause: error });
+  }
+  if (isTransientNavigationError(error)) {
+    return;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/browser closed|no page|session.*not found|disconnected/i.test(message)) {
+    throw new Error(`The ${label} sign-in window was closed before authentication completed.`);
+  }
+}
+
+async function waitForProviderAuth(
+  session: BrowserSession,
+  spec: ProviderSpec,
+  auth: OracleConfig["auth"],
+  options: AuthenticateOptions,
+): Promise<ProviderAuthProbe> {
+  const { signal } = options;
+  const deadline = Date.now() + auth.timeoutMs;
+  let prompt = options.onStatus;
+  while (Date.now() < deadline) {
+    if (signal?.aborted === true) {
+      throw new Error(`${spec.label} authentication cancelled.`);
+    }
+    try {
+      const raw = await probeProviderAuthInPage(session, spec.provider, signal);
+      const probe = authProbeFields(raw);
+      if (probe.authenticated) {
+        return probe;
+      }
+      if (prompt && raw !== undefined && raw !== null) {
+        const notify = prompt;
+        prompt = undefined;
+        notify(`Waiting for ${spec.label} sign-in in the open browser window...`);
+      }
+    } catch (error) {
+      handleProbeError(error, spec.label, signal);
+    }
+    await sleep(auth.pollMs, undefined, { signal });
+  }
+  throw new Error(
+    `Timed out waiting for ${spec.label} sign-in after ${Math.round(auth.timeoutMs / 1000)}s. Rerun /oracle-auth ${spec.provider}.`,
+  );
+}
+
 export async function authenticateProvider(
   provider: OracleProvider,
   config: OracleConfig,
@@ -159,20 +233,23 @@ export async function authenticateProvider(
 
   const lock = await acquireExclusiveProcessLock(lockPath);
   if (!lock) {
-    throw new Error(`Another ${spec.label} authentication session is already in progress. Complete or close it first.`);
+    throw new Error(
+      `Another ${spec.label} authentication session is already in progress. Complete or close it first.`,
+    );
   }
 
   let session: BrowserSession | undefined;
   try {
     await ensureChromeInstalled({ signal });
     const effectiveProfileDir = resolveAuthProfileDir(profileDir);
-    if (effectiveProfileDir) {
+    const hasProfile = effectiveProfileDir !== undefined && effectiveProfileDir !== "";
+    if (hasProfile) {
       await mkdir(effectiveProfileDir, { recursive: true, mode: 0o700 });
     }
     await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
 
     session = new BrowserSession(`oracle-auth-${provider}-${randomUUID().slice(0, 8)}`, {
-      ...(effectiveProfileDir ? { profileDir: effectiveProfileDir } : {}),
+      ...(hasProfile ? { profileDir: effectiveProfileDir } : {}),
       headed: true,
       executablePath: config.browser.executablePath,
       userAgent: config.browser.userAgent,
@@ -183,41 +260,7 @@ export async function authenticateProvider(
     onStatus?.(`Opening ${spec.label} in an isolated browser window...`);
     await session.open(spec.url, { signal });
 
-    const deadline = Date.now() + config.auth.timeoutMs;
-    let promptedUser = false;
-    let verifiedProbe: ProviderAuthProbe | undefined;
-
-    while (Date.now() < deadline) {
-      if (signal?.aborted) throw new Error(`${spec.label} authentication cancelled.`);
-
-      try {
-        const probe = await probeProviderAuthInPage(session, provider, signal);
-        if (probe.authenticated) {
-          verifiedProbe = probe;
-          break;
-        }
-        if (!promptedUser) {
-          promptedUser = true;
-          onStatus?.(`Waiting for ${spec.label} sign-in in the open browser window...`);
-        }
-      } catch (error) {
-        if (signal?.aborted) throw new Error(`${spec.label} authentication cancelled.`);
-        if (!isTransientNavigationError(error)) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (/browser closed|no page|session.*not found|disconnected/i.test(message)) {
-            throw new Error(`The ${spec.label} sign-in window was closed before authentication completed.`);
-          }
-        }
-      }
-
-      await sleep(config.auth.pollMs, undefined, { signal });
-    }
-
-    if (!verifiedProbe) {
-      throw new Error(
-        `Timed out waiting for ${spec.label} sign-in after ${Math.round(config.auth.timeoutMs / 1000)}s. Rerun /oracle-auth ${provider}.`,
-      );
-    }
+    const verifiedProbe = await waitForProviderAuth(session, spec, config.auth, options);
 
     // Persist auth state outside the retry loop so filesystem/save errors fail immediately.
     const tempState = `${statePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -240,16 +283,12 @@ export async function authenticateProvider(
     };
     await writeJsonAtomic(metaPath, meta);
 
-    return {
-      provider,
-      statePath,
-      authenticatedAt,
-      userAgent,
-      accountHint: verifiedProbe.accountHint,
-    };
+    return { ...meta, statePath };
   } finally {
     try {
-      if (session) await session.close().catch(() => undefined);
+      if (session) {
+        await session.close().catch(() => undefined);
+      }
     } finally {
       await releaseExclusiveProcessLock(lockPath, lock.nonce);
     }
