@@ -32,7 +32,7 @@ export async function withDeadline<T>(
   }
 }
 
-type QueryOptions = { timeout: number; signal?: AbortSignal };
+type QueryOptions = { timeout?: number; maxBuffer?: number; signal?: AbortSignal };
 type StartTokenQuery = (
   file: string,
   args: string[],

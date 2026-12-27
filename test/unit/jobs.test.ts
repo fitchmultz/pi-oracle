@@ -728,10 +728,8 @@ await test("a live POSIX lock stays exclusive when its identity is unavailable",
   const acquired = await acquireExclusiveProcessLock(lockPath);
   assert.ok(acquired);
   assert.equal(acquired.startToken, "ps-utc:Thu Dec 10 20:00:00 2026");
-  assert.partialDeepStrictEqual(query.mock.calls[0]?.arguments[2], {
-    timeout: 3_000,
-    maxBuffer: 4096,
-  });
+  assert.equal(query.mock.calls[0]?.arguments[2]?.timeout, undefined);
+  assert.equal(query.mock.calls[0]?.arguments[2]?.maxBuffer, undefined);
   available = false;
   assert.deepEqual(await getProcessIdentity(process.pid), { status: "unavailable" });
   assert.equal(await isTrackedProcessAlive(process.pid, acquired.startToken), false);
