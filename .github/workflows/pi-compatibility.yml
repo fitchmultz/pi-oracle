@@ -34,6 +34,92 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-ref }}
+          persist-credentials: false
+      - name: Lint GitHub Actions workflows with checksum-verified actionlint and ShellCheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64|amd64)
+              shellcheck_arch=x86_64
+              shellcheck_sha=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+              actionlint_arch=amd64
+              actionlint_sha=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+              ;;
+            aarch64|arm64)
+              shellcheck_arch=aarch64
+              shellcheck_sha=ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491
+              actionlint_arch=arm64
+              actionlint_sha=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+              ;;
+            *)
+              printf 'Unsupported Linux architecture: %s\n' "$(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+
+          tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/workflow-lint.XXXXXXXX")"
+          cleanup() { rm -rf -- "$tmp"; }
+          trap cleanup EXIT
+          trap 'trap - EXIT; cleanup; exit 130' INT
+          trap 'trap - EXIT; cleanup; exit 143' TERM
+
+          curl -fsSL --retry 3 -o "$tmp/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.${shellcheck_arch}.tar.xz"
+          curl -fsSL --retry 3 -o "$tmp/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${actionlint_arch}.tar.gz"
+          printf '%s  %s\n' \
+            "$shellcheck_sha" "$tmp/shellcheck.tar.xz" \
+            "$actionlint_sha" "$tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xf "$tmp/shellcheck.tar.xz" -C "$tmp" shellcheck-v0.12.0/shellcheck
+          tar -xf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
+
+          shellcheck_bin="$tmp/shellcheck-v0.12.0/shellcheck"
+          actionlint_bin="$tmp/actionlint"
+          "$shellcheck_bin" --version >/dev/null
+          "$actionlint_bin" -version >/dev/null
+
+          shopt -s nullglob
+          strict_workflows=()
+          npm_version_workflow=""
+          for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+            if [[ "$wf" == ".github/workflows/npm-version.yml" ]]; then
+              npm_version_workflow="$wf"
+            else
+              strict_workflows+=("$wf")
+            fi
+          done
+          if [[ "${#strict_workflows[@]}" -eq 0 ]]; then
+            printf 'No workflows found for strict actionlint\n' >&2
+            exit 1
+          fi
+          if [[ -z "$npm_version_workflow" ]]; then
+            printf 'Expected .github/workflows/npm-version.yml not found\n' >&2
+            exit 1
+          fi
+
+          "$actionlint_bin" -shellcheck "$shellcheck_bin" "${strict_workflows[@]}"
+          awk '
+            /^concurrency:[[:space:]]*$/ { in_conc = 1; next }
+            in_conc && /^[^[:space:]#]/ { in_conc = 0 }
+            in_conc && /^[[:space:]]+queue:/ {
+              count++
+              if ($0 ~ /^[[:space:]]+queue:[[:space:]]*max([[:space:]]*(#.*)?)?$/) valid++
+            }
+            END { exit(count == 1 && valid == 1 ? 0 : 1) }
+          ' "$npm_version_workflow"
+          "$actionlint_bin" -shellcheck "$shellcheck_bin" \
+            -ignore 'unexpected key "queue" for "concurrency" section' \
+            "$npm_version_workflow"
+
   compatibility:
     uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
     with:

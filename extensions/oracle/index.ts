@@ -34,6 +34,7 @@ import {
   formatWakeupContent,
   fullResponseText,
   hasText,
+  nonEmptyText,
   reply,
   terminalJobResult,
   modelDetails,
@@ -258,8 +259,9 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     ): Promise<ToolReply<Static<typeof STATUS_OUTPUT>>> {
       const config = getConfig(ctx);
       const options = { cwd: ctx.cwd, includeAllProjects: params.includeAllProjects };
-      if (typeof params.jobId === "string" && params.jobId.length > 0) {
-        const lookup = resolveJobByIdOrPrefix(params.jobId, options);
+      const jobId = nonEmptyText(params.jobId);
+      if (jobId !== undefined) {
+        const lookup = resolveJobByIdOrPrefix(jobId, options);
         if ("error" in lookup) {
           return failure(lookup.error);
         }

@@ -17,8 +17,12 @@ type ReadOutput = Static<typeof READ_OUTPUT>;
 type CompleteResponse = Extract<ReadOutput, { responsePath: string }>;
 export type ToolReply<T extends JsonObject> = AgentToolResult<T> & { structuredContent: T };
 
+export function nonEmptyText(value: string | undefined): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 export function hasText(value: string | undefined): boolean {
-  return typeof value === "string" && value.length > 0;
+  return nonEmptyText(value) !== undefined;
 }
 
 export function errorMessage(error: unknown): string {
@@ -26,7 +30,8 @@ export function errorMessage(error: unknown): string {
 }
 
 export function accountLabel(hint: string | undefined): string {
-  return typeof hint === "string" && hint.length > 0 ? ` (${hint})` : "";
+  const label = nonEmptyText(hint);
+  return label === undefined ? "" : ` (${label})`;
 }
 
 export function modelDetails({
@@ -97,11 +102,13 @@ export function formatJobSummaryLine(job: OracleJob): string {
   if (job.artifacts.length > 0) {
     parts.push(`${job.artifacts.length} artifact${job.artifacts.length === 1 ? "" : "s"}`);
   }
-  if (typeof job.chatUrl === "string" && job.chatUrl.length > 0) {
-    parts.push(job.chatUrl);
+  const chatUrl = nonEmptyText(job.chatUrl);
+  if (chatUrl !== undefined) {
+    parts.push(chatUrl);
   }
-  if (typeof job.error === "string" && job.error.length > 0) {
-    parts.push(`error: ${job.error}`);
+  const error = nonEmptyText(job.error);
+  if (error !== undefined) {
+    parts.push(`error: ${error}`);
   }
   return parts.join(" · ");
 }
@@ -122,8 +129,9 @@ function readResponse(job: OracleJob) {
 
 function formatResponse(job: OracleJob, text: string, wakeup: boolean) {
   const lines: string[] = [];
-  if (typeof job.chatUrl === "string" && job.chatUrl.length > 0) {
-    lines.push(`Conversation${wakeup ? " URL" : ""}: ${job.chatUrl}`);
+  const chatUrl = nonEmptyText(job.chatUrl);
+  if (chatUrl !== undefined) {
+    lines.push(`Conversation${wakeup ? " URL" : ""}: ${chatUrl}`);
   }
   if (job.artifacts.length > 0) {
     lines.push(wakeup ? `Artifacts (${job.artifacts.length}):` : "Artifacts:");
@@ -152,9 +160,10 @@ export function formatWakeupContent(job: OracleJob): string {
     ].join("\n");
   }
   const tail = readLogTail(job.workerLogPath, 10);
+  const error = nonEmptyText(job.error);
   return [
     header,
-    ...(typeof job.error === "string" && job.error.length > 0 ? [`Error: ${job.error}`] : []),
+    ...(error !== undefined ? [`Error: ${error}`] : []),
     `Worker log: ${job.workerLogPath}`,
     ...(tail !== "" ? ["", "Log tail:", tail] : []),
   ].join("\n");
@@ -195,9 +204,10 @@ export function activeJobText(job: OracleJob): string {
 
 export function failedJobText(job: OracleJob): string {
   const tail = readLogTail(job.workerLogPath);
+  const error = nonEmptyText(job.error);
   return [
     `Job ${job.id} ended with status: ${job.status}.`,
-    ...(typeof job.error === "string" && job.error.length > 0 ? [`Error: ${job.error}`] : []),
+    ...(error !== undefined ? [`Error: ${error}`] : []),
     ...(tail !== "" ? ["", tail] : []),
   ].join("\n");
 }

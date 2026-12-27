@@ -46,6 +46,7 @@ import {
   formatBytes,
   hasText,
   modelLabel,
+  nonEmptyText,
   reply,
   modelDetails,
   type ToolReply,
@@ -249,7 +250,8 @@ function followUpTarget(
   }
   const prior = lookup.job;
   const shortId = prior.id.slice(0, 8);
-  if (typeof prior.chatUrl !== "string" || prior.chatUrl.length === 0) {
+  const priorChatUrl = nonEmptyText(prior.chatUrl);
+  if (priorChatUrl === undefined) {
     return {
       preflight: {
         ready: false,
@@ -279,7 +281,7 @@ function followUpTarget(
   }
   return {
     provider: prior.provider,
-    prior: { id: prior.id, chatUrl: prior.chatUrl, conversationId: prior.conversationId },
+    prior: { id: prior.id, chatUrl: priorChatUrl, conversationId: prior.conversationId },
   };
 }
 
@@ -304,17 +306,19 @@ function resolveTarget(
       submit: { code: "provider_mismatch", message },
     };
   }
-  if (typeof followUpJobId === "string" && followUpJobId.length > 0) {
-    return followUpTarget(followUpJobId, provider, cwd);
+  const targetFollowUpJobId = nonEmptyText(followUpJobId);
+  if (targetFollowUpJobId !== undefined) {
+    return followUpTarget(targetFollowUpJobId, provider, cwd);
   }
-  if (typeof chatGptConversationId !== "string" || chatGptConversationId.length === 0) {
+  const targetConversation = nonEmptyText(chatGptConversationId);
+  if (targetConversation === undefined) {
     return { provider: normalizeProvider(provider, config.defaults.provider) };
   }
-  const conversation = parseChatGptConversationTarget(chatGptConversationId);
+  const conversation = parseChatGptConversationTarget(targetConversation);
   if (conversation) {
     return { provider: "chatgpt", conversation };
   }
-  const message = `Invalid ChatGPT conversation ID or URL: "${chatGptConversationId.trim()}". Must be a conversation ID or an https://chatgpt.com/c/<id> URL.`;
+  const message = `Invalid ChatGPT conversation ID or URL: "${targetConversation.trim()}". Must be a conversation ID or an https://chatgpt.com/c/<id> URL.`;
   return {
     preflight: {
       ready: false,
@@ -351,8 +355,9 @@ function preflightResult(
     ...(prior === undefined ? {} : { followUpJobId: prior.id, chatUrl: prior.chatUrl }),
     ...(authenticated ? {} : { blocker, nextStep }),
   };
+  const hint = nonEmptyText(accountHint);
   const text = authenticated
-    ? `Oracle preflight ready (${provider}, ${spec.archiveFormat}, max ${formatBytes(spec.maxArchiveBytes)}${typeof accountHint === "string" && accountHint.length > 0 ? `, ${accountHint}` : ""}).`
+    ? `Oracle preflight ready (${provider}, ${spec.archiveFormat}, max ${formatBytes(spec.maxArchiveBytes)}${hint === undefined ? "" : `, ${hint}`}).`
     : `Oracle preflight blocked: ${blocker} ${nextStep}`;
   return reply(text, payload);
 }
@@ -563,10 +568,8 @@ export function registerDispatchTools(
     },
     renderCall(args, theme) {
       const provider = typeof args.provider === "string" ? args.provider : "default";
-      const target =
-        typeof args.followUpJobId === "string" && args.followUpJobId.length > 0
-          ? `follow-up ${args.followUpJobId.slice(0, 8)}`
-          : provider;
+      const followUpId = nonEmptyText(args.followUpJobId);
+      const target = followUpId === undefined ? provider : `follow-up ${followUpId.slice(0, 8)}`;
       return new Text(theme.fg("toolTitle", "oracle_preflight ") + theme.fg("muted", target), 0, 0);
     },
     renderResult({ details: d }, _options, theme) {

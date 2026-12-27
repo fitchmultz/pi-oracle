@@ -6,7 +6,7 @@ Follow the latest standards linked from [AGENTS.md](../AGENTS.md). This adoption
 
 ## Coverage and pinning
 
-The migration based on `08ccad6152e2304c37c124eb772563333c779e58` uses Oxlint `1.99.0`, Oxfmt `0.84.0`, tsrs `7.1.0`, and TypeScript `7.1.2`. The 33 tracked JS/TS files from `git ls-files -co --exclude-standard` match both `tsc --listFilesOnly -p tsconfig.json` (project JS/TS files only) and `oxlint --debug=files .`:
+The migration on branch `chore/standards-v1-5` (based on `origin/main` `08ccad6152e2304c37c124eb772563333c779e58`) uses Oxlint `1.99.0`, Oxfmt `0.84.0`, tsrs `7.1.0`, and TypeScript `7.1.2`. The 33 tracked JS/TS files from `git ls-files -co --exclude-standard` match both `tsc --listFilesOnly -p tsconfig.json` (project JS/TS files only) and `oxlint --debug=files .`:
 
 - 18 extension modules (`extensions/oracle/**/*.ts`)
 - 8 smoke scripts (`scripts/**/*.mjs`)
@@ -20,13 +20,28 @@ The migration based on `08ccad6152e2304c37c124eb772563333c779e58` uses Oxlint `1
 
 ## Verification
 
-On the adoption worktree:
+On the `chore/standards-v1-5` adoption worktree:
 
 - `npm run verify:oracle` passed cleanly (`format:check` on 51 files, type-aware `lint` on 33 files with 0 warnings and 0 errors, `build:worker`, `check:oracle-extension`, `check:platform-smoke` invariants, `check:oracle-real-smoke`, `typecheck`, `test:all` with 89/89 tests passing, and `pack:check`).
-- Workflow checks passed cleanly with:
+- Workflow linting fails closed on missing `shellcheck`, runs strict `actionlint` on all workflows except `npm-version.yml`, asserts `concurrency.queue: max` in `npm-version.yml`, and scopes the `queue` ignore to `npm-version.yml` only:
 
 ```bash
-actionlint -shellcheck "$(command -v shellcheck)" -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/*.yml
+shellcheck_bin="$(command -v shellcheck)" && "$shellcheck_bin" --version >/dev/null &&
+  actionlint -shellcheck "$shellcheck_bin" .github/workflows/npm-release.yml .github/workflows/pi-compatibility.yml &&
+  awk '
+    /^concurrency:[[:space:]]*$/ { in_conc = 1; next }
+    in_conc && /^[^[:space:]#]/ { in_conc = 0 }
+    in_conc && /^[[:space:]]+queue:/ {
+      count++
+      if ($0 ~ /^[[:space:]]+queue:[[:space:]]*max([[:space:]]*(#.*)?)?$/) valid++
+    }
+    END { exit(count == 1 && valid == 1 ? 0 : 1) }
+  ' .github/workflows/npm-version.yml &&
+  actionlint -shellcheck "$shellcheck_bin" \
+    -ignore 'unexpected key "queue" for "concurrency" section' \
+    .github/workflows/npm-version.yml
 ```
 
-This is local evidence, not a full hosted CI or live-provider result. `npm run check:static` includes `npm run format:check` and `npm run lint`. The compiler runs separately in `npm run check:runtime` against each Pi target, and [Pi compatibility](../.github/workflows/pi-compatibility.yml) delegates to the shared workflow. Use CI runs on the exact candidate revision as evidence for hosted compatibility, builds, and release qualification.
+[Pi compatibility](../.github/workflows/pi-compatibility.yml) runs this workflow lint gate in CI (`workflow-lint` job, using checksum-verified `shellcheck v0.12.0` and `actionlint v1.7.12` binaries) alongside the delegated compatibility workflow.
+
+This record reflects local worktree verification; link the PR and hosted CI runs on the candidate revision once pushed for full compatibility, build, and release qualification evidence. `npm run check:static` includes `npm run format:check` and `npm run lint`; the compiler runs separately in `npm run check:runtime` against each Pi target.
