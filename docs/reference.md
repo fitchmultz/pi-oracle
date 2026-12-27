@@ -4,10 +4,10 @@
 
 ## Providers and uploads
 
-| Website | Choices | Default | Compressed archive limit |
-| --- | --- | --- | --- |
-| ChatGPT | `instant`, `medium`, `high`, `extra_high`, `pro` | `pro` | 512 MiB, `.tar.zst` |
-| Grok | `auto`, `fast`, `expert`, `build`, `heavy` | `expert` | 150 MiB, `.tar.gz` |
+| Website | Choices                                          | Default  | Compressed archive limit |
+| ------- | ------------------------------------------------ | -------- | ------------------------ |
+| ChatGPT | `instant`, `medium`, `high`, `extra_high`, `pro` | `pro`    | 512 MiB, `.tar.zst`      |
+| Grok    | `auto`, `fast`, `expert`, `build`, `heavy`       | `expert` | 150 MiB, `.tar.gz`       |
 
 `/oracle-auth chatgpt` and `/oracle-auth grok` open an isolated window rather than cloning your normal browser profile. Saved browser state lives at `~/.pi/agent/oracle/state/<provider>.json` by default (mode `0600` on POSIX). Repeat sign-in if the site ends the session.
 

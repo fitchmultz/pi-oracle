@@ -2,9 +2,11 @@
 description: Prepare and dispatch a ChatGPT or Grok web oracle job
 argument-hint: <request>
 ---
+
 You are preparing an `/oracle` job. Gather context and dispatch the oracle rather than answering the request directly.
 
 Workflow:
+
 1. Call `oracle_preflight` immediately (pass `provider: "grok"` or `"chatgpt"` when requested, and `chatGptConversationId` when continuing an explicit `chatgpt.com/c/...` thread).
 2. If `oracle_preflight` reports `ready: false`, stop immediately and report the blocker and suggested command (such as `/oracle-auth chatgpt` or `/oracle-auth grok`). Never run `/oracle-auth` automatically.
 3. Inspect relevant project context to choose `files` and write a self-contained `prompt`:

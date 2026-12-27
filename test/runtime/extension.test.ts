@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   fauxAssistantMessage,
@@ -22,11 +23,15 @@ import {
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  type AgentSession,
   type BeforeAgentStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { DEFAULT_ORACLE_CONFIG, getOracleStatePath } from "../../extensions/oracle/config.ts";
-import { parseChatGptConversationTarget, resolveWorkerScriptPath } from "../../extensions/oracle/index.ts";
+import {
+  parseChatGptConversationTarget,
+  resolveWorkerScriptPath,
+} from "../../extensions/oracle/index.ts";
 import {
   cancelJob,
   cleanJobDir,
@@ -39,8 +44,94 @@ import {
   spawnDetachedWorker,
   writeJsonAtomic,
 } from "../../extensions/oracle/jobs.ts";
+import { expectRecord } from "../support.ts";
 
-test("extension registers tools, commands, completions, prompt guidance, codemode schemas, and lifecycle via Pi SDK", async (t) => {
+function output(result: { structuredContent?: unknown }) {
+  const { structuredContent } = result;
+  expectRecord(structuredContent);
+  return structuredContent;
+}
+
+function submittedJobId(result: { structuredContent?: unknown }) {
+  const { jobId } = output(result);
+  assert.ok(typeof jobId === "string" && jobId.length > 0);
+  return jobId;
+}
+
+async function checkSessionDispatch(
+  session: AgentSession,
+  starts: BeforeAgentStartEvent[],
+  jobsDir: string,
+) {
+  await session.prompt("/oracle-status");
+  const initialCmdOut = session.sessionManager
+    .getEntries()
+    .flatMap((entry) =>
+      entry.type === "custom_message" && entry.customType === "oracle-command-output"
+        ? [entry]
+        : [],
+    );
+  assert.equal(initialCmdOut.length, 1);
+  assert.match(JSON.stringify(initialCmdOut[0]?.content), /chatgpt: not signed in/);
+
+  await session.prompt("/oracle Read README.md", { expandPromptTemplates: false });
+  assert.equal(session.getLastAssistantText(), "user handled");
+  const dispatches = () =>
+    session.sessionManager
+      .getEntries()
+      .flatMap((entry) =>
+        entry.type === "custom_message" && entry.customType === "oracle-dispatch-request"
+          ? [entry]
+          : [],
+      );
+  assert.equal(dispatches().length, 1);
+  assert.equal(dispatches()[0]?.display, false);
+  assert.match(JSON.stringify(dispatches()[0]?.content), /Read README\.md/);
+
+  await session.sendCustomMessage(
+    {
+      customType: "oracle-job-wakeup",
+      display: false,
+      content: "/oracle Do not parse this completion as a user command",
+      details: { jobId: "native-completion", status: "complete" },
+    },
+    { triggerTurn: true, deliverAs: "followUp" },
+  );
+  assert.equal(session.getLastAssistantText(), "completion handled");
+  assert.equal(dispatches().length, 1, "custom wakeups must never inject /oracle user guidance");
+  assert.equal(starts[0]?.messageType, "user");
+  assert.equal(starts[1]?.messageType, "custom");
+
+  await session.prompt("Check the Oracle structured tool results.");
+  const cmResult = session.agent.state.messages.flatMap((message) =>
+    message.role === "toolResult" && message.toolCallId === "oracle-codemode-test" ? [message] : [],
+  )[0];
+  assert.ok(cmResult && !cmResult.isError);
+  const cmText = cmResult.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+  const cmValues = /^oracle-results:(.+)$/m.exec(cmText)?.[1];
+  assert.ok(cmValues !== undefined && cmValues.length > 0, cmText);
+  assert.deepEqual(JSON.parse(cmValues), [
+    false,
+    "empty_prompt",
+    [],
+    "job_not_found",
+    "job_not_found",
+  ]);
+  assert.deepEqual(await readdir(jobsDir), []);
+}
+
+async function waitForWorker(jobId: string) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const job = readJob(jobId);
+    if (job?.status === "complete" || job?.status === "failed") {
+      break;
+    }
+    await sleep(15);
+  }
+}
+
+await test("extension registers tools, commands, completions, prompt guidance, codemode schemas, and lifecycle via Pi SDK", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-ext-int-"));
   const projectDir = join(root, "project");
   const agentDir = join(root, "agent");
@@ -55,7 +146,7 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
   const mockDriverPath = join(root, "mock-driver.ts");
   await writeFile(
     mockDriverPath,
-    `export async function run(ctx: any) {
+    `export async function run(ctx: { onConversation: (info: { chatUrl: string }) => Promise<void>; onArchiveUploaded: () => Promise<void> }) {
       await ctx.onConversation({ chatUrl: "https://chatgpt.com/c/ext-test-1" });
       await ctx.onArchiveUploaded();
       return { responseText: "Extension test oracle reply.", chatUrl: "https://chatgpt.com/c/ext-test-1", artifacts: [] };
@@ -72,14 +163,19 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
   });
   t.after(async () => {
     for (const key of Object.keys(process.env)) {
-      if (!(key in oldEnv)) delete process.env[key];
+      if (!(key in oldEnv)) {
+        delete process.env[key];
+      }
     }
     Object.assign(process.env, oldEnv);
     await rm(root, { recursive: true, force: true });
   });
 
   const starts: BeforeAgentStartEvent[] = [];
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  const settingsManager = SettingsManager.inMemory({
+    compaction: { enabled: false },
+    retry: { enabled: false },
+  });
   const loader = new DefaultResourceLoader({
     cwd: projectDir,
     agentDir,
@@ -101,11 +197,16 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
   assert.deepEqual(
-    loader.getPrompts().prompts.map((prompt) => prompt.name).sort(),
+    loader
+      .getPrompts()
+      .prompts.map((prompt) => prompt.name)
+      .sort(),
     ["oracle", "oracle-followup"],
   );
 
-  const ext = loader.getExtensions().extensions.find((candidate) => candidate.commands.has("oracle-auth"));
+  const ext = loader
+    .getExtensions()
+    .extensions.find((candidate) => candidate.commands.has("oracle-auth"));
   assert.ok(ext);
   assert.deepEqual(Array.from(ext.tools.keys()).sort(), [
     "oracle_cancel",
@@ -122,41 +223,72 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
     "oracle-status",
   ]);
 
-  await t.test("fixed-option commands provide fuzzy argument completions without mutation leaks", async () => {
-    const authCmd = ext.commands.get("oracle-auth");
-    assert.equal(typeof authCmd?.getArgumentCompletions, "function");
-    const allAuth = await authCmd!.getArgumentCompletions!("");
-    assert.deepEqual(
-      allAuth?.map(({ value, label }) => ({ value, label })),
-      [
-        { value: "chatgpt", label: "chatgpt" },
-        { value: "grok", label: "grok" },
-      ],
-    );
-    assert.ok(allAuth?.every((item) => typeof item.description === "string" && item.description.length > 0));
-    assert.deepEqual((await authCmd!.getArgumentCompletions!("   "))?.map(({ value }) => value), ["chatgpt", "grok"]);
-    assert.deepEqual((await authCmd!.getArgumentCompletions!("ch"))?.map(({ value }) => value), ["chatgpt"]);
-    assert.deepEqual((await authCmd!.getArgumentCompletions!("  CGT"))?.map(({ value }) => value), ["chatgpt"]);
-    assert.deepEqual((await authCmd!.getArgumentCompletions!("g"))?.map(({ value }) => value), ["grok", "chatgpt"]);
-    assert.equal(await authCmd!.getArgumentCompletions!("chatgpt "), null);
-    assert.equal(await authCmd!.getArgumentCompletions!("chatgpt extra"), null);
-    assert.equal(await authCmd!.getArgumentCompletions!("ch apt"), null);
-    assert.equal(await authCmd!.getArgumentCompletions!("unknown"), null);
-    allAuth![0]!.value = "mutated";
-    assert.deepEqual((await authCmd!.getArgumentCompletions!("ch"))?.map(({ value }) => value), ["chatgpt"]);
+  await t.test(
+    "fixed-option commands provide fuzzy argument completions without mutation leaks",
+    async () => {
+      const authCmd = ext.commands.get("oracle-auth");
+      assert.equal(typeof authCmd?.getArgumentCompletions, "function");
+      assert.ok(authCmd?.getArgumentCompletions);
+      const allAuth = await authCmd.getArgumentCompletions("");
+      assert.deepEqual(
+        allAuth?.map(({ value, label }) => ({ value, label })),
+        [
+          { value: "chatgpt", label: "chatgpt" },
+          { value: "grok", label: "grok" },
+        ],
+      );
+      assert.ok(
+        allAuth.every(
+          (item) => typeof item.description === "string" && item.description.length > 0,
+        ),
+      );
+      assert.deepEqual(
+        (await authCmd.getArgumentCompletions("   "))?.map(({ value }) => value),
+        ["chatgpt", "grok"],
+      );
+      assert.deepEqual(
+        (await authCmd.getArgumentCompletions("ch"))?.map(({ value }) => value),
+        ["chatgpt"],
+      );
+      assert.deepEqual(
+        (await authCmd.getArgumentCompletions("  CGT"))?.map(({ value }) => value),
+        ["chatgpt"],
+      );
+      assert.deepEqual(
+        (await authCmd.getArgumentCompletions("g"))?.map(({ value }) => value),
+        ["grok", "chatgpt"],
+      );
+      assert.equal(await authCmd.getArgumentCompletions("chatgpt "), null);
+      assert.equal(await authCmd.getArgumentCompletions("chatgpt extra"), null);
+      assert.equal(await authCmd.getArgumentCompletions("ch apt"), null);
+      assert.equal(await authCmd.getArgumentCompletions("unknown"), null);
+      assert.ok(allAuth[0]);
+      allAuth[0].value = "mutated";
+      assert.deepEqual(
+        (await authCmd.getArgumentCompletions("ch"))?.map(({ value }) => value),
+        ["chatgpt"],
+      );
 
-    const cleanCmd = ext.commands.get("oracle-clean");
-    assert.equal(typeof cleanCmd?.getArgumentCompletions, "function");
-    const allClean = await cleanCmd!.getArgumentCompletions!("");
-    assert.deepEqual(allClean?.map(({ value, label }) => ({ value, label })), [{ value: "all", label: "all" }]);
-    assert.deepEqual((await cleanCmd!.getArgumentCompletions!("  L"))?.map(({ value }) => value), ["all"]);
-    assert.equal(await cleanCmd!.getArgumentCompletions!("all "), null);
-    assert.equal(await cleanCmd!.getArgumentCompletions!("job-123"), null);
+      const cleanCmd = ext.commands.get("oracle-clean");
+      assert.equal(typeof cleanCmd?.getArgumentCompletions, "function");
+      assert.ok(cleanCmd?.getArgumentCompletions);
+      const allClean = await cleanCmd.getArgumentCompletions("");
+      assert.deepEqual(
+        allClean?.map(({ value, label }) => ({ value, label })),
+        [{ value: "all", label: "all" }],
+      );
+      assert.deepEqual(
+        (await cleanCmd.getArgumentCompletions("  L"))?.map(({ value }) => value),
+        ["all"],
+      );
+      assert.equal(await cleanCmd.getArgumentCompletions("all "), null);
+      assert.equal(await cleanCmd.getArgumentCompletions("job-123"), null);
 
-    for (const dynamicOnly of ["oracle-status", "oracle-read", "oracle-cancel"]) {
-      assert.equal(ext.commands.get(dynamicOnly)?.getArgumentCompletions, undefined);
-    }
-  });
+      for (const dynamicOnly of ["oracle-status", "oracle-read", "oracle-cancel"]) {
+        assert.equal(ext.commands.get(dynamicOnly)?.getArgumentCompletions, undefined);
+      }
+    },
+  );
 
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
@@ -206,52 +338,7 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
   try {
     await session.bindExtensions({ mode: "json", onError: (err) => extensionErrors.push(err) });
 
-    // Native command dispatch, unexpanded /oracle guidance, custom wakeup isolation, and codemode tool calls.
-    await session.prompt("/oracle-status");
-    const initialCmdOut = session.sessionManager
-      .getEntries()
-      .flatMap((entry) =>
-        entry.type === "custom_message" && entry.customType === "oracle-command-output" ? [entry] : [],
-      );
-    assert.equal(initialCmdOut.length, 1);
-    assert.match(JSON.stringify(initialCmdOut[0]?.content), /chatgpt: not signed in/);
-
-    await session.prompt("/oracle Read README.md", { expandPromptTemplates: false });
-    assert.equal(session.getLastAssistantText(), "user handled");
-    const dispatches = () =>
-      session.sessionManager
-        .getEntries()
-        .flatMap((entry) =>
-          entry.type === "custom_message" && entry.customType === "oracle-dispatch-request" ? [entry] : [],
-        );
-    assert.equal(dispatches().length, 1);
-    assert.equal(dispatches()[0]?.display, false);
-    assert.match(JSON.stringify(dispatches()[0]?.content), /Read README\.md/);
-
-    await session.sendCustomMessage(
-      {
-        customType: "oracle-job-wakeup",
-        display: false,
-        content: "/oracle Do not parse this completion as a user command",
-        details: { jobId: "native-completion", status: "complete" },
-      },
-      { triggerTurn: true, deliverAs: "followUp" },
-    );
-    assert.equal(session.getLastAssistantText(), "completion handled");
-    assert.equal(dispatches().length, 1, "custom wakeups must never inject /oracle user guidance");
-    assert.equal(starts[0]?.messageType, "user");
-    assert.equal(starts[1]?.messageType, "custom");
-
-    await session.prompt("Check the Oracle structured tool results.");
-    const cmResult = session.agent.state.messages.flatMap((message) =>
-      message.role === "toolResult" && message.toolCallId === "oracle-codemode-test" ? [message] : [],
-    )[0];
-    assert.ok(cmResult && !cmResult.isError);
-    const cmText = cmResult.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-    const cmValues = /^oracle-results:(.+)$/m.exec(cmText)?.[1];
-    assert.ok(cmValues, cmText);
-    assert.deepEqual(JSON.parse(cmValues), [false, "empty_prompt", [], "job_not_found", "job_not_found"]);
-    assert.deepEqual(await readdir(jobsDir), []);
+    await checkSessionDispatch(session, starts, jobsDir);
     assert.deepEqual(extensionErrors, []);
 
     const findTool = (name: string) => {
@@ -276,25 +363,41 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       const tool = catalog.get(name);
       assert.ok(tool?.outputSchema, `${name} should publish a schema`);
       assert.throws(
-        () => validateToolArguments(tool, { type: "toolCall", id: name, name, arguments: { ...args, misspelled: true } }),
+        () =>
+          validateToolArguments(tool, {
+            type: "toolCall",
+            id: name,
+            name,
+            arguments: { ...args, misspelled: true },
+          }),
         /misspelled: unknown field/,
       );
     }
     const verifyOutput = (name: string, result: { structuredContent?: unknown }) => {
       const schema = catalog.get(name)?.outputSchema;
       assert.ok(schema);
-      assert.ok(Check(schema, result.structuredContent), `${name}: ${JSON.stringify(result.structuredContent)}`);
+      assert.ok(
+        Check(schema, result.structuredContent),
+        `${name}: ${JSON.stringify(result.structuredContent)}`,
+      );
     };
 
     const unauth = await preflight.execute("c1", { provider: "chatgpt" });
-    assert.equal((unauth.structuredContent as { ready?: boolean }).ready, false);
+    assert.equal(output(unauth).ready, false);
     verifyOutput("oracle_preflight", unauth);
 
-    const unauthSubmit = await submit.execute("c2", { prompt: "hi", files: ["."], provider: "chatgpt" });
+    const unauthSubmit = await submit.execute("c2", {
+      prompt: "hi",
+      files: ["."],
+      provider: "chatgpt",
+    });
     assert.equal(unauthSubmit.isError, true);
     verifyOutput("oracle_submit", unauthSubmit);
 
-    await writeFile(getOracleStatePath("chatgpt"), JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }));
+    await writeFile(
+      getOracleStatePath("chatgpt"),
+      JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }),
+    );
     await t.test("rejects Grok paired with a ChatGPT conversation", async () => {
       const target = { provider: "grok", chatGptConversationId: "conversation-1234" };
       const checked = await preflight.execute("grok-preflight", target);
@@ -305,7 +408,11 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       assert.equal(listJobs({ includeAllProjects: true }).length, 0);
     });
     await t.test("rejects Grok mode on a ChatGPT job", async () => {
-      const result = await submit.execute("grok-mode", { provider: "chatgpt", mode: "fast", prompt: "test" });
+      const result = await submit.execute("grok-mode", {
+        provider: "chatgpt",
+        mode: "fast",
+        prompt: "test",
+      });
       assert.partialDeepStrictEqual(result.structuredContent, { code: "provider_mismatch" });
     });
     await t.test("rejects ChatGPT tier on a Grok job", async () => {
@@ -320,31 +427,38 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       verifyOutput("oracle_submit", result);
       assert.equal(listJobs({ includeAllProjects: true }).length, 0);
     });
-    await t.test("removes the job directory when the archive cannot be published", async (subtest) => {
-      const before = (await readdir(jobsDir)).sort();
-      const rename = fs.rename;
-      let blocked = false;
-      subtest.mock.method(fs, "rename", async (from: Parameters<typeof rename>[0], to: Parameters<typeof rename>[1]) => {
-        if (!blocked && typeof to === "string" && to.endsWith(".tar.zst")) {
-          blocked = true;
-          await mkdir(to);
-        }
-        return rename(from, to);
-      });
-      syncBuiltinESMExports();
-      try {
-        const result = await submit.execute("archive-failure", {
-          provider: "chatgpt",
-          prompt: "test",
-          files: ["README.md"],
-        });
-        assert.partialDeepStrictEqual(result.structuredContent, { code: "archive_failed" });
-        assert.deepEqual((await readdir(jobsDir)).sort(), before);
-      } finally {
-        subtest.mock.restoreAll();
+    await t.test(
+      "removes the job directory when the archive cannot be published",
+      async (subtest) => {
+        const before = (await readdir(jobsDir)).sort();
+        const rename = fs.rename;
+        let blocked = false;
+        subtest.mock.method(
+          fs,
+          "rename",
+          async (from: Parameters<typeof rename>[0], to: Parameters<typeof rename>[1]) => {
+            if (!blocked && typeof to === "string" && to.endsWith(".tar.zst")) {
+              blocked = true;
+              await mkdir(to);
+            }
+            return rename(from, to);
+          },
+        );
         syncBuiltinESMExports();
-      }
-    });
+        try {
+          const result = await submit.execute("archive-failure", {
+            provider: "chatgpt",
+            prompt: "test",
+            files: ["README.md"],
+          });
+          assert.partialDeepStrictEqual(result.structuredContent, { code: "archive_failed" });
+          assert.deepEqual((await readdir(jobsDir)).sort(), before);
+        } finally {
+          subtest.mock.restoreAll();
+          syncBuiltinESMExports();
+        }
+      },
+    );
     await t.test("removes the job directory when Node cannot spawn the worker", async (subtest) => {
       const before = (await readdir(jobsDir)).sort();
       subtest.mock.method(childProcess, "spawn", () => {
@@ -366,12 +480,15 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
     });
 
     const ready = await preflight.execute("c3", { provider: "chatgpt" });
-    assert.equal((ready.structuredContent as { ready?: boolean }).ready, true);
+    assert.equal(output(ready).ready, true);
     verifyOutput("oracle_preflight", ready);
 
-    const noFiles = await submit.execute("c3b", { prompt: "Review without files", provider: "chatgpt" });
+    const noFiles = await submit.execute("c3b", {
+      prompt: "Review without files",
+      provider: "chatgpt",
+    });
     assert.equal(noFiles.isError, true);
-    assert.equal((noFiles.structuredContent as { code?: string }).code, "files_required");
+    assert.equal(output(noFiles).code, "files_required");
 
     const evilPreflight = await preflight.execute("c3c", {
       chatGptConversationId: "https://chatgpt.com.evil.example/c/abc12345",
@@ -383,7 +500,7 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       chatGptConversationId: "https://chatgpt.com.evil.example/c/abc12345",
     });
     assert.equal(evilSubmit.isError, true);
-    assert.equal((evilSubmit.structuredContent as { code?: string }).code, "invalid_conversation_id");
+    assert.equal(output(evilSubmit).code, "invalid_conversation_id");
 
     const abortedCtrl = new AbortController();
     abortedCtrl.abort();
@@ -393,7 +510,7 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       abortedCtrl.signal,
     );
     assert.equal(abortedSubmit.isError, true);
-    assert.equal((abortedSubmit.structuredContent as { code?: string }).code, "aborted");
+    assert.equal(output(abortedSubmit).code, "aborted");
     assert.equal(listJobs({ includeAllProjects: true }).length, 0);
 
     const dispatched = await submit.execute("c4", {
@@ -403,28 +520,22 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       tier: "instant",
     });
     assert.notEqual(dispatched.isError, true, JSON.stringify(dispatched.content));
-    const jobId = (dispatched.structuredContent as { jobId: string }).jobId;
-    assert.ok(jobId);
+    const jobId = submittedJobId(dispatched);
     verifyOutput("oracle_submit", dispatched);
     assert.equal(readJob(jobId)?.tier, "instant");
 
-    const dispatchDeadline = Date.now() + 5_000;
-    while (Date.now() < dispatchDeadline) {
-      const current = readJob(jobId);
-      if (current?.status === "complete" || current?.status === "failed") break;
-      await new Promise((r) => setTimeout(r, 15));
-    }
+    await waitForWorker(jobId);
     assert.equal(readJob(jobId)?.status, "complete");
 
     const readRes = await readTool.execute("c5", { jobId: jobId.slice(0, 8) });
     assert.notEqual(readRes.isError, true);
-    assert.equal((readRes.structuredContent as { responseText?: string }).responseText, "Extension test oracle reply.");
+    assert.equal(output(readRes).responseText, "Extension test oracle reply.");
     verifyOutput("oracle_read", readRes);
     verifyOutput("oracle_status", await statusTool.execute("status-job", { jobId }));
     verifyOutput("oracle_status", await statusTool.execute("status-list", {}));
 
     const responsePath = readJob(jobId)?.responsePath;
-    assert.ok(responsePath);
+    assert.ok(responsePath !== undefined && responsePath.length > 0);
     for (const [label, unit, exactAscii] of [
       ["long-read", "😺", false],
       ["cjk-read", "漢", false],
@@ -434,19 +545,25 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       await writeFile(responsePath, reply);
       const res = await readTool.execute(label, { jobId });
       verifyOutput("oracle_read", res);
-      const payload = res.structuredContent as { responseText: string; responseTruncated: boolean; responsePath: string };
-      assert.ok(payload.responseTruncated);
+      const payload = output(res);
+      assert.ok(Boolean(payload.responseTruncated));
+      assert.ok(typeof payload.responseText === "string");
       assert.equal(payload.responsePath, responsePath);
       assert.ok(payload.responseText.endsWith("... [truncated]"));
       const byteLen = Buffer.byteLength(payload.responseText, "utf8");
-      if (exactAscii) assert.equal(byteLen, DEFAULT_MAX_BYTES);
-      else assert.ok(byteLen <= DEFAULT_MAX_BYTES);
+      if (exactAscii) {
+        assert.equal(byteLen, DEFAULT_MAX_BYTES);
+      } else {
+        assert.ok(byteLen <= DEFAULT_MAX_BYTES);
+      }
     }
 
     const cancelDone = await cancelTool.execute("c6", { jobId: jobId.slice(0, 8) });
-    assert.equal((cancelDone.structuredContent as { cancelled?: boolean }).cancelled, false);
+    assert.equal(output(cancelDone).cancelled, false);
     verifyOutput("oracle_cancel", cancelDone);
-    assert.match(cancelDone.content[0]!.type === "text" ? cancelDone.content[0]!.text : "", /not cancellable/i);
+    const [cancelMessage] = cancelDone.content;
+    assert.ok(cancelMessage);
+    assert.match(cancelMessage.type === "text" ? cancelMessage.text : "", /not cancellable/i);
 
     const otherProject = join(root, "other-project");
     await mkdir(otherProject, { recursive: true });
@@ -499,14 +616,14 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       mode: "auto",
     });
     assert.equal(storageFull.isError, true);
-    assert.equal((storageFull.structuredContent as { code?: string }).code, "storage_full");
+    assert.equal(output(storageFull).code, "storage_full");
 
     const zeroArchiveFollowUp = await submit.execute("c8c", {
       prompt: "Follow-up with no files",
       followUpJobId: jobId,
     });
     assert.notEqual(zeroArchiveFollowUp.isError, true);
-    const followUpId = (zeroArchiveFollowUp.structuredContent as { jobId: string }).jobId;
+    const followUpId = submittedJobId(zeroArchiveFollowUp);
     await cancelJob(followUpId);
     await cleanJobDir(followUpId);
 
@@ -532,7 +649,7 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
       tier: "instant",
     });
     assert.equal(queueFull.isError, true);
-    assert.equal((queueFull.structuredContent as { code?: string }).code, "queue_full");
+    assert.equal(output(queueFull).code, "queue_full");
 
     const makeCompleted = async (id: string, sessionId?: string) => {
       const record = await createJobRecord({
@@ -544,7 +661,11 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
         config: DEFAULT_ORACLE_CONFIG,
       });
       await writeFile(record.job.responsePath, "Saved answer");
-      await writeJsonAtomic(getJobJsonPath(record.jobDir), { ...record.job, status: "complete", phase: "complete" });
+      await writeJsonAtomic(getJobJsonPath(record.jobDir), {
+        ...record.job,
+        status: "complete",
+        phase: "complete",
+      });
       return record;
     };
     await makeCompleted("abc-001");
@@ -560,22 +681,30 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
         const result = await tool.execute("ambiguous-lookup", args);
         verifyOutput(tool.name, result);
         assert.equal(result.isError, true);
-        const payload = result.structuredContent as { code: string; candidateJobIds: string[]; ready?: boolean };
+        const payload = output(result);
         assert.equal(payload.code, "ambiguous_job_id");
         const { candidateJobIds, ...withoutCandidates } = payload;
+        assert.ok(
+          Array.isArray(candidateJobIds) &&
+            candidateJobIds.every((id: unknown) => typeof id === "string"),
+        );
         assert.deepEqual([...candidateJobIds].sort(), ["abc-001", "abc-002"]);
         const schema = catalog.get(tool.name)?.outputSchema;
         assert.ok(schema && "anyOf" in schema && Array.isArray(schema.anyOf));
         assert.equal(Check(schema, withoutCandidates), false);
         assert.ok(schema.anyOf.every((branch: { type?: string }) => branch.type === "object"));
-        if (tool === preflight) assert.equal(payload.ready, false);
+        if (tool === preflight) {
+          assert.equal(payload.ready, false);
+        }
       });
     }
     const commandOutputs = () =>
       session.sessionManager
         .getEntries()
         .flatMap((entry) =>
-          entry.type === "custom_message" && entry.customType === "oracle-command-output" ? [entry.content] : [],
+          entry.type === "custom_message" && entry.customType === "oracle-command-output"
+            ? [entry.content]
+            : [],
         );
     for (const command of ["status", "read", "cancel", "clean"]) {
       await t.test(`/oracle-${command} reports an ambiguous prefix`, async () => {
@@ -598,7 +727,7 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
   }
 });
 
-test("parseChatGptConversationTarget enforces https chatgpt.com and resolveWorkerScriptPath prefers source worker outside node_modules", () => {
+await test("parseChatGptConversationTarget enforces https chatgpt.com and resolveWorkerScriptPath prefers source worker outside node_modules", () => {
   assert.deepEqual(parseChatGptConversationTarget("69e6a8a5-f574-83e7-b58a-74ba1f8fc50d"), {
     conversationId: "69e6a8a5-f574-83e7-b58a-74ba1f8fc50d",
     chatUrl: "https://chatgpt.com/c/69e6a8a5-f574-83e7-b58a-74ba1f8fc50d",
@@ -608,14 +737,20 @@ test("parseChatGptConversationTarget enforces https chatgpt.com and resolveWorke
     chatUrl: "https://chatgpt.com/c/abc12345",
   });
   assert.equal(parseChatGptConversationTarget("https://chat.openai.com/c/abc12345"), undefined);
-  assert.equal(parseChatGptConversationTarget("https://chatgpt.com.evil.example/c/abc12345"), undefined);
+  assert.equal(
+    parseChatGptConversationTarget("https://chatgpt.com.evil.example/c/abc12345"),
+    undefined,
+  );
   assert.equal(parseChatGptConversationTarget("http://chatgpt.com/c/abc12345"), undefined);
-  assert.equal(parseChatGptConversationTarget("https://chatgpt.com/g/not-a-conversation"), undefined);
+  assert.equal(
+    parseChatGptConversationTarget("https://chatgpt.com/g/not-a-conversation"),
+    undefined,
+  );
 
   assert.match(resolveWorkerScriptPath(), /worker\.ts$/);
 });
 
-test("bundled worker.mjs executes cleanly under node_modules via plain Node without TS type-stripping errors", async (t) => {
+await test("bundled worker.mjs executes cleanly under node_modules via plain Node without TS type-stripping errors", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-nm-worker-"));
   const pkgWorkerDir = join(root, "node_modules", "pi-oracle", "extensions", "oracle");
   const jobsDir = join(root, "jobs");
@@ -624,7 +759,9 @@ test("bundled worker.mjs executes cleanly under node_modules via plain Node with
   await mkdir(jobsDir, { recursive: true });
   await mkdir(join(dataDir, "state"), { recursive: true });
 
-  const builtWorkerSrc = fileURLToPath(new URL("../../extensions/oracle/worker.mjs", import.meta.url));
+  const builtWorkerSrc = fileURLToPath(
+    new URL("../../extensions/oracle/worker.mjs", import.meta.url),
+  );
   const nmWorkerPath = join(pkgWorkerDir, "worker.mjs");
   await copyFile(builtWorkerSrc, nmWorkerPath);
 
@@ -644,7 +781,9 @@ test("bundled worker.mjs executes cleanly under node_modules via plain Node with
   });
   t.after(async () => {
     for (const key of Object.keys(process.env)) {
-      if (!(key in oldEnv)) delete process.env[key];
+      if (!(key in oldEnv)) {
+        delete process.env[key];
+      }
     }
     Object.assign(process.env, oldEnv);
     await rm(root, { recursive: true, force: true });
@@ -658,17 +797,15 @@ test("bundled worker.mjs executes cleanly under node_modules via plain Node with
     config: DEFAULT_ORACLE_CONFIG,
   });
   await spawnDetachedWorker(nmWorkerPath, unauthDir);
-  const unauthDeadline = Date.now() + 5_000;
-  while (Date.now() < unauthDeadline) {
-    const cur = readJob(unauthJob.id);
-    if (cur?.status === "failed" || cur?.status === "complete") break;
-    await new Promise((r) => setTimeout(r, 15));
-  }
+  await waitForWorker(unauthJob.id);
   const unauthDone = readJob(unauthJob.id);
   assert.equal(unauthDone?.status, "failed");
-  assert.match(unauthDone?.error ?? "", /no saved chatgpt authentication/i);
+  assert.match(unauthDone.error ?? "", /no saved chatgpt authentication/i);
 
-  await writeFile(getOracleStatePath("grok"), JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }));
+  await writeFile(
+    getOracleStatePath("grok"),
+    JSON.stringify({ cookies: [{ name: "sid", value: "ok" }] }),
+  );
   const { job: okJob, jobDir: okDir } = await createJobRecord({
     provider: "grok",
     mode: "fast",
@@ -676,14 +813,14 @@ test("bundled worker.mjs executes cleanly under node_modules via plain Node with
     prompt: "Node modules worker check",
     config: DEFAULT_ORACLE_CONFIG,
   });
-  await spawnDetachedWorker(nmWorkerPath, okDir, { env: { PI_ORACLE_DRIVER_MODULE: mockDriverMjs } });
-  const okDeadline = Date.now() + 5_000;
-  while (Date.now() < okDeadline) {
-    const cur = readJob(okJob.id);
-    if (cur?.status === "complete" || cur?.status === "failed") break;
-    await new Promise((r) => setTimeout(r, 15));
-  }
+  await spawnDetachedWorker(nmWorkerPath, okDir, {
+    env: { PI_ORACLE_DRIVER_MODULE: mockDriverMjs },
+  });
+  await waitForWorker(okJob.id);
   const okDone = readJob(okJob.id);
   assert.equal(okDone?.status, "complete");
-  assert.equal((await readFile(okDone!.responsePath, "utf8")).trim(), "Ran from node_modules worker.mjs!");
+  assert.equal(
+    (await readFile(okDone.responsePath, "utf8")).trim(),
+    "Ran from node_modules worker.mjs!",
+  );
 });

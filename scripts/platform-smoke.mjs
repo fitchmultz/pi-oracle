@@ -2,24 +2,30 @@
 
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const repoRoot = resolve(__dirname, "..");
-const require = createRequire(import.meta.url);
+/** @typedef {typeof import("../platform-smoke.config.mjs").default & import("../platform-smoke.config.mjs").SmokeOptions} Config */
 
-let config;
-try {
-  config = require(resolve(repoRoot, "platform-smoke.config.mjs"));
-  if (config.default) config = config.default;
-} catch (error) {
-  config = null;
+/** @param {Config | { default: Config }} mod */
+function configFromModule(mod) {
+  return "default" in mod ? mod.default : mod;
 }
 
-function printHelp() {
+/** @returns {Promise<Config | null>} */
+async function loadConfig() {
+  try {
+    return configFromModule(await import("../platform-smoke.config.mjs"));
+  } catch {
+    return null;
+  }
+}
+
+/** @param {Config | null} config */
+function printHelp(config) {
   const smoke = config?.realSmoke;
   console.log(`Usage: node scripts/platform-smoke.mjs <command> [options]
 
@@ -62,7 +68,9 @@ Environment:
 `);
 }
 
+/** @param {string[]} argv */
 function parseArgs(argv) {
+  /** @type {{command: "run" | "doctor" | "help" | null, target: string | null, suite: string | null}} */
   const args = { command: null, target: null, suite: null };
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -74,105 +82,139 @@ function parseArgs(argv) {
       args.command = arg;
       continue;
     }
-    if (arg === "--target" && i + 1 < argv.length) {
-      args.target = argv[i + 1];
+    const value = argv[i + 1];
+    if ((arg === "--target" || arg === "--suite") && value !== undefined) {
+      args[arg === "--target" ? "target" : "suite"] = value;
       i += 1;
       continue;
     }
-    if (arg === "--suite" && i + 1 < argv.length) {
-      args.suite = argv[i + 1];
-      i += 1;
-      continue;
-    }
-    throw new Error(`unknown argument: ${arg}`);
+    throw new Error(`unknown argument: ${String(arg)}`);
   }
   return args;
 }
 
+/** @param {string} value */
 function splitCsv(value) {
-  return value.split(",").map((part) => part.trim()).filter(Boolean);
+  return value
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
 }
 
-function validateSelection(targets, suites) {
+/**
+ * @param {import("../platform-smoke.config.mjs").SmokeOptions} config
+ * @param {string[]} targets
+ * @param {string[]} suites
+ */
+function validateSelection(config, targets, suites) {
   const supportedTargets = new Set(config.requiredTargets ?? ["ubuntu"]);
   const supportedSuites = new Set(config.requiredSuites ?? ["platform-build"]);
   for (const target of targets) {
-    if (!supportedTargets.has(target)) throw new Error(`unsupported target: ${target}`);
+    if (!supportedTargets.has(target)) {
+      throw new Error(`unsupported target: ${target}`);
+    }
   }
   for (const suite of suites) {
-    if (!supportedSuites.has(suite)) throw new Error(`unsupported suite: ${suite}`);
+    if (!supportedSuites.has(suite)) {
+      throw new Error(`unsupported suite: ${suite}`);
+    }
   }
 }
 
-async function runDoctor(targets) {
-  const { runDoctor } = await import("./platform-smoke/doctor.mjs");
-  await runDoctor({ ...config, requiredTargets: targets });
+/**
+ * @param {string} inputDir
+ * @param {string} tarball
+ */
+function retainCandidate(inputDir, tarball) {
+  const candidate = resolve(inputDir, "candidate");
+  copyFileSync(resolve(tarball), candidate);
+  const sha256 = createHash("sha256").update(readFileSync(candidate)).digest("hex");
+  const expected = process.env.PI_ORACLE_RELEASE_SHA256;
+  if (expected !== undefined && expected !== "" && sha256 !== expected) {
+    throw new Error("Retained release candidate checksum changed");
+  }
+  console.log(`Retained release candidate SHA-256: ${sha256}`);
+  return { path: relative(repoRoot, candidate).split(sep).join("/"), sha256 };
 }
 
-async function runTarget(targetName, suites, singleSuite) {
-  const { runTargetSuite, runTargetSuites } = await import("./platform-smoke/targets.mjs");
-  if (singleSuite) return runTargetSuite(config, targetName, suites[0]);
-  return runTargetSuites(config, targetName, suites);
+/**
+ * @param {Config} config
+ * @param {string[]} targets
+ * @param {string[]} suites
+ * @param {string | null} singleSuite
+ */
+async function runTargets(config, targets, suites, singleSuite) {
+  let inputDir;
+  let runConfig = config;
+  try {
+    const tarball = process.env.PI_ORACLE_RELEASE_TARBALL;
+    if (tarball !== undefined && tarball !== "") {
+      // Crabbox syncs nonignored files, but this repository ignores *.tgz.
+      inputDir = mkdtempSync(resolve(repoRoot, ".oracle-release-input-"));
+      runConfig = { ...config, releaseCandidate: retainCandidate(inputDir, tarball) };
+    }
+    const runs = targets.map(async (target) => {
+      console.log(`\n=== Target: ${target} ===`);
+      const { runTargetSuite, runTargetSuites } = await import("./platform-smoke/targets.mjs");
+      return singleSuite === null
+        ? runTargetSuites(runConfig, target, suites)
+        : runTargetSuite(runConfig, target, singleSuite);
+    });
+    // Keep the candidate until every target finishes, then propagate the first rejection in target order.
+    await Promise.allSettled(runs);
+    const results = await Promise.all(runs);
+    if (results.some((result) => !result.ok)) {
+      console.log(
+        "\nOne or more platform smoke suites failed. Check .artifacts/platform-smoke/ for details.",
+      );
+      process.exitCode = 1;
+    }
+  } finally {
+    if (inputDir !== undefined) {
+      rmSync(inputDir, { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * @param {string | null} value
+ * @param {Config} config
+ */
+function selectTargets(value, config) {
+  const targets = value === null || value === "" ? config.requiredTargets : splitCsv(value);
+  if (targets.length === 0) {
+    throw new Error("--target did not resolve to any targets");
+  }
+  return targets;
 }
 
 async function main() {
+  const config = await loadConfig();
   const args = parseArgs(process.argv);
-  if (!args.command || args.command === "help") {
-    printHelp();
+  if (args.command === null || args.command === "help") {
+    printHelp(config);
     process.exit(args.command === "help" ? 0 : 1);
   }
-  if (!config) throw new Error("platform-smoke.config.mjs not found or failed to load");
-
+  if (!config) {
+    throw new Error("platform-smoke.config.mjs not found or failed to load");
+  }
+  const targets = selectTargets(args.target, config);
   if (args.command === "doctor") {
-    const targets = args.target ? splitCsv(args.target) : config.requiredTargets;
-    if (targets.length === 0) throw new Error("--target did not resolve to any targets");
-    validateSelection(targets, config.requiredSuites);
-    await runDoctor(targets);
+    validateSelection(config, targets, config.requiredSuites);
+    const { runDoctor } = await import("./platform-smoke/doctor.mjs");
+    await runDoctor({ ...config, requiredTargets: targets });
     return;
   }
-
-  if (args.command === "run") {
-    const targets = args.target ? splitCsv(args.target) : config.requiredTargets;
-    const suites = args.suite ? [args.suite] : config.requiredSuites;
-    if (targets.length === 0) throw new Error("--target did not resolve to any targets");
-    if (suites.length === 0) throw new Error("--suite did not resolve to any suites");
-    validateSelection(targets, suites);
-    let inputDir;
-    try {
-      if (process.env.PI_ORACLE_RELEASE_TARBALL) {
-        // Crabbox syncs nonignored files, but this repository ignores *.tgz.
-        inputDir = mkdtempSync(resolve(repoRoot, ".oracle-release-input-"));
-        const candidate = resolve(inputDir, "candidate");
-        copyFileSync(resolve(process.env.PI_ORACLE_RELEASE_TARBALL), candidate);
-        const sha256 = createHash("sha256").update(readFileSync(candidate)).digest("hex");
-        if (process.env.PI_ORACLE_RELEASE_SHA256 && sha256 !== process.env.PI_ORACLE_RELEASE_SHA256) {
-          throw new Error("Retained release candidate checksum changed");
-        }
-        config.releaseCandidate = {
-          path: relative(repoRoot, candidate).split(sep).join("/"),
-          sha256,
-        };
-        console.log(`Retained release candidate SHA-256: ${config.releaseCandidate.sha256}`);
-      }
-      const outcomes = await Promise.allSettled(targets.map(async (target) => {
-        console.log(`\n=== Target: ${target} ===`);
-        return { target, result: await runTarget(target, suites, Boolean(args.suite)) };
-      }));
-      const failure = outcomes.find((outcome) => outcome.status === "rejected");
-      if (failure) throw failure.reason;
-      const results = outcomes.map((outcome) => outcome.value);
-      if (results.some(({ result }) => !result.ok)) {
-        console.log("\nOne or more platform smoke suites failed. Check .artifacts/platform-smoke/ for details.");
-        process.exitCode = 1;
-      }
-    } finally {
-      if (inputDir) rmSync(inputDir, { recursive: true, force: true });
-    }
-    return;
+  const singleSuite = args.suite === "" ? null : args.suite;
+  const suites = singleSuite === null ? config.requiredSuites : [singleSuite];
+  if (suites.length === 0) {
+    throw new Error("--suite did not resolve to any suites");
   }
+  validateSelection(config, targets, suites);
+  await runTargets(config, targets, suites, singleSuite);
 }
 
-main().catch((error) => {
+main().catch((/** @type {unknown} */ error) => {
   console.error(error instanceof Error ? error.message : String(error));
   process.exit(1);
 });

@@ -1,10 +1,18 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { probeProviderAuthInPage } from "../auth.ts";
+import * as v from "valibot";
+import { authProbeFields, probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { ChatGptTier } from "../config.ts";
 import {
+  parsePage,
+  parseSelector,
+  parseInjection,
+  parseAlertCount,
+  parseUpload,
+  turnFields,
+  artifactFields,
   CHATGPT_UPLOAD_TIMEOUT_MS,
   DEFAULT_UI_WAIT_MS,
   READ_TURN_MARKDOWN_JS,
@@ -19,7 +27,12 @@ import {
   waitForPageFn,
   waitUntil,
 } from "./common.ts";
-import type { DownloadedArtifact, ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
+import type {
+  DownloadedArtifact,
+  ProviderDriver,
+  ProviderRunContext,
+  ProviderRunResult,
+} from "./types.ts";
 
 export const CHATGPT_TIER_STEP: Readonly<Record<ChatGptTier, number>> = Object.freeze({
   instant: 0,
@@ -37,26 +50,46 @@ const CHATGPT_TIER_ANNOUNCEMENT_RE: Readonly<Record<ChatGptTier, RegExp>> = Obje
   pro: /\bpro\b/i,
 });
 
-interface ChatGptBaseline {
-  headingCount: number;
-  copyCount: number;
-  alertCount: number;
+const parseBaseline = v.parser(
+  v.object({
+    headingCount: v.number(),
+    copyCount: v.number(),
+    alertCount: v.number(),
+  }),
+);
+const parseSlider = v.parser(
+  v.object({
+    found: v.boolean(),
+    min: v.nullable(v.number()),
+    max: v.nullable(v.number()),
+    now: v.nullable(v.number()),
+    announcement: v.exactOptional(v.string()),
+  }),
+);
+export type ChatGptSliderState = ReturnType<typeof parseSlider>;
+const parseCandidates = v.parser(
+  v.array(v.object({ ...artifactFields, kind: v.picklist(["preview", "direct"]) })),
+);
+const parseTurn = v.parser(
+  v.object({ ...turnFields, headingCount: v.number(), copyCount: v.number() }),
+);
+type ChatGptTurnSnapshot = ReturnType<typeof parseTurn>;
+
+function finite(value: number | null): value is number {
+  return value !== null && Number.isFinite(value);
 }
 
-export interface ChatGptSliderState {
-  found: boolean;
-  min: number | null;
-  max: number | null;
-  now: number | null;
-  announcement?: string;
-}
-
-export function verifyChatGptSliderBounds(state: ChatGptSliderState, tier: ChatGptTier): { min: number; max: number; now: number } {
+export function verifyChatGptSliderBounds(
+  state: ChatGptSliderState,
+  tier: ChatGptTier,
+): { min: number; max: number; now: number } {
   if (!state.found) {
     throw new Error(`ChatGPT model power slider not found while selecting tier "${tier}".`);
   }
-  if (state.min === null || state.max === null || state.now === null || !Number.isFinite(state.min) || !Number.isFinite(state.max) || !Number.isFinite(state.now)) {
-    throw new Error(`ChatGPT model power slider reported missing ARIA numeric bounds while selecting tier "${tier}".`);
+  if (!finite(state.min) || !finite(state.max) || !finite(state.now)) {
+    throw new Error(
+      `ChatGPT model power slider reported missing ARIA numeric bounds while selecting tier "${tier}".`,
+    );
   }
   // Reject unknown picker variants (e.g. 3-tier 0..2 or 6-tier 0..5) instead of guessing step numbers.
   if (state.min !== 0 || state.max !== 4) {
@@ -77,27 +110,21 @@ export function verifyChatGptSliderSelected(state: ChatGptSliderState, tier: Cha
   const bounds = verifyChatGptSliderBounds(state, tier);
   const targetStep = CHATGPT_TIER_STEP[tier];
   if (bounds.now !== targetStep) {
-    throw new Error(`Failed to select ChatGPT tier "${tier}": slider stayed at step ${bounds.now} (expected ${targetStep}).`);
+    throw new Error(
+      `Failed to select ChatGPT tier "${tier}": slider stayed at step ${bounds.now} (expected ${targetStep}).`,
+    );
   }
   const announcement = state.announcement?.trim() ?? "";
-  if (!announcement) {
-    throw new Error(`ChatGPT tier "${tier}" at step ${targetStep} had no accessible tier announcement.`);
+  if (announcement === "") {
+    throw new Error(
+      `ChatGPT tier "${tier}" at step ${targetStep} had no accessible tier announcement.`,
+    );
   }
   if (!CHATGPT_TIER_ANNOUNCEMENT_RE[tier].test(announcement)) {
     throw new Error(
       `ChatGPT tier "${tier}" announcement mismatch at step ${targetStep}: got "${announcement}".`,
     );
   }
-}
-
-interface ChatGptTurnSnapshot {
-  url: string;
-  headingCount: number;
-  copyCount: number;
-  isGenerating: boolean;
-  latestText: string;
-  latestArtifactCount: number;
-  errorBanner?: string;
 }
 
 const READ_ASSISTANT_TURNS_JS = `
@@ -109,8 +136,11 @@ const READ_ASSISTANT_TURNS_JS = `
     Array.from(assistantTurn(heading)?.querySelectorAll('button[aria-label="Copy"]') || [])
   ));`;
 
-async function readBaseline(session: BrowserSession, signal: AbortSignal): Promise<ChatGptBaseline> {
-  return session.evalJson<ChatGptBaseline>(
+async function readBaseline(
+  session: BrowserSession,
+  signal: AbortSignal,
+): Promise<ReturnType<typeof parseBaseline>> {
+  return session.evalDecoded(
     `(() => {
       ${READ_ASSISTANT_TURNS_JS}
       const alerts = Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
@@ -122,6 +152,7 @@ async function readBaseline(session: BrowserSession, signal: AbortSignal): Promi
         alertCount: alerts.length,
       });
     })()`,
+    parseBaseline,
     { signal },
   );
 }
@@ -177,12 +208,8 @@ async function selectChatGptTier(
   );
 
   await session.click(modelBtnSelector, { signal });
-  await waitForPageFn(
-    session,
-    `Boolean(document.querySelector('${SLIDER_SELECTOR}'))`,
-    { signal },
-  );
-  let sliderState = await session.evalJson<ChatGptSliderState>(READ_SLIDER_STATE_JS, { signal });
+  await waitForPageFn(session, `Boolean(document.querySelector('${SLIDER_SELECTOR}'))`, { signal });
+  let sliderState = await session.evalDecoded(READ_SLIDER_STATE_JS, parseSlider, { signal });
 
   let bounds: { min: number; max: number; now: number };
   try {
@@ -216,20 +243,20 @@ async function selectChatGptTier(
       ).catch(() => undefined);
     }
 
-    sliderState = await session.evalJson<ChatGptSliderState>(READ_SLIDER_STATE_JS, { signal });
+    sliderState = await session.evalDecoded(READ_SLIDER_STATE_JS, parseSlider, { signal });
   }
 
   try {
     verifyChatGptSliderSelected(sliderState, tier);
   } finally {
     await session.press("Escape", { signal }).catch(() => undefined);
-    await waitForPageFn(
-      session,
-      `!document.querySelector('${SLIDER_SELECTOR}')`,
-      { signal },
-    ).catch(() => undefined);
+    await waitForPageFn(session, `!document.querySelector('${SLIDER_SELECTOR}')`, { signal }).catch(
+      () => undefined,
+    );
   }
-  await log(`Selected ChatGPT tier=${tier} (power slider step ${targetStep}${sliderState.announcement ? `, "${sliderState.announcement}"` : ""}).`);
+  await log(
+    `Selected ChatGPT tier=${tier} (power slider step ${targetStep}${sliderState.announcement !== undefined && sliderState.announcement !== "" ? `, "${sliderState.announcement}"` : ""}).`,
+  );
 }
 
 async function uploadArchive(
@@ -239,7 +266,7 @@ async function uploadArchive(
   log: (line: string) => Promise<void>,
 ): Promise<void> {
   const filename = basename(archivePath);
-  const { selector: inputSelector } = await session.evalJson<{ selector: string }>(
+  const { selector: inputSelector } = await session.evalDecoded(
     `(() => {
       if (document.querySelector('input[type="file"][aria-label="Attach files"]')) {
         return JSON.stringify({ selector: 'input[type="file"][aria-label="Attach files"]' });
@@ -252,28 +279,28 @@ async function uploadArchive(
       }
       return JSON.stringify({ selector: "" });
     })()`,
+    parseSelector,
     { signal },
   );
 
-  if (!inputSelector) {
+  if (inputSelector === "") {
     throw new Error("Could not find ChatGPT file upload input on page.");
   }
 
   await log(`Uploading archive ${filename} via ${inputSelector}`);
-  const { alertCount: baselineAlertCount } = await session.evalJson<{ alertCount: number }>(
+  const { alertCount: baselineAlertCount } = await session.evalDecoded(
     `(() => JSON.stringify({ alertCount: document.querySelectorAll('[role="alert"]').length }))()`,
+    parseAlertCount,
     { signal },
   );
-  await session.upload(inputSelector, archivePath, { signal, timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS });
+  await session.upload(inputSelector, archivePath, {
+    signal,
+    timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS,
+  });
 
   await waitUntil<boolean>(
     async () => {
-      const ready = await session.evalJson<{
-        attached: boolean;
-        uploading: boolean;
-        formText: string;
-        newAlerts: string[];
-      }>(
+      const ready = await session.evalDecoded(
         `((name, baseAlerts) => {
           const form = document.querySelector("form") || document.body;
           const removeBtn = Array.from(form.querySelectorAll('button[aria-label^="Remove "]')).find((btn) =>
@@ -293,13 +320,24 @@ async function uploadArchive(
             newAlerts,
           });
         })(${JSON.stringify(filename)}, ${baselineAlertCount})`,
+        parseUpload,
         { signal },
       );
-      const uploadErr = detectUploadErrorText({ formText: ready.formText, newAlerts: ready.newAlerts });
-      if (uploadErr) throw new Error(`ChatGPT rejected archive upload: ${uploadErr}`);
+      const uploadErr = detectUploadErrorText({
+        formText: ready.formText,
+        newAlerts: ready.newAlerts,
+      });
+      if (uploadErr !== undefined) {
+        throw new Error(`ChatGPT rejected archive upload: ${uploadErr}`);
+      }
       return ready.attached && !ready.uploading ? true : undefined;
     },
-    { timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `ChatGPT archive attachment (${filename})` },
+    {
+      timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS,
+      pollMs: 1_000,
+      signal,
+      description: `ChatGPT archive attachment (${filename})`,
+    },
   );
   await log(`Confirmed archive attached: ${filename}`);
 }
@@ -310,7 +348,7 @@ async function fillAndSendPrompt(
   signal: AbortSignal,
 ): Promise<void> {
   // Set multi-line content into ProseMirror reliably via focused insertText / DataTransfer paste fallback.
-  const injected = await session.evalJson<{ ok: boolean; reason?: string }>(
+  const injected = await session.evalDecoded(
     `((text) => {
       const el =
         document.querySelector('#prompt-textarea') ||
@@ -336,11 +374,12 @@ async function fillAndSendPrompt(
       }
       return JSON.stringify({ ok: (el.innerText || el.textContent || "").trim().length > 0 });
     })(${JSON.stringify(prompt)})`,
+    parseInjection,
     { signal },
   );
 
   if (!injected.ok) {
-    await session.fill('#prompt-textarea', prompt, { signal });
+    await session.fill("#prompt-textarea", prompt, { signal });
   }
 
   const sendCandidateExpr = `['button[data-testid="send-button"]','button[aria-label="Send prompt"]','button[aria-label="Send"]','form button[type="submit"]']`;
@@ -349,7 +388,7 @@ async function fillAndSendPrompt(
     `${sendCandidateExpr}.some((s) => { const b = document.querySelector(s); return Boolean(b && !b.disabled && b.offsetParent !== null); })`,
     { signal },
   );
-  const { selector: sendSelector } = await session.evalJson<{ selector: string }>(
+  const { selector: sendSelector } = await session.evalDecoded(
     `(() => {
       for (const sel of ${sendCandidateExpr}) {
         const btn = document.querySelector(sel);
@@ -359,9 +398,12 @@ async function fillAndSendPrompt(
       }
       return JSON.stringify({ selector: "" });
     })()`,
+    parseSelector,
     { signal },
   );
-  if (!sendSelector) throw new Error("Could not locate enabled ChatGPT Send button.");
+  if (sendSelector === "") {
+    throw new Error("Could not locate enabled ChatGPT Send button.");
+  }
 
   await session.click(sendSelector, { signal });
 }
@@ -372,7 +414,7 @@ async function readTurnSnapshot(
   baselineAlerts: number,
   signal: AbortSignal,
 ): Promise<ChatGptTurnSnapshot> {
-  return session.evalJson<ChatGptTurnSnapshot>(
+  return session.evalDecoded(
     `((baseHeadings, baseAlerts) => {
       ${READ_ASSISTANT_TURNS_JS}
       const stopBtn = Array.from(document.querySelectorAll(
@@ -425,8 +467,41 @@ async function readTurnSnapshot(
         errorBanner: errorEl || undefined,
       });
     })(${baselineHeadings}, ${baselineAlerts})`,
+    parseTurn,
     { signal },
   );
+}
+
+async function previewDownloadSelector(
+  session: BrowserSession,
+  index: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const findDownload = () =>
+    session.evalDecoded(
+      `((idx) => {
+      const preview = document.querySelector('[data-oracle-preview-idx="' + idx + '"]');
+      const wrapper = preview?.closest("div") || preview?.parentElement;
+      const dl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
+      if (!dl) return JSON.stringify({ selector: "" });
+      dl.setAttribute("data-oracle-dl-idx", String(idx));
+      return JSON.stringify({ selector: '[data-oracle-dl-idx="' + idx + '"]' });
+    })(${index})`,
+      parseSelector,
+      { signal },
+    );
+  // Tag the control before hovering, then retry if the preview exposes it only on hover.
+  const { selector } = await findDownload();
+  await session.hover(`[data-oracle-preview-idx="${index}"]`, { signal }).catch(() => undefined);
+  if (selector !== "") {
+    return selector;
+  }
+  await waitForPageFn(
+    session,
+    `Boolean(document.querySelector('[data-oracle-preview-idx="${index}"]')?.closest("div")?.querySelector('button[aria-label="Download file"], a[download]'))`,
+    { signal },
+  ).catch(() => undefined);
+  return (await findDownload()).selector;
 }
 
 async function downloadArtifacts(
@@ -437,7 +512,7 @@ async function downloadArtifacts(
   log: (line: string) => Promise<void>,
 ): Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }> {
   // Scope artifact discovery strictly to the latest assistant turn so user-turn upload cards are excluded.
-  const candidates = await session.evalJson<Array<{ index: number; rawName: string; kind: "preview" | "direct" }>>(
+  const candidates = await session.evalDecoded(
     `((baseHeadings) => {
       const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')).filter((el) =>
         /^ChatGPT said:/i.test((el.textContent || "").trim())
@@ -478,71 +553,39 @@ async function downloadArtifacts(
       }
       return JSON.stringify(items);
     })(${baselineHeadings})`,
+    parseCandidates,
     { signal },
   );
 
-  if (candidates.length === 0) return { artifacts: [], warnings: [] };
+  if (candidates.length === 0) {
+    return { artifacts: [], warnings: [] };
+  }
 
   await mkdir(artifactsDir, { recursive: true, mode: 0o700 });
   const usedNames = new Set<string>();
   const artifacts: DownloadedArtifact[] = [];
   const warnings: string[] = [];
 
-  for (let i = 0; i < candidates.length; i += 1) {
+  for (const [i, candidate] of candidates.entries()) {
     signal.throwIfAborted();
-    const candidate = candidates[i]!;
     const safeName = sanitizeArtifactName(candidate.rawName, i, usedNames);
     const destPath = join(artifactsDir, safeName);
 
     try {
-      let finalSelector = candidate.kind === "direct" ? `[data-oracle-dl-idx="${candidate.index}"]` : "";
-      if (candidate.kind === "preview") {
-        // Tag the target preview button & reveal its sibling Download button so native agent-browser download clicks it cleanly.
-        const { selector: dlSelector } = await session.evalJson<{ selector: string }>(
-          `((idx) => {
-            const preview = document.querySelector('[data-oracle-preview-idx="' + idx + '"]');
-            if (!preview) return JSON.stringify({ selector: "" });
-            const wrapper = preview.closest("div") || preview.parentElement;
-            const dl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
-            if (dl) {
-              dl.setAttribute("data-oracle-dl-idx", String(idx));
-              return JSON.stringify({ selector: '[data-oracle-dl-idx="' + idx + '"]' });
-            }
-            return JSON.stringify({ selector: "" });
-          })(${candidate.index})`,
-          { signal },
-        );
+      const finalSelector =
+        candidate.kind === "direct"
+          ? `[data-oracle-dl-idx="${candidate.index}"]`
+          : await previewDownloadSelector(session, candidate.index, signal);
 
-        await session.hover(`[data-oracle-preview-idx="${candidate.index}"]`, { signal }).catch(() => undefined);
-        if (!dlSelector) {
-          await waitForPageFn(
-            session,
-            `Boolean(document.querySelector('[data-oracle-preview-idx="${candidate.index}"]')?.closest("div")?.querySelector('button[aria-label="Download file"], a[download]'))`,
-            { signal },
-          ).catch(() => undefined);
-        }
-
-        finalSelector =
-          dlSelector ||
-          (await session.evalJson<{ selector: string }>(
-            `((idx) => {
-              const preview = document.querySelector('[data-oracle-preview-idx="' + idx + '"]');
-              const wrapper = preview?.closest("div") || preview?.parentElement;
-              const dl = wrapper?.querySelector('button[aria-label="Download file"], a[download]');
-              if (!dl) return JSON.stringify({ selector: "" });
-              dl.setAttribute("data-oracle-dl-idx", String(idx));
-              return JSON.stringify({ selector: '[data-oracle-dl-idx="' + idx + '"]' });
-            })(${candidate.index})`,
-            { signal },
-          )).selector;
-      }
-
-      if (!finalSelector) {
+      if (finalSelector === "") {
         warnings.push(`Could not locate download button for artifact "${safeName}".`);
         continue;
       }
 
-      await session.download(finalSelector, destPath, { signal, timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS });
+      await session.download(finalSelector, destPath, {
+        signal,
+        timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS,
+      });
       if (!existsSync(destPath)) {
         warnings.push(`Download command completed without writing "${safeName}".`);
         continue;
@@ -551,7 +594,9 @@ async function downloadArtifacts(
       artifacts.push({ name: safeName, path: destPath, bytes, sha256 });
       await log(`Downloaded artifact ${safeName} (${bytes} bytes).`);
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (signal.aborted) {
+        throw error;
+      }
       const msg = error instanceof Error ? error.message : String(error);
       warnings.push(`Failed to download artifact "${safeName}": ${msg}`);
     }
@@ -563,8 +608,18 @@ async function downloadArtifacts(
 
 export const chatgptDriver: ProviderDriver = {
   async run(ctx: ProviderRunContext): Promise<ProviderRunResult> {
-    const { job, session, prompt, archivePath, artifactsDir, signal, onPhase, onConversation, onArchiveUploaded, log } =
-      ctx;
+    const {
+      job,
+      session,
+      prompt,
+      archivePath,
+      artifactsDir,
+      signal,
+      onPhase,
+      onConversation,
+      onArchiveUploaded,
+      log,
+    } = ctx;
     const targetUrl = job.chatUrl ?? "https://chatgpt.com/";
     const tier: ChatGptTier = job.tier ?? "pro";
 
@@ -575,14 +630,15 @@ export const chatgptDriver: ProviderDriver = {
     let retriedOutage = false;
     const auth = await waitUntil(
       async () => {
-        const probe = await probeProviderAuthInPage(session, "chatgpt", signal);
-        const page = await session.evalJson<{ url: string; bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
+        const probe = authProbeFields(await probeProviderAuthInPage(session, "chatgpt", signal));
+        const page = await session.evalDecoded(
           `(() => JSON.stringify({
             url: location.href,
             bodyText: (document.body?.innerText || "").slice(0, 2000),
             hasComposer: Boolean(document.querySelector('#prompt-textarea, [aria-label="Ask ChatGPT"], form [contenteditable="true"]')),
             hasModelButton: Boolean(document.querySelector('button[aria-label="Select ChatGPT model"]')),
           }))()`,
+          parsePage,
           { signal },
         );
         const state = classifyPageReadiness({
@@ -593,25 +649,34 @@ export const chatgptDriver: ProviderDriver = {
           hasComposer: page.hasComposer,
           hasModelButton: page.hasModelButton,
         });
-        if (state === "ready") return probe;
+        if (state === "ready") {
+          return probe;
+        }
         if (state === "login_required") {
           throw new Error("ChatGPT session is not signed in. Run /oracle-auth chatgpt and retry.");
         }
         if (state === "challenge") {
-          throw new Error("ChatGPT presented a human verification/Cloudflare challenge. Run /oracle-auth chatgpt to refresh the session.");
+          throw new Error(
+            "ChatGPT presented a human verification/Cloudflare challenge. Run /oracle-auth chatgpt to refresh the session.",
+          );
         }
         if (state === "outage") {
           if (!retriedOutage) {
             retriedOutage = true;
             await log("Detected transient ChatGPT outage/rate-limit page; reloading once.");
             await session.open(targetUrl, { signal });
-            return undefined;
+            return;
           }
           throw new Error("ChatGPT page reported a transient outage or rate limit after reload.");
         }
-        return undefined;
+        return;
       },
-      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 1_000, signal, description: "ChatGPT session readiness" },
+      {
+        timeoutMs: DEFAULT_UI_WAIT_MS,
+        pollMs: 1_000,
+        signal,
+        description: "ChatGPT session readiness",
+      },
     );
     await log(`Verified ChatGPT auth (${auth.accountHint ?? "signed in"}).`);
 
@@ -620,7 +685,7 @@ export const chatgptDriver: ProviderDriver = {
     await onPhase("selecting_model");
     await selectChatGptTier(session, tier, signal, log);
 
-    if (archivePath) {
+    if (archivePath !== undefined && archivePath !== "") {
       await onPhase("uploading");
       await uploadArchive(session, archivePath, signal, log);
     }
@@ -634,7 +699,12 @@ export const chatgptDriver: ProviderDriver = {
     const isFollowUp = Boolean(job.chatUrl);
     await waitUntil<boolean>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.headingCount, baseline.alertCount, signal);
+        const snap = await readTurnSnapshot(
+          session,
+          baseline.headingCount,
+          baseline.alertCount,
+          signal,
+        );
         if (
           isSendAccepted({
             isFollowUp,
@@ -646,9 +716,14 @@ export const chatgptDriver: ProviderDriver = {
         ) {
           return true;
         }
-        return undefined;
+        return;
       },
-      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 500, signal, description: "ChatGPT prompt submission acknowledgement" },
+      {
+        timeoutMs: DEFAULT_UI_WAIT_MS,
+        pollMs: 500,
+        signal,
+        description: "ChatGPT prompt submission acknowledgement",
+      },
     );
     await onArchiveUploaded();
 
@@ -658,14 +733,19 @@ export const chatgptDriver: ProviderDriver = {
 
     const finalSnap = await waitUntil<ChatGptTurnSnapshot>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.headingCount, baseline.alertCount, signal);
+        const snap = await readTurnSnapshot(
+          session,
+          baseline.headingCount,
+          baseline.alertCount,
+          signal,
+        );
         const conv = extractChatGptConversation(snap.url);
-        if (conv.conversationId && conv.chatUrl !== recordedUrl) {
+        if (conv.conversationId !== undefined && conv.chatUrl !== recordedUrl) {
           recordedUrl = conv.chatUrl;
           await onConversation(conv);
         }
 
-        if (snap.errorBanner && !snap.isGenerating) {
+        if (snap.errorBanner !== undefined && snap.errorBanner !== "" && !snap.isGenerating) {
           throw new Error(`ChatGPT error: ${snap.errorBanner}`);
         }
 
@@ -682,7 +762,9 @@ export const chatgptDriver: ProviderDriver = {
         if (ready) {
           if (signature === lastSignature) {
             stablePolls += 1;
-            if (stablePolls >= 2) return snap;
+            if (stablePolls >= 2) {
+              return snap;
+            }
           } else {
             lastSignature = signature;
             stablePolls = 1;
@@ -691,7 +773,7 @@ export const chatgptDriver: ProviderDriver = {
           lastSignature = signature;
           stablePolls = 0;
         }
-        return undefined;
+        return;
       },
       {
         timeoutMs: job.workerConfig.completionTimeoutMs,

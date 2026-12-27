@@ -1,10 +1,18 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { probeProviderAuthInPage } from "../auth.ts";
+import * as v from "valibot";
+import { authProbeFields, probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { GrokMode } from "../config.ts";
 import {
+  parsePage,
+  parseSelector,
+  parseInjection,
+  parseAlertCount,
+  parseUpload,
+  turnFields,
+  artifactFields,
   DEFAULT_UI_WAIT_MS,
   GROK_STOP_LABEL_PATTERN,
   READ_TURN_MARKDOWN_JS,
@@ -20,7 +28,12 @@ import {
   waitForPageFn,
   waitUntil,
 } from "./common.ts";
-import type { DownloadedArtifact, ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
+import type {
+  DownloadedArtifact,
+  ProviderDriver,
+  ProviderRunContext,
+  ProviderRunResult,
+} from "./types.ts";
 
 export const GROK_MODE_LABEL: Readonly<Record<GrokMode, string>> = Object.freeze({
   auto: "Auto",
@@ -30,23 +43,23 @@ export const GROK_MODE_LABEL: Readonly<Record<GrokMode, string>> = Object.freeze
   heavy: "Heavy",
 });
 
-interface GrokBaseline {
-  responseCount: number;
-  alertCount: number;
-}
+const parseBaseline = v.parser(v.object({ responseCount: v.number(), alertCount: v.number() }));
+const parseLabel = v.parser(v.object({ label: v.string() }));
+const parseMenu = v.parser(v.object({ found: v.boolean(), available: v.array(v.string()) }));
+const parseModel = v.parser(
+  v.object({ url: v.string(), modelLabel: v.string(), paywall: v.boolean() }),
+);
+const parseTurn = v.parser(
+  v.object({ ...turnFields, responseCount: v.number(), latestCopyReady: v.boolean() }),
+);
+type GrokTurnSnapshot = ReturnType<typeof parseTurn>;
+const parseCandidates = v.parser(v.array(v.object(artifactFields)));
 
-interface GrokTurnSnapshot {
-  url: string;
-  responseCount: number;
-  latestCopyReady: boolean;
-  isGenerating: boolean;
-  latestText: string;
-  latestArtifactCount: number;
-  errorBanner?: string;
-}
-
-async function readBaseline(session: BrowserSession, signal: AbortSignal): Promise<GrokBaseline> {
-  return session.evalJson<GrokBaseline>(
+async function readBaseline(
+  session: BrowserSession,
+  signal: AbortSignal,
+): Promise<ReturnType<typeof parseBaseline>> {
+  return session.evalDecoded(
     `(() => {
       const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
         Boolean(el.querySelector('[data-testid="assistant-message"]'))
@@ -59,6 +72,7 @@ async function readBaseline(session: BrowserSession, signal: AbortSignal): Promi
         alertCount: alerts.length,
       });
     })()`,
+    parseBaseline,
     { signal },
   );
 }
@@ -70,15 +84,16 @@ async function selectGrokMode(
   log: (line: string) => Promise<void>,
 ): Promise<void> {
   const targetLabel = GROK_MODE_LABEL[mode];
-  const { label: currentLabel } = await session.evalJson<{ label: string }>(
+  const { label: currentLabel } = await session.evalDecoded(
     `(() => {
       const btn = document.querySelector('button[aria-label^="Model:"]');
       return JSON.stringify({ label: btn?.getAttribute("aria-label") || "" });
     })()`,
+    parseLabel,
     { signal },
   );
 
-  if (!currentLabel) {
+  if (currentLabel === "") {
     throw new Error("Could not find Grok model selector button on page.");
   }
 
@@ -94,7 +109,7 @@ async function selectGrokMode(
     { signal },
   );
 
-  const clicked = await session.evalJson<{ found: boolean; available: string[] }>(
+  const clicked = await session.evalDecoded(
     `((target) => {
       const items = Array.from(document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"]'));
       const available = [];
@@ -109,13 +124,15 @@ async function selectGrokMode(
       }
       return JSON.stringify({ found: false, available });
     })(${JSON.stringify(targetLabel)})`,
+    parseMenu,
     { signal },
   );
 
   if (!clicked.found) {
+    const available = clicked.available.join(", ");
     await session.press("Escape", { signal }).catch(() => undefined);
     throw new Error(
-      `Grok mode "${mode}" (${targetLabel}) not found in model menu (available: ${clicked.available.join(", ") || "none"}).`,
+      `Grok mode "${mode}" (${targetLabel}) not found in model menu (available: ${available === "" ? "none" : available}).`,
     );
   }
 
@@ -132,7 +149,7 @@ async function selectGrokMode(
   ).catch(() => undefined);
 
   // Detect subscription/paywall redirect (e.g. Heavy on non-SuperGrok-Heavy accounts redirects to #subscribe).
-  const postState = await session.evalJson<{ url: string; modelLabel: string; paywall: boolean }>(
+  const postState = await session.evalDecoded(
     `(() => {
       const btn = document.querySelector('button[aria-label^="Model:"]');
       const dialogText = Array.from(document.querySelectorAll('[role="dialog"]'))
@@ -147,6 +164,7 @@ async function selectGrokMode(
         paywall,
       });
     })()`,
+    parseModel,
     { signal },
   );
 
@@ -158,7 +176,7 @@ async function selectGrokMode(
 
   if (!new RegExp(`^Model:\\s*${targetLabel}\\b`, "i").test(postState.modelLabel)) {
     throw new Error(
-      `Grok mode selection did not stick: requested "${targetLabel}", button reports "${postState.modelLabel || "unknown"}".`,
+      `Grok mode selection did not stick: requested "${targetLabel}", button reports "${postState.modelLabel === "" ? "unknown" : postState.modelLabel}".`,
     );
   }
 
@@ -173,20 +191,19 @@ async function uploadArchive(
 ): Promise<void> {
   const filename = basename(archivePath);
   await log(`Uploading archive ${filename} to Grok`);
-  const { alertCount: baselineAlertCount } = await session.evalJson<{ alertCount: number }>(
+  const { alertCount: baselineAlertCount } = await session.evalDecoded(
     `(() => JSON.stringify({ alertCount: document.querySelectorAll('[role="alert"]').length }))()`,
+    parseAlertCount,
     { signal },
   );
-  await session.upload('input[type="file"]', archivePath, { signal, timeoutMs: GROK_UPLOAD_TIMEOUT_MS });
+  await session.upload('input[type="file"]', archivePath, {
+    signal,
+    timeoutMs: GROK_UPLOAD_TIMEOUT_MS,
+  });
 
   await waitUntil<boolean>(
     async () => {
-      const ready = await session.evalJson<{
-        attached: boolean;
-        uploading: boolean;
-        formText: string;
-        newAlerts: string[];
-      }>(
+      const ready = await session.evalDecoded(
         `((name, baseAlerts) => {
           const form = document.querySelector("form") || document.body;
           const removeBtn = Array.from(form.querySelectorAll('button[aria-label^="Remove "]')).find((btn) =>
@@ -206,19 +223,34 @@ async function uploadArchive(
             newAlerts,
           });
         })(${JSON.stringify(filename)}, ${baselineAlertCount})`,
+        parseUpload,
         { signal },
       );
-      const uploadErr = detectUploadErrorText({ formText: ready.formText, newAlerts: ready.newAlerts });
-      if (uploadErr) throw new Error(`Grok rejected archive upload: ${uploadErr}`);
+      const uploadErr = detectUploadErrorText({
+        formText: ready.formText,
+        newAlerts: ready.newAlerts,
+      });
+      if (uploadErr !== undefined) {
+        throw new Error(`Grok rejected archive upload: ${uploadErr}`);
+      }
       return ready.attached && !ready.uploading ? true : undefined;
     },
-    { timeoutMs: GROK_UPLOAD_TIMEOUT_MS, pollMs: 1_000, signal, description: `Grok archive attachment (${filename})` },
+    {
+      timeoutMs: GROK_UPLOAD_TIMEOUT_MS,
+      pollMs: 1_000,
+      signal,
+      description: `Grok archive attachment (${filename})`,
+    },
   );
   await log(`Confirmed Grok archive attached: ${filename}`);
 }
 
-async function fillAndSendPrompt(session: BrowserSession, prompt: string, signal: AbortSignal): Promise<void> {
-  const injected = await session.evalJson<{ ok: boolean }>(
+async function fillAndSendPrompt(
+  session: BrowserSession,
+  prompt: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const injected = await session.evalDecoded(
     `((text) => {
       const el =
         document.querySelector('[aria-label="Message Grok"]') ||
@@ -248,6 +280,7 @@ async function fillAndSendPrompt(session: BrowserSession, prompt: string, signal
       }
       return JSON.stringify({ ok: (el.innerText || el.textContent || "").trim().length > 0 });
     })(${JSON.stringify(prompt)})`,
+    parseInjection,
     { signal },
   );
 
@@ -261,7 +294,7 @@ async function fillAndSendPrompt(session: BrowserSession, prompt: string, signal
     `${submitCandidateExpr}.some((s) => { const b = document.querySelector(s); return Boolean(b && !b.disabled && b.offsetParent !== null); })`,
     { signal },
   );
-  const { selector: submitSelector } = await session.evalJson<{ selector: string }>(
+  const { selector: submitSelector } = await session.evalDecoded(
     `(() => {
       for (const candidate of ${submitCandidateExpr}) {
         const btn = document.querySelector(candidate);
@@ -271,9 +304,12 @@ async function fillAndSendPrompt(session: BrowserSession, prompt: string, signal
       }
       return JSON.stringify({ selector: "" });
     })()`,
+    parseSelector,
     { signal },
   );
-  if (!submitSelector) throw new Error("Could not locate enabled Grok Submit button.");
+  if (submitSelector === "") {
+    throw new Error("Could not locate enabled Grok Submit button.");
+  }
 
   await session.click(submitSelector, { signal });
 }
@@ -284,7 +320,7 @@ async function readTurnSnapshot(
   baselineAlerts: number,
   signal: AbortSignal,
 ): Promise<GrokTurnSnapshot> {
-  return session.evalJson<GrokTurnSnapshot>(
+  return session.evalDecoded(
     `((baseCount, baseAlerts, stopPattern) => {
       const stopRe = new RegExp(stopPattern, "i");
       const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
@@ -338,6 +374,7 @@ async function readTurnSnapshot(
         errorBanner: errorEl || undefined,
       });
     })(${baselineResponses}, ${baselineAlerts}, ${JSON.stringify(GROK_STOP_LABEL_PATTERN)})`,
+    parseTurn,
     { signal },
   );
 }
@@ -350,7 +387,7 @@ async function downloadArtifacts(
   log: (line: string) => Promise<void>,
 ): Promise<{ artifacts: DownloadedArtifact[]; warnings: string[] }> {
   // Scope artifact candidates strictly to the latest assistant response div (excluding user turns and global controls).
-  const candidates = await session.evalJson<Array<{ index: number; rawName: string }>>(
+  const candidates = await session.evalDecoded(
     `((baseCount) => {
       const responses = Array.from(document.querySelectorAll('div[id^="response-"]')).filter((el) =>
         Boolean(el.querySelector('[data-testid="assistant-message"]'))
@@ -369,19 +406,21 @@ async function downloadArtifacts(
         })
       );
     })(${baselineResponses})`,
+    parseCandidates,
     { signal },
   );
 
-  if (candidates.length === 0) return { artifacts: [], warnings: [] };
+  if (candidates.length === 0) {
+    return { artifacts: [], warnings: [] };
+  }
 
   await mkdir(artifactsDir, { recursive: true, mode: 0o700 });
   const usedNames = new Set<string>();
   const artifacts: DownloadedArtifact[] = [];
   const warnings: string[] = [];
 
-  for (let i = 0; i < candidates.length; i += 1) {
+  for (const [i, candidate] of candidates.entries()) {
     signal.throwIfAborted();
-    const candidate = candidates[i]!;
     const safeName = sanitizeArtifactName(candidate.rawName, i, usedNames);
     const destPath = join(artifactsDir, safeName);
     try {
@@ -397,7 +436,9 @@ async function downloadArtifacts(
       artifacts.push({ name: safeName, path: destPath, bytes, sha256 });
       await log(`Downloaded Grok artifact ${safeName} (${bytes} bytes).`);
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (signal.aborted) {
+        throw error;
+      }
       const msg = error instanceof Error ? error.message : String(error);
       warnings.push(`Failed to download Grok artifact "${safeName}": ${msg}`);
     }
@@ -409,8 +450,18 @@ async function downloadArtifacts(
 
 export const grokDriver: ProviderDriver = {
   async run(ctx: ProviderRunContext): Promise<ProviderRunResult> {
-    const { job, session, prompt, archivePath, artifactsDir, signal, onPhase, onConversation, onArchiveUploaded, log } =
-      ctx;
+    const {
+      job,
+      session,
+      prompt,
+      archivePath,
+      artifactsDir,
+      signal,
+      onPhase,
+      onConversation,
+      onArchiveUploaded,
+      log,
+    } = ctx;
     const targetUrl = job.chatUrl ?? "https://grok.com/";
     const mode: GrokMode = job.mode ?? "expert";
 
@@ -421,14 +472,15 @@ export const grokDriver: ProviderDriver = {
     let retriedOutage = false;
     const auth = await waitUntil(
       async () => {
-        const probe = await probeProviderAuthInPage(session, "grok", signal);
-        const page = await session.evalJson<{ url: string; bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
+        const probe = authProbeFields(await probeProviderAuthInPage(session, "grok", signal));
+        const page = await session.evalDecoded(
           `(() => JSON.stringify({
             url: location.href,
             bodyText: (document.body?.innerText || "").slice(0, 2000),
             hasComposer: Boolean(document.querySelector('[aria-label="Message Grok"], form [contenteditable="true"], textarea')),
             hasModelButton: Boolean(document.querySelector('button[aria-label^="Model:"]')),
           }))()`,
+          parsePage,
           { signal },
         );
         const state = classifyPageReadiness({
@@ -439,25 +491,34 @@ export const grokDriver: ProviderDriver = {
           hasComposer: page.hasComposer,
           hasModelButton: page.hasModelButton,
         });
-        if (state === "ready") return probe;
+        if (state === "ready") {
+          return probe;
+        }
         if (state === "login_required") {
           throw new Error("Grok session is not signed in. Run /oracle-auth grok and retry.");
         }
         if (state === "challenge") {
-          throw new Error("Grok presented a human verification/Cloudflare challenge. Run /oracle-auth grok to refresh the session.");
+          throw new Error(
+            "Grok presented a human verification/Cloudflare challenge. Run /oracle-auth grok to refresh the session.",
+          );
         }
         if (state === "outage") {
           if (!retriedOutage) {
             retriedOutage = true;
             await log("Detected transient Grok outage/rate-limit page; reloading once.");
             await session.open(targetUrl, { signal });
-            return undefined;
+            return;
           }
           throw new Error("Grok page reported a transient outage or rate limit after reload.");
         }
-        return undefined;
+        return;
       },
-      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 1_000, signal, description: "Grok session readiness" },
+      {
+        timeoutMs: DEFAULT_UI_WAIT_MS,
+        pollMs: 1_000,
+        signal,
+        description: "Grok session readiness",
+      },
     );
     await log(`Verified Grok auth (${auth.accountHint ?? "signed in"}).`);
 
@@ -466,7 +527,7 @@ export const grokDriver: ProviderDriver = {
     await onPhase("selecting_model");
     await selectGrokMode(session, mode, signal, log);
 
-    if (archivePath) {
+    if (archivePath !== undefined && archivePath !== "") {
       await onPhase("uploading");
       await uploadArchive(session, archivePath, signal, log);
     }
@@ -479,7 +540,12 @@ export const grokDriver: ProviderDriver = {
     const isFollowUp = Boolean(job.chatUrl);
     await waitUntil<boolean>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.responseCount, baseline.alertCount, signal);
+        const snap = await readTurnSnapshot(
+          session,
+          baseline.responseCount,
+          baseline.alertCount,
+          signal,
+        );
         if (
           isSendAccepted({
             isFollowUp,
@@ -491,9 +557,14 @@ export const grokDriver: ProviderDriver = {
         ) {
           return true;
         }
-        return undefined;
+        return;
       },
-      { timeoutMs: DEFAULT_UI_WAIT_MS, pollMs: 500, signal, description: "Grok prompt submission acknowledgement" },
+      {
+        timeoutMs: DEFAULT_UI_WAIT_MS,
+        pollMs: 500,
+        signal,
+        description: "Grok prompt submission acknowledgement",
+      },
     );
     await onArchiveUploaded();
 
@@ -503,14 +574,19 @@ export const grokDriver: ProviderDriver = {
 
     const finalSnap = await waitUntil<GrokTurnSnapshot>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.responseCount, baseline.alertCount, signal);
+        const snap = await readTurnSnapshot(
+          session,
+          baseline.responseCount,
+          baseline.alertCount,
+          signal,
+        );
         const conv = canonicalizeGrokUrl(snap.url);
-        if (conv.conversationId && conv.chatUrl !== recordedUrl) {
+        if (conv.conversationId !== undefined && conv.chatUrl !== recordedUrl) {
           recordedUrl = conv.chatUrl;
           await onConversation(conv);
         }
 
-        if (snap.errorBanner && !snap.isGenerating) {
+        if (snap.errorBanner !== undefined && snap.errorBanner !== "" && !snap.isGenerating) {
           throw new Error(`Grok error: ${snap.errorBanner}`);
         }
 
@@ -527,7 +603,9 @@ export const grokDriver: ProviderDriver = {
         if (ready) {
           if (signature === lastSignature) {
             stablePolls += 1;
-            if (stablePolls >= 2) return snap;
+            if (stablePolls >= 2) {
+              return snap;
+            }
           } else {
             lastSignature = signature;
             stablePolls = 1;
@@ -536,7 +614,7 @@ export const grokDriver: ProviderDriver = {
           lastSignature = signature;
           stablePolls = 0;
         }
-        return undefined;
+        return;
       },
       {
         timeoutMs: job.workerConfig.completionTimeoutMs,

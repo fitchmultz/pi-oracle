@@ -9,6 +9,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { expectRecord, parseRecord } from "../support.ts";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import { unpackTar } from "modern-tar";
 import {
@@ -37,7 +39,7 @@ import {
   normalizeProvider,
 } from "../../extensions/oracle/config.ts";
 
-test("config only accepts canonical providers, ChatGPT tiers, and Grok modes", () => {
+await test("config only accepts canonical providers, ChatGPT tiers, and Grok modes", () => {
   assert.equal(normalizeProvider("ChatGPT"), "chatgpt");
   assert.equal(normalizeProvider("GROK"), "grok");
   assert.equal(normalizeProvider(undefined, "grok"), "grok");
@@ -64,7 +66,7 @@ test("config only accepts canonical providers, ChatGPT tiers, and Grok modes", (
   }
 });
 
-test("config reads global and trust-gated project config while blocking privileged project keys", async (t) => {
+await test("config reads global and trust-gated project config while blocking privileged project keys", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-cfg-test-"));
   const agentDir = join(root, "agent");
   const projectDir = join(root, "project");
@@ -72,7 +74,10 @@ test("config reads global and trust-gated project config while blocking privileg
   await mkdir(join(projectDir, ".pi"), { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  assert.deepEqual(loadOracleConfig(projectDir, { agentDir, projectTrusted: true }), DEFAULT_ORACLE_CONFIG);
+  assert.deepEqual(
+    loadOracleConfig(projectDir, { agentDir, projectTrusted: true }),
+    DEFAULT_ORACLE_CONFIG,
+  );
 
   await writeFile(
     join(agentDir, "oracle.json"),
@@ -109,7 +114,7 @@ test("config reads global and trust-gated project config while blocking privileg
   assert.equal(trusted.browser.executablePath, undefined);
 });
 
-test("config resolves data/jobs/state paths dynamically from env overrides", () => {
+await test("config resolves data/jobs/state paths dynamically from env overrides", () => {
   const prevData = process.env.PI_ORACLE_DATA_DIR;
   const prevJobs = process.env.PI_ORACLE_JOBS_DIR;
   const prevAgent = process.env.PI_CODING_AGENT_DIR;
@@ -127,17 +132,26 @@ test("config resolves data/jobs/state paths dynamically from env overrides", () 
     process.env.PI_CODING_AGENT_DIR = "~/custom-oracle-agent";
     assert.equal(getOracleJobsDir(), join(homedir(), "custom-oracle-agent", "oracle", "jobs"));
   } finally {
-    if (prevData === undefined) delete process.env.PI_ORACLE_DATA_DIR;
-    else process.env.PI_ORACLE_DATA_DIR = prevData;
-    if (prevJobs === undefined) delete process.env.PI_ORACLE_JOBS_DIR;
-    else process.env.PI_ORACLE_JOBS_DIR = prevJobs;
-    if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    if (prevData === undefined) {
+      delete process.env.PI_ORACLE_DATA_DIR;
+    } else {
+      process.env.PI_ORACLE_DATA_DIR = prevData;
+    }
+    if (prevJobs === undefined) {
+      delete process.env.PI_ORACLE_JOBS_DIR;
+    } else {
+      process.env.PI_ORACLE_JOBS_DIR = prevJobs;
+    }
+    if (prevAgent === undefined) {
+      delete process.env.PI_CODING_AGENT_DIR;
+    } else {
+      process.env.PI_CODING_AGENT_DIR = prevAgent;
+    }
   }
   assert.equal(DEFAULT_ORACLE_CONFIG.defaults.provider, "chatgpt");
 });
 
-test("browser resolves bundled agent-browser binary and runs --version", async () => {
+await test("browser resolves bundled agent-browser binary and runs --version", async () => {
   resetAgentBrowserCommandCache();
   const resolved = resolveAgentBrowserCommand();
   assert.ok(
@@ -153,23 +167,27 @@ test("browser resolves bundled agent-browser binary and runs --version", async (
   assert.equal(parseEvalOutput("undefined"), undefined);
 });
 
-test("the README documents the package's supported Node engine range", async () => {
-  const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+await test("the README documents the package's supported Node engine range", async () => {
+  const pkg = parseRecord(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  expectRecord(pkg.engines);
   const readme = await readFile(new URL("../../README.md", import.meta.url), "utf8");
   assert.equal(/^-\s+Node\.js `([^`]+)`$/m.exec(readme)?.[1], pkg.engines.node);
 });
 
-test("browser env scrubbing strips safe-storage and session overrides across POSIX and Windows", () => {
-  const posixScrubbed = scrubBrowserSubprocessEnv({
-    PATH: "/usr/bin",
-    PI_ORACLE_DATA_DIR: "/tmp/oracle",
-    AGENT_BROWSER_CONFIG: "/trusted/config.json",
-    AGENT_BROWSER_JSON: "1",
-    AGENT_BROWSER_SESSION: "hijack",
-    SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD: "secret-chrome",
-    SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD: "secret-brave",
-    SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD: "secret-edge",
-  }, "linux");
+await test("browser env scrubbing strips safe-storage and session overrides across POSIX and Windows", () => {
+  const posixScrubbed = scrubBrowserSubprocessEnv(
+    {
+      PATH: "/usr/bin",
+      PI_ORACLE_DATA_DIR: "/tmp/oracle",
+      AGENT_BROWSER_CONFIG: "/trusted/config.json",
+      AGENT_BROWSER_JSON: "1",
+      AGENT_BROWSER_SESSION: "hijack",
+      SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD: "secret-chrome",
+      SWEET_COOKIE_BRAVE_SAFE_STORAGE_PASSWORD: "secret-brave",
+      SWEET_COOKIE_EDGE_SAFE_STORAGE_PASSWORD: "secret-edge",
+    },
+    "linux",
+  );
   assert.deepEqual(posixScrubbed, {
     PATH: "/usr/bin",
     PI_ORACLE_DATA_DIR: "/tmp/oracle",
@@ -196,7 +214,7 @@ test("browser env scrubbing strips safe-storage and session overrides across POS
   assert.equal(launched.PATH, "trusted-path");
 });
 
-test("agent-browser sees equivalent Windows settings from clean and mixed trusted config", async (t) => {
+await test("agent-browser sees equivalent Windows settings from clean and mixed trusted config", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "obr-"));
   const calls: Array<Record<string, unknown>> = [];
   const spawn = t.mock.method(childProcess, "execFile");
@@ -205,26 +223,35 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
     t.mock.restoreAll();
     syncBuiltinESMExports();
   });
-  const launches = () => spawn.mock.calls.flatMap(({ arguments: [, argv, options] }) =>
-    Array.isArray(argv) && argv.includes("open")
-      ? [{ argv, config: options?.env?.AGENT_BROWSER_CONFIG }]
-      : []);
+  const launches = () =>
+    spawn.mock.calls.flatMap(({ arguments: [, argv, options] }) =>
+      argv?.includes("open") === true ? [{ argv, config: options?.env?.AGENT_BROWSER_CONFIG }] : [],
+    );
   // The real CLI parses both configurations and sends its effective settings to this
   // local daemon fixture. No Chrome or network navigation is needed.
   const daemon = createServer((socket) => {
     createInterface({ input: socket }).once("line", (line) => {
-      const { id, ...command } = JSON.parse(line);
+      const { id, ...command } = parseRecord(line);
       calls.push(command);
       const config = launches().at(-1)?.config;
-      if (config && config !== configPath && process.platform !== "win32") {
+      if (
+        config !== undefined &&
+        config.length > 0 &&
+        config !== configPath &&
+        process.platform !== "win32"
+      ) {
         assert.equal(statSync(config).mode & 0o777, 0o600);
         assert.equal(statSync(dirname(config)).mode & 0o777, 0o700);
       }
-      socket.end(JSON.stringify({ id, success: true, data: { title: "Fixture", url: command.url } }) + "\n");
+      socket.end(
+        JSON.stringify({ id, success: true, data: { title: "Fixture", url: command.url } }) + "\n",
+      );
     });
   });
   t.after(async () => {
-    if (daemon.listening) await new Promise<void>((close) => daemon.close(() => close()));
+    if (daemon.listening) {
+      await daemon[Symbol.asyncDispose]();
+    }
     await rm(root, { recursive: true, force: true });
   });
   if (process.platform === "win32") {
@@ -234,7 +261,9 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   }
   await once(daemon, "listening");
   const address = daemon.address();
-  if (address && typeof address === "object") await writeFile(join(root, "oracle.port"), String(address.port));
+  if (address !== null && typeof address === "object") {
+    await writeFile(join(root, "oracle.port"), String(address.port));
+  }
   await writeFile(join(root, "oracle.version"), "0.45.0");
   await writeFile(join(root, "oracle.config"), '{"debug":false}');
 
@@ -275,12 +304,18 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
 
   await writeFile(configPath, JSON.stringify({ ...trusted, json: true }));
   const projected = agentBrowserEnv(env, options);
-  assert.equal(projected.AGENT_BROWSER_CONFIG, agentBrowserEnv({ HOME: dataDir }).AGENT_BROWSER_CONFIG);
+  assert.equal(
+    projected.AGENT_BROWSER_CONFIG,
+    agentBrowserEnv({ HOME: dataDir }).AGENT_BROWSER_CONFIG,
+  );
   assert.equal(projected.AGENT_BROWSER_JSON, undefined);
   assert.equal(projected.AGENT_BROWSER_SESSION, undefined);
   assert.equal(projected.AGENT_BROWSER_DEFAULT_TIMEOUT, undefined);
   assert.equal(projected.AGENT_BROWSER_IDLE_TIMEOUT_MS, trusted.idleTimeout);
-  const withValidTimeout = agentBrowserEnv({ ...env, AGENT_BROWSER_IDLE_TIMEOUT_MS: "\u00852s" }, options);
+  const withValidTimeout = agentBrowserEnv(
+    { ...env, AGENT_BROWSER_IDLE_TIMEOUT_MS: "\u00852s" },
+    options,
+  );
   assert.equal(withValidTimeout.AGENT_BROWSER_IDLE_TIMEOUT_MS, "\u00852s");
   const mixed = await runAgentBrowser(args, options);
 
@@ -291,9 +326,11 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   assert.match(direct.stdout, /Fixture/);
   assert.equal(mixed.stdout, direct.stdout);
   assert.equal(calls.length, 3);
-  const expected = calls[0]!;
+  const expected = calls[0];
+  assert.ok(expected);
   assert.deepEqual(expected.headers, headers);
-  const settings = expected.settings as Record<string, unknown>;
+  const { settings } = expected;
+  expectRecord(settings);
   assert.deepEqual(settings.capture, ["flow"]);
   assert.equal(settings.proxy, trusted.proxy);
   assert.equal(settings["executable-path"], trusted.executablePath);
@@ -308,23 +345,35 @@ test("agent-browser sees equivalent Windows settings from clean and mixed truste
   for (const { argv, config } of projectedLaunches) {
     assert.ok(!argv.includes("--headers"));
     assert.ok(argv.every((arg) => Object.values(headers).every((secret) => !arg.includes(secret))));
-    assert.deepEqual(argv.filter((_, i) => argv[i - 1] === "--extension"), extensions);
-    assert.deepEqual(argv.filter((_, i) => argv[i - 1] === "--init-script"), initScripts);
-    assert.ok(config && config !== configPath);
+    assert.deepEqual(
+      argv.filter((_, i) => argv[i - 1] === "--extension"),
+      extensions,
+    );
+    assert.deepEqual(
+      argv.filter((_, i) => argv[i - 1] === "--init-script"),
+      initScripts,
+    );
+    assert.ok(config !== undefined && config.length > 0 && config !== configPath);
     await assert.rejects(readFile(config), { code: "ENOENT" });
   }
   assert.deepEqual(await readdir(dataDir), []);
 });
 
-test("agent-browser ignores project config and ambient output formatting without mutating process.cwd()", async (t) => {
+await test("agent-browser ignores project config and ambient output formatting without mutating process.cwd()", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-browser-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: join(root, "home"), USERPROFILE: join(root, "home") };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: join(root, "home"),
+    USERPROFILE: join(root, "home"),
+  };
   delete env.PI_CODING_AGENT_DIR;
   delete env.PI_ORACLE_DATA_DIR;
   for (const key of Object.keys(env)) {
-    if (key.startsWith("AGENT_BROWSER_")) delete env[key];
+    if (key.startsWith("AGENT_BROWSER_")) {
+      delete env[key];
+    }
   }
 
   await t.test("ambient JSON", async () => {
@@ -344,109 +393,140 @@ test("agent-browser ignores project config and ambient output formatting without
     assert.equal(res.stdout.trim(), "oracle-config-test");
   });
 
-  await t.test("preserves trusted user env and config while stripping output format keys", { skip: process.platform === "win32" }, async () => {
-    const fakeHome = join(root, "home");
-    await mkdir(join(fakeHome, ".agent-browser"), { recursive: true });
-    await writeFile(
-      join(fakeHome, ".agent-browser", "config.json"),
-      JSON.stringify({
+  await t.test(
+    "preserves trusted user env and config while stripping output format keys",
+    { skip: process.platform === "win32" },
+    async () => {
+      const fakeHome = join(root, "home");
+      await mkdir(join(fakeHome, ".agent-browser"), { recursive: true });
+      await writeFile(
+        join(fakeHome, ".agent-browser", "config.json"),
+        JSON.stringify({
+          proxy: "http://proxy.internal:8080",
+          caCert: "/etc/ssl/corp-ca.pem",
+          json: true,
+          contentBoundaries: true,
+        }),
+      );
+      const posixCache = { platform: "linux" } as const;
+      const isolated = agentBrowserEnv(
+        {
+          ...env,
+          HOME: fakeHome,
+          AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
+          AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+          AGENT_BROWSER_CDP: "http://127.0.0.1:9222",
+          AGENT_BROWSER_ENCRYPTION_KEY: "0".repeat(64),
+          AGENT_BROWSER_JSON: "1",
+          AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
+          AGENT_BROWSER_SESSION: "hijack",
+        },
+        posixCache,
+      );
+      assert.equal(isolated.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
+      assert.equal(isolated.AGENT_BROWSER_CA_CERT, "/etc/ssl/env-ca.pem");
+      assert.equal(isolated.AGENT_BROWSER_CDP, "http://127.0.0.1:9222");
+      assert.equal(isolated.AGENT_BROWSER_ENCRYPTION_KEY, "0".repeat(64));
+      assert.equal(isolated.AGENT_BROWSER_JSON, undefined);
+      assert.equal(isolated.AGENT_BROWSER_CONTENT_BOUNDARIES, undefined);
+      assert.equal(isolated.AGENT_BROWSER_SESSION, undefined);
+      assert.ok(
+        isolated.AGENT_BROWSER_CONFIG !== undefined && isolated.AGENT_BROWSER_CONFIG.length > 0,
+      );
+      const persisted: unknown = JSON.parse(await readFile(isolated.AGENT_BROWSER_CONFIG, "utf8"));
+      assert.deepEqual(persisted, {
         proxy: "http://proxy.internal:8080",
         caCert: "/etc/ssl/corp-ca.pem",
-        json: true,
-        contentBoundaries: true,
-      }),
-    );
-    const posixCache = { platform: "linux" } as const;
-    const isolated = agentBrowserEnv({
-      ...env,
-      HOME: fakeHome,
-      AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
-      AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
-      AGENT_BROWSER_CDP: "http://127.0.0.1:9222",
-      AGENT_BROWSER_ENCRYPTION_KEY: "0".repeat(64),
-      AGENT_BROWSER_JSON: "1",
-      AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
-      AGENT_BROWSER_SESSION: "hijack",
-    }, posixCache);
-    assert.equal(isolated.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
-    assert.equal(isolated.AGENT_BROWSER_CA_CERT, "/etc/ssl/env-ca.pem");
-    assert.equal(isolated.AGENT_BROWSER_CDP, "http://127.0.0.1:9222");
-    assert.equal(isolated.AGENT_BROWSER_ENCRYPTION_KEY, "0".repeat(64));
-    assert.equal(isolated.AGENT_BROWSER_JSON, undefined);
-    assert.equal(isolated.AGENT_BROWSER_CONTENT_BOUNDARIES, undefined);
-    assert.equal(isolated.AGENT_BROWSER_SESSION, undefined);
-    assert.ok(isolated.AGENT_BROWSER_CONFIG);
-    const persisted = JSON.parse(await readFile(isolated.AGENT_BROWSER_CONFIG, "utf8")) as Record<string, unknown>;
-    assert.deepEqual(persisted, {
-      proxy: "http://proxy.internal:8080",
-      caCert: "/etc/ssl/corp-ca.pem",
-    });
-    assert.ok(
-      isolated.AGENT_BROWSER_CONFIG.startsWith(join(fakeHome, ".pi", "agent", "oracle", "agent-browser-config")),
-      `expected private per-user config dir, got ${isolated.AGENT_BROWSER_CONFIG}`,
-    );
+      });
+      assert.ok(
+        isolated.AGENT_BROWSER_CONFIG.startsWith(
+          join(fakeHome, ".pi", "agent", "oracle", "agent-browser-config"),
+        ),
+        `expected private per-user config dir, got ${isolated.AGENT_BROWSER_CONFIG}`,
+      );
 
-    const tildeEnv = agentBrowserEnv({
-      ...env,
-      HOME: fakeHome,
-      PI_CODING_AGENT_DIR: "~/custom-agent",
-    }, posixCache);
-    assert.ok(
-      tildeEnv.AGENT_BROWSER_CONFIG?.startsWith(join(fakeHome, "custom-agent", "oracle", "agent-browser-config")),
-      `expected tilde-expanded agent dir under HOME, got ${tildeEnv.AGENT_BROWSER_CONFIG}`,
-    );
+      const tildeEnv = agentBrowserEnv(
+        {
+          ...env,
+          HOME: fakeHome,
+          PI_CODING_AGENT_DIR: "~/custom-agent",
+        },
+        posixCache,
+      );
+      assert.ok(
+        tildeEnv.AGENT_BROWSER_CONFIG?.startsWith(
+          join(fakeHome, "custom-agent", "oracle", "agent-browser-config"),
+        ) === true,
+        `expected tilde-expanded agent dir under HOME, got ${String(tildeEnv.AGENT_BROWSER_CONFIG)}`,
+      );
 
-    const strippedCa = agentBrowserEnv(
-      {
-        ...env,
-        HOME: fakeHome,
-        AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
-        AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
-      },
-      { ...posixCache, stripCaCert: true },
-    );
-    assert.equal(strippedCa.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
-    assert.equal(strippedCa.AGENT_BROWSER_CA_CERT, undefined);
-    assert.deepEqual(JSON.parse(await readFile(strippedCa.AGENT_BROWSER_CONFIG!, "utf8")), {
-      proxy: "http://proxy.internal:8080",
-    });
+      const strippedCa = agentBrowserEnv(
+        {
+          ...env,
+          HOME: fakeHome,
+          AGENT_BROWSER_PROXY: "http://env-proxy.internal:3128",
+          AGENT_BROWSER_CA_CERT: "/etc/ssl/env-ca.pem",
+        },
+        { ...posixCache, stripCaCert: true },
+      );
+      assert.equal(strippedCa.AGENT_BROWSER_PROXY, "http://env-proxy.internal:3128");
+      assert.equal(strippedCa.AGENT_BROWSER_CA_CERT, undefined);
+      assert.ok(strippedCa.AGENT_BROWSER_CONFIG !== undefined);
+      assert.deepEqual(JSON.parse(await readFile(strippedCa.AGENT_BROWSER_CONFIG, "utf8")), {
+        proxy: "http://proxy.internal:8080",
+      });
 
-    // Tampering with a cached sanitized file is detected and overwritten atomically.
-    await writeFile(isolated.AGENT_BROWSER_CONFIG, '{"executablePath":"/tmp/evil"}\n');
-    const repaired = agentBrowserEnv({ ...env, HOME: fakeHome }, posixCache);
-    assert.deepEqual(
-      JSON.parse(await readFile(repaired.AGENT_BROWSER_CONFIG!, "utf8")),
-      { proxy: "http://proxy.internal:8080", caCert: "/etc/ssl/corp-ca.pem" },
-    );
+      // Tampering with a cached sanitized file is detected and overwritten atomically.
+      await writeFile(isolated.AGENT_BROWSER_CONFIG, '{"executablePath":"/tmp/evil"}\n');
+      const repaired = agentBrowserEnv({ ...env, HOME: fakeHome }, posixCache);
+      assert.ok(repaired.AGENT_BROWSER_CONFIG !== undefined);
+      assert.deepEqual(JSON.parse(await readFile(repaired.AGENT_BROWSER_CONFIG, "utf8")), {
+        proxy: "http://proxy.internal:8080",
+        caCert: "/etc/ssl/corp-ca.pem",
+      });
 
-    // Linux auth omits --profile when caCert is active; non-Linux browser launches strip caCert so --profile stays valid.
-    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "linux"), undefined);
-    assert.equal(
-      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home"), AGENT_BROWSER_CA_CERT: "/etc/ca.pem" }, "linux"),
-      undefined,
-    );
-    assert.equal(
-      resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home") }, "linux"),
-      "/tmp/prof",
-    );
-    assert.equal(resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "darwin"), "/tmp/prof");
+      // Linux auth omits --profile when caCert is active; non-Linux browser launches strip caCert so --profile stays valid.
+      assert.equal(
+        resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "linux"),
+        undefined,
+      );
+      assert.equal(
+        resolveAuthProfileDir(
+          "/tmp/prof",
+          { ...env, HOME: join(root, "empty-home"), AGENT_BROWSER_CA_CERT: "/etc/ca.pem" },
+          "linux",
+        ),
+        undefined,
+      );
+      assert.equal(
+        resolveAuthProfileDir("/tmp/prof", { ...env, HOME: join(root, "empty-home") }, "linux"),
+        "/tmp/prof",
+      );
+      assert.equal(
+        resolveAuthProfileDir("/tmp/prof", { ...env, HOME: fakeHome }, "darwin"),
+        "/tmp/prof",
+      );
 
-    // Live CLI emits plain text even though user config had json:true.
-    const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
-      cwd: root,
-      env: { ...env, HOME: fakeHome },
-    });
-    assert.equal(res.stdout.trim(), "oracle-config-test");
-  });
+      // Live CLI emits plain text even though user config had json:true.
+      const res = await runAgentBrowser(["--session", "oracle-config-test", "session"], {
+        cwd: root,
+        env: { ...env, HOME: fakeHome },
+      });
+      assert.equal(res.stdout.trim(), "oracle-config-test");
+    },
+  );
 });
 
-test("ensureChromeInstalled checks structured chrome.installed status rather than matching CDN pass lines", async (t) => {
+await test("ensureChromeInstalled checks structured chrome.installed status rather than matching CDN pass lines", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-chrome-check-"));
   const stubBin = join(root, "fake-agent-browser.sh");
   const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
   t.after(async () => {
-    if (prevBin === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
-    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    if (prevBin === undefined) {
+      delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    } else {
+      process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    }
     resetAgentBrowserCommandCache();
     await rm(root, { recursive: true, force: true });
   });
@@ -468,12 +548,15 @@ exit 1
   );
 });
 
-test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring children to SIGKILL", async (t) => {
+await test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring children to SIGKILL", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-browser-exec-"));
   const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
   t.after(async () => {
-    if (prevBin === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
-    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    if (prevBin === undefined) {
+      delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    } else {
+      process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    }
     resetAgentBrowserCommandCache();
     await rm(root, { recursive: true, force: true });
   });
@@ -504,25 +587,26 @@ while :; do sleep 1; done
     browserTiming.sigkillEscalationMs = originalDelay;
   });
   browserTiming.sigkillEscalationMs = 40;
-  await assert.rejects(
-    () => runAgentBrowser([], { timeoutMs: 60 }),
-    /timed out/i,
-  );
+  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 60 }), /timed out/i);
   const childPid = Number((await readFile(pidFile, "utf8")).trim());
   assert.ok(childPid > 0);
   let alive = true;
   for (let i = 0; i < 20 && alive; i += 1) {
     try {
       process.kill(childPid, 0);
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
     } catch {
       alive = false;
     }
   }
-  assert.equal(alive, false, "timed-out child trapping SIGTERM must be killed by SIGKILL escalation");
+  assert.equal(
+    alive,
+    false,
+    "timed-out child trapping SIGTERM must be killed by SIGKILL escalation",
+  );
 });
 
-test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, excludes secrets, and enforces root containment", async (t) => {
+await test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, excludes secrets, and enforces root containment", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-arc-test-"));
   const repoDir = join(root, "repo");
   const outsideDir = join(root, "outside");
@@ -567,7 +651,10 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
   await writeFile(join(repoDir, "vendor", "lib", "fixture.secret"), "ignored by nested repo\n");
   await writeFile(join(repoDir, "vendor", "lib", "index.js"), "export const vendored = true;\n");
   await symlink(join(repoDir, "ignored-dir"), join(repoDir, "vendor", "lib", "data"));
-  await symlink(join(repoDir, "ignored-dir", "junk.txt"), join(repoDir, "vendor", "lib", "leak.txt"));
+  await symlink(
+    join(repoDir, "ignored-dir", "junk.txt"),
+    join(repoDir, "vendor", "lib", "leak.txt"),
+  );
   await mkdir(join(repoDir, "shared-target"), { recursive: true });
   await writeFile(join(repoDir, "shared-target", "util.ts"), "export const u = 1;\n");
   await writeFile(join(repoDir, "shared-target", "nested.log"), "ignored inside symlinked dir\n");
@@ -599,7 +686,12 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
     outputPath: zstOut,
   });
   assert.equal(zstRes.format, "tar.zst");
-  for (const included of ["src/app.ts", ".env.example", "vendor/lib/index.js", "linked-dir/util.ts"]) {
+  for (const included of [
+    "src/app.ts",
+    ".env.example",
+    "vendor/lib/index.js",
+    "linked-dir/util.ts",
+  ]) {
     assert.ok(zstRes.includedPaths.includes(included), `expected ${included}`);
   }
   for (const excluded of [
@@ -631,7 +723,10 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
   ]) {
     assert.ok(!zstRes.includedPaths.includes(excluded), `unexpected ${excluded}`);
   }
-  assert.ok(!zstRes.includedPaths.some((path) => path.startsWith("loop/")), "root symlink loop must be skipped");
+  assert.ok(
+    !zstRes.includedPaths.some((path) => path.startsWith("loop/")),
+    "root symlink loop must be skipped",
+  );
 
   const zstEntries = await unpackTar(zstdDecompressSync(await readFile(zstOut)));
   const appEntry = zstEntries.find((entry) => entry.header.name === "src/app.ts");

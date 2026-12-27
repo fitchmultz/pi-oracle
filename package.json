@@ -1,30 +1,26 @@
 {
   "name": "pi-oracle",
   "version": "0.7.62",
-  "description": "ChatGPT and Grok web-oracle extension for pi with isolated browser auth, async jobs, and project-context archives.",
   "private": false,
-  "license": "MIT",
-  "author": "Mitch Fultz (https://github.com/fitchmultz)",
-  "type": "module",
+  "description": "ChatGPT and Grok web-oracle extension for pi with isolated browser auth, async jobs, and project-context archives.",
   "keywords": [
-    "pi-package",
+    "chatgpt",
+    "extension",
+    "grok",
+    "oracle",
     "pi",
     "pi-extension",
-    "extension",
-    "chatgpt",
-    "grok",
-    "oracle"
+    "pi-package"
   ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/fitchmultz/pi-oracle.git"
-  },
+  "homepage": "https://github.com/fitchmultz/pi-oracle#readme",
   "bugs": {
     "url": "https://github.com/fitchmultz/pi-oracle/issues"
   },
-  "homepage": "https://github.com/fitchmultz/pi-oracle#readme",
-  "publishConfig": {
-    "access": "public"
+  "license": "MIT",
+  "author": "Mitch Fultz (https://github.com/fitchmultz)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fitchmultz/pi-oracle.git"
   },
   "files": [
     "extensions",
@@ -33,19 +29,18 @@
     "CHANGELOG.md",
     "LICENSE"
   ],
-  "pi": {
-    "extensions": [
-      "./extensions/oracle/index.ts"
-    ],
-    "prompts": [
-      "./prompts"
-    ]
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "check:oracle-extension": "esbuild extensions/oracle/index.ts --bundle --platform=node --format=esm --packages=external --outfile=/tmp/pi-oracle-extension-check.js",
-    "build:worker": "esbuild extensions/oracle/worker.ts --bundle --platform=node --format=esm --packages=external --outfile=extensions/oracle/worker.mjs",
+    "build:worker": "esbuild extensions/oracle/worker.ts --bundle --platform=node --format=esm --outfile=extensions/oracle/worker.mjs",
     "build": "npm run build:worker",
     "prepack": "npm run build:worker",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint --type-aware --deny-warnings .",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test:core": "node --test test/unit/core.test.ts",
     "test:unit": "node --test \"test/unit/**/*.test.ts\"",
@@ -54,9 +49,9 @@
     "pack:check": "node -e \"const fs=require('node:fs'),cp=require('node:child_process');const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));if(pkg.scripts.build!=='npm run build:worker'||pkg.scripts.prepack!=='npm run build:worker'){console.error('build and prepack must run build:worker');process.exit(1);}if(!fs.existsSync('extensions/oracle/worker.mjs'))cp.execFileSync('npm',['run','build:worker'],{stdio:'inherit'});const out=cp.execFileSync('npm',['pack','--dry-run','--json','--ignore-scripts'],{encoding:'utf8'});const [p]=Object.values(JSON.parse(out));const paths=p.files.map((f)=>f.path);if(!paths.includes('extensions/oracle/worker.mjs')){console.error('Missing extensions/oracle/worker.mjs in npm pack output');process.exit(1);}const bad=paths.filter((f)=>/^(\\.artifacts|\\.crabbox|\\.debug|\\.platform-smoke-runs|\\.pi|\\.env)|\\.tgz$/.test(f));if(bad.length){console.error('Forbidden files in npm pack output:',bad.join(', '));process.exit(1);}\"",
     "check:platform-smoke": "node --check scripts/platform-smoke.mjs && node --check scripts/platform-smoke/assertions.mjs && node --check scripts/platform-smoke/artifacts.mjs && node --check scripts/platform-smoke/crabbox-runner.mjs && node --check scripts/platform-smoke/doctor.mjs && node --check scripts/platform-smoke/targets.mjs && node scripts/platform-smoke/invariants.mjs",
     "check:oracle-real-smoke": "node --check scripts/oracle-real-smoke.mjs",
-    "check:static": "npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run test:unit && npm run pack:check",
+    "check:static": "npm run format:check && npm run lint && npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run test:unit && npm run pack:check",
     "check:runtime": "npm run build:worker && npm run typecheck && npm run test:runtime",
-    "verify:oracle": "npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run typecheck && npm run test:all && npm run pack:check",
+    "verify:oracle": "npm run format:check && npm run lint && npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run typecheck && npm run test:all && npm run pack:check",
     "verify:oracle:platform": "npm run build:worker && npm run check:oracle-extension && npm run check:platform-smoke && npm run check:oracle-real-smoke && npm run test:all && npm run pack:check",
     "test": "npm run verify:oracle",
     "check:compat": "npm run verify:oracle",
@@ -74,13 +69,8 @@
   },
   "dependencies": {
     "agent-browser": "^0.45.0",
-    "modern-tar": "^0.8.7"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
+    "modern-tar": "^0.8.7",
+    "valibot": "^1.6.0"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.12.0",
@@ -88,13 +78,18 @@
     "@earendil-works/pi-tui": "1.12.0",
     "@types/node": "^24.19.4",
     "esbuild": "^0.28.0",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "tsrs": "7.1.0",
     "typebox": "1.4.8",
-    "typescript": "^7.0.0"
+    "typescript": "7.1.2"
   },
-  "engines": {
-    "node": ">=24.22.3 <25 || >=26.13.1"
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
-  "packageManager": "npm@11.21.0",
   "peerDependenciesMeta": {
     "@earendil-works/pi-ai": {
       "optional": true
@@ -108,5 +103,17 @@
     "typebox": {
       "optional": true
     }
+  },
+  "engines": {
+    "node": ">=24.22.3 <25 || >=26.13.1"
+  },
+  "packageManager": "npm@11.21.0",
+  "pi": {
+    "extensions": [
+      "./extensions/oracle/index.ts"
+    ],
+    "prompts": [
+      "./prompts"
+    ]
   }
 }

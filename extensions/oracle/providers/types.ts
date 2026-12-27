@@ -1,18 +1,13 @@
 import type { BrowserSession } from "../browser.ts";
-import type { OracleJob, OracleJobPhase } from "../jobs.ts";
+import type { DownloadedArtifact, OracleJob, OracleJobPhase } from "../jobs.ts";
 
-export interface DownloadedArtifact {
-  name: string;
-  path: string;
-  bytes: number;
-  sha256: string;
-}
+export type { DownloadedArtifact };
 
 export interface ProviderRunContext {
   job: OracleJob;
   session: BrowserSession;
   prompt: string;
-  archivePath?: string;
+  archivePath?: string | undefined;
   artifactsDir: string;
   signal: AbortSignal;
   onPhase: (phase: OracleJobPhase) => Promise<void>;
@@ -24,7 +19,7 @@ export interface ProviderRunContext {
 export interface ProviderRunResult {
   responseText: string;
   chatUrl?: string;
-  conversationId?: string;
+  conversationId?: string | undefined;
   artifacts: DownloadedArtifact[];
   artifactWarnings?: string[];
 }
