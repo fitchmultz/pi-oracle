@@ -33,7 +33,7 @@ shellcheck_bin="$(command -v shellcheck)" && "$shellcheck_bin" --version >/dev/n
     in_conc && /^[^[:space:]#]/ { in_conc = 0 }
     in_conc && /^[[:space:]]+queue:/ {
       count++
-      if ($0 ~ /^[[:space:]]+queue:[[:space:]]*max([[:space:]]*(#.*)?)?$/) valid++
+      if ($0 ~ /^[[:space:]]+queue:[[:space:]]*max([[:space:]]+#.*|[[:space:]]*)?$/) valid++
     }
     END { exit(count == 1 && valid == 1 ? 0 : 1) }
   ' .github/workflows/npm-version.yml &&
