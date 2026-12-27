@@ -257,7 +257,7 @@ class ArchiveSelection {
   readonly root: string;
   readonly signal: AbortSignal | undefined;
   readonly isGitIgnored: GitIgnoreChecker;
-  private readonly candidates = new Map<string, number | "link" | undefined>();
+  private readonly candidates = new Map<string, number | "link" | "excluded" | undefined>();
   readonly files: ArchiveFile[] = [];
   excludedCount = 0;
 
@@ -318,7 +318,7 @@ class ArchiveSelection {
       throw new Error(`Archive input must be a file or directory inside project root: ${rawInput}`);
     }
     if (isExcludedRelativePath(relToRoot)) {
-      this.excludedCount += 1;
+      this.candidates.set(relToRoot, "excluded");
       return;
     }
     // An explicit link is keyed by its resolved target, not the link we inspected.
@@ -440,6 +440,10 @@ class ArchiveSelection {
 
   private async resolveFile(relPath: string): Promise<void> {
     let candidate = this.candidates.get(relPath);
+    if (candidate === "excluded") {
+      this.excludedCount += 1;
+      return;
+    }
     const absPath = resolve(this.root, relPath);
     if (candidate === undefined) {
       const info = await lstat(absPath).catch(() => undefined);

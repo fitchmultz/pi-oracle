@@ -887,6 +887,7 @@ await test("archive carries collected lstat metadata into resolution instead of 
   await writeFile(join(repoDir, "src", "b.ts"), "export const b = 2;\n");
   await writeFile(join(repoDir, "src", "secret.pem"), "private\n");
   await writeFile(join(repoDir, "explicit.ts"), "export {};\n");
+  await writeFile(join(repoDir, ".env"), "private\n");
   t.after(async () => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
@@ -903,14 +904,14 @@ await test("archive carries collected lstat metadata into resolution instead of 
 
   const result = await createContextArchive({
     cwd: repoDir,
-    files: ["src", "explicit.ts"],
+    files: ["src", "explicit.ts", ".env", "./.env"],
     format: "tar.gz",
     maxBytes: 10 * 1024 * 1024,
     outputPath: join(outDir, "context.tar.gz"),
   });
 
   assert.deepEqual(result.includedPaths, ["explicit.ts", "src/a.ts", "src/b.ts"]);
-  assert.equal(result.excludedCount, 1);
+  assert.equal(result.excludedCount, 2, "the two explicit paths to .env count as one exclusion");
   const realRepoDir = await fs.realpath(repoDir);
   for (const file of ["explicit.ts", "src/a.ts", "src/b.ts", "src/secret.pem"]) {
     assert.equal(
