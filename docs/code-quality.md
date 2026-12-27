@@ -27,7 +27,19 @@ On the `chore/standards-v1-5` adoption worktree:
 
 ```bash
 shellcheck_bin="$(command -v shellcheck)" && "$shellcheck_bin" --version >/dev/null &&
-  actionlint -shellcheck "$shellcheck_bin" .github/workflows/npm-release.yml .github/workflows/pi-compatibility.yml &&
+  shopt -s nullglob &&
+  strict_workflows=() &&
+  npm_version_workflow="" &&
+  for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+    if [[ "$wf" == ".github/workflows/npm-version.yml" ]]; then
+      npm_version_workflow="$wf"
+    else
+      strict_workflows+=("$wf")
+    fi
+  done &&
+  test "${#strict_workflows[@]}" -gt 0 &&
+  test -n "$npm_version_workflow" &&
+  actionlint -shellcheck "$shellcheck_bin" "${strict_workflows[@]}" &&
   awk '
     /^concurrency:[[:space:]]*$/ { in_conc = 1; next }
     in_conc && /^[^[:space:]#]/ { in_conc = 0 }
@@ -36,10 +48,10 @@ shellcheck_bin="$(command -v shellcheck)" && "$shellcheck_bin" --version >/dev/n
       if ($0 ~ /^[[:space:]]+queue:[[:space:]]*max([[:space:]]+#.*|[[:space:]]*)?$/) valid++
     }
     END { exit(count == 1 && valid == 1 ? 0 : 1) }
-  ' .github/workflows/npm-version.yml &&
+  ' "$npm_version_workflow" &&
   actionlint -shellcheck "$shellcheck_bin" \
     -ignore 'unexpected key "queue" for "concurrency" section' \
-    .github/workflows/npm-version.yml
+    "$npm_version_workflow"
 ```
 
 [Pi compatibility](../.github/workflows/pi-compatibility.yml) runs this workflow lint gate in CI (`workflow-lint` job, using checksum-verified `shellcheck v0.12.0` and `actionlint v1.7.12` binaries) alongside the delegated compatibility workflow.
