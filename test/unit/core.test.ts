@@ -620,6 +620,7 @@ await test("archive stops at the first oversized chunk and removes failed output
       (error: unknown) => {
         assert.ok(error instanceof OracleArchiveTooLargeError);
         assert.ok(error.archiveBytes > maxBytes && error.archiveBytes < input.length);
+        assert.ok(error.message.includes(`${error.archiveBytes} bytes, a lower bound`));
         return true;
       },
     );

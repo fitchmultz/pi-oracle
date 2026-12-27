@@ -98,7 +98,10 @@ export const SUBMIT_OUTPUT = Type.Union([
     {
       ...errorFields,
       code: Type.Literal("archive_too_large"),
-      archiveBytes: Type.Integer(),
+      archiveBytes: Type.Integer({
+        description:
+          "Lower bound on the compressed archive size in bytes. Compression stops at the first chunk over the limit.",
+      }),
       maxBytes: Type.Integer(),
       fileCount: Type.Integer(),
       topDirectories: Type.Array(

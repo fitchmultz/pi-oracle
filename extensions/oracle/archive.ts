@@ -139,8 +139,9 @@ export class OracleArchiveTooLargeError extends Error {
       )
       .join(", ");
     super(
-      `Archive exceeds the ${limitMiB} MiB provider limit` +
-        (summary !== "" ? `. Largest paths: ${summary}` : "."),
+      `Archive exceeds the ${limitMiB} MiB provider limit. ` +
+        `Compression stopped at ${args.archiveBytes} bytes, a lower bound on the full archive size.` +
+        (summary !== "" ? ` Largest paths: ${summary}` : ""),
     );
     this.name = "OracleArchiveTooLargeError";
     this.archiveBytes = args.archiveBytes;
