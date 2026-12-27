@@ -11,7 +11,8 @@ const config = {
     minVersion: "0.26.0",
   },
   ubuntuContainerImage: "pi-oracle-platform-smoke:node24.22.3",
-  ubuntuContainerBaseImage: "cimg/node:24.21",
+  ubuntuContainerBaseImage:
+    "cimg/node:24.21@sha256:2944a8d6bea9d71395f670ee689ca63a02b34a846ad9a5d617d21eefe57a9209",
 
   nodeValidationMajor: 24,
   realSmoke: {

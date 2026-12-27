@@ -258,7 +258,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
     ): Promise<ToolReply<Static<typeof STATUS_OUTPUT>>> {
       const config = getConfig(ctx);
       const options = { cwd: ctx.cwd, includeAllProjects: params.includeAllProjects };
-      if (hasText(params.jobId)) {
+      if (typeof params.jobId === "string" && params.jobId.length > 0) {
         const lookup = resolveJobByIdOrPrefix(params.jobId, options);
         if ("error" in lookup) {
           return failure(lookup.error);

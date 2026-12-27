@@ -249,7 +249,7 @@ function followUpTarget(
   }
   const prior = lookup.job;
   const shortId = prior.id.slice(0, 8);
-  if (!hasText(prior.chatUrl)) {
+  if (typeof prior.chatUrl !== "string" || prior.chatUrl.length === 0) {
     return {
       preflight: {
         ready: false,
@@ -304,10 +304,10 @@ function resolveTarget(
       submit: { code: "provider_mismatch", message },
     };
   }
-  if (hasText(followUpJobId)) {
+  if (typeof followUpJobId === "string" && followUpJobId.length > 0) {
     return followUpTarget(followUpJobId, provider, cwd);
   }
-  if (!hasText(chatGptConversationId)) {
+  if (typeof chatGptConversationId !== "string" || chatGptConversationId.length === 0) {
     return { provider: normalizeProvider(provider, config.defaults.provider) };
   }
   const conversation = parseChatGptConversationTarget(chatGptConversationId);
@@ -352,7 +352,7 @@ function preflightResult(
     ...(authenticated ? {} : { blocker, nextStep }),
   };
   const text = authenticated
-    ? `Oracle preflight ready (${provider}, ${spec.archiveFormat}, max ${formatBytes(spec.maxArchiveBytes)}${hasText(accountHint) ? `, ${accountHint}` : ""}).`
+    ? `Oracle preflight ready (${provider}, ${spec.archiveFormat}, max ${formatBytes(spec.maxArchiveBytes)}${typeof accountHint === "string" && accountHint.length > 0 ? `, ${accountHint}` : ""}).`
     : `Oracle preflight blocked: ${blocker} ${nextStep}`;
   return reply(text, payload);
 }
@@ -563,9 +563,10 @@ export function registerDispatchTools(
     },
     renderCall(args, theme) {
       const provider = typeof args.provider === "string" ? args.provider : "default";
-      const target = hasText(args.followUpJobId)
-        ? `follow-up ${args.followUpJobId.slice(0, 8)}`
-        : provider;
+      const target =
+        typeof args.followUpJobId === "string" && args.followUpJobId.length > 0
+          ? `follow-up ${args.followUpJobId.slice(0, 8)}`
+          : provider;
       return new Text(theme.fg("toolTitle", "oracle_preflight ") + theme.fg("muted", target), 0, 0);
     },
     renderResult({ details: d }, _options, theme) {

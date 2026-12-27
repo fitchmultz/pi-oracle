@@ -17,8 +17,8 @@ type ReadOutput = Static<typeof READ_OUTPUT>;
 type CompleteResponse = Extract<ReadOutput, { responsePath: string }>;
 export type ToolReply<T extends JsonObject> = AgentToolResult<T> & { structuredContent: T };
 
-export function hasText(value: string | undefined): value is string {
-  return Boolean(value);
+export function hasText(value: string | undefined): boolean {
+  return typeof value === "string" && value.length > 0;
 }
 
 export function errorMessage(error: unknown): string {
@@ -26,7 +26,7 @@ export function errorMessage(error: unknown): string {
 }
 
 export function accountLabel(hint: string | undefined): string {
-  return hasText(hint) ? ` (${hint})` : "";
+  return typeof hint === "string" && hint.length > 0 ? ` (${hint})` : "";
 }
 
 export function modelDetails({
@@ -97,10 +97,10 @@ export function formatJobSummaryLine(job: OracleJob): string {
   if (job.artifacts.length > 0) {
     parts.push(`${job.artifacts.length} artifact${job.artifacts.length === 1 ? "" : "s"}`);
   }
-  if (hasText(job.chatUrl)) {
+  if (typeof job.chatUrl === "string" && job.chatUrl.length > 0) {
     parts.push(job.chatUrl);
   }
-  if (hasText(job.error)) {
+  if (typeof job.error === "string" && job.error.length > 0) {
     parts.push(`error: ${job.error}`);
   }
   return parts.join(" · ");
@@ -122,7 +122,7 @@ function readResponse(job: OracleJob) {
 
 function formatResponse(job: OracleJob, text: string, wakeup: boolean) {
   const lines: string[] = [];
-  if (hasText(job.chatUrl)) {
+  if (typeof job.chatUrl === "string" && job.chatUrl.length > 0) {
     lines.push(`Conversation${wakeup ? " URL" : ""}: ${job.chatUrl}`);
   }
   if (job.artifacts.length > 0) {
@@ -154,7 +154,7 @@ export function formatWakeupContent(job: OracleJob): string {
   const tail = readLogTail(job.workerLogPath, 10);
   return [
     header,
-    ...(hasText(job.error) ? [`Error: ${job.error}`] : []),
+    ...(typeof job.error === "string" && job.error.length > 0 ? [`Error: ${job.error}`] : []),
     `Worker log: ${job.workerLogPath}`,
     ...(tail !== "" ? ["", "Log tail:", tail] : []),
   ].join("\n");
@@ -197,7 +197,7 @@ export function failedJobText(job: OracleJob): string {
   const tail = readLogTail(job.workerLogPath);
   return [
     `Job ${job.id} ended with status: ${job.status}.`,
-    ...(hasText(job.error) ? [`Error: ${job.error}`] : []),
+    ...(typeof job.error === "string" && job.error.length > 0 ? [`Error: ${job.error}`] : []),
     ...(tail !== "" ? ["", tail] : []),
   ].join("\n");
 }
