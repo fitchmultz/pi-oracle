@@ -343,8 +343,12 @@ export async function cleanJobDir(
   return { removed: true };
 }
 
-export async function pruneExpiredJobs(config: OracleConfig, agentDir?: string): Promise<number> {
-  const jobs = listJobs({ agentDir, includeAllProjects: true });
+export async function pruneExpiredJobs(
+  config: OracleConfig,
+  agentDir?: string,
+  scannedJobs?: readonly OracleJob[],
+): Promise<number> {
+  const jobs = scannedJobs ?? listJobs({ agentDir, includeAllProjects: true });
   const now = Date.now();
   let removed = 0;
 
@@ -458,7 +462,7 @@ export class JobWatcher {
   }
 
   /** One-time scan at session start to pick up running jobs and deliver restart completions. */
-  async syncSessionJobs(): Promise<void> {
+  async syncSessionJobs(scannedJobs?: readonly OracleJob[]): Promise<void> {
     if (
       this.isDisposed() ||
       this.options.sessionId === undefined ||
@@ -466,13 +470,18 @@ export class JobWatcher {
     ) {
       return;
     }
-    const jobs = listJobs({
-      agentDir: this.options.agentDir,
-      sessionId: this.options.sessionId,
-      includeAllProjects: true,
-    });
+    const jobs =
+      scannedJobs ??
+      listJobs({
+        agentDir: this.options.agentDir,
+        sessionId: this.options.sessionId,
+        includeAllProjects: true,
+      });
 
     for (const job of jobs) {
+      if (scannedJobs !== undefined && job.sessionId !== this.options.sessionId) {
+        continue;
+      }
       const current = await reconcileDeadWorker(job, this.options.agentDir);
       if (isTerminalStatus(current.status)) {
         await this.deliverIfUnnotified(current);

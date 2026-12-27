@@ -3,7 +3,16 @@ import childProcess, { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { statSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import fs, {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -832,4 +841,83 @@ await test("archive packs tar.zst and tar.gz, respects outer and nested .gitigno
       }),
     /escapes project root/i,
   );
+});
+
+await test("archive rejects a selected file replaced by a directory before packing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-archive-replaced-"));
+  const file = join(root, "report.txt");
+  const outDir = join(root, "out");
+  await writeFile(file, "selected");
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+  // The output directory is created after selection and before modern-tar starts.
+  const makeDirectory = fs.mkdir;
+  t.mock.method(fs, "mkdir", async (path: Parameters<typeof mkdir>[0], ...rest: never[]) => {
+    if (path === outDir) {
+      await rm(file);
+      await makeDirectory(file);
+      await writeFile(join(file, ".env"), "excluded");
+    }
+    return makeDirectory(path, ...rest);
+  });
+  syncBuiltinESMExports();
+
+  await assert.rejects(
+    createContextArchive({
+      cwd: root,
+      files: ["."],
+      format: "tar.gz",
+      maxBytes: 1024 * 1024,
+      outputPath: join(outDir, "context.tar.gz"),
+    }),
+    /no longer a regular file/,
+  );
+  assert.deepEqual(await readdir(outDir), []);
+});
+
+await test("archive carries collected lstat metadata into resolution instead of statting files twice", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-archive-lstat-once-"));
+  const repoDir = join(root, "repo");
+  const outDir = join(root, "out");
+  await mkdir(join(repoDir, "src"), { recursive: true });
+  await writeFile(join(repoDir, "src", "a.ts"), "export const a = 1;\n");
+  await writeFile(join(repoDir, "src", "b.ts"), "export const b = 2;\n");
+  await writeFile(join(repoDir, "src", "secret.pem"), "private\n");
+  await writeFile(join(repoDir, "explicit.ts"), "export {};\n");
+  await writeFile(join(repoDir, ".env"), "private\n");
+  t.after(async () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+  const lstat = fs.lstat;
+  const counts = new Map<string, number>();
+  t.mock.method(fs, "lstat", async (path: Parameters<typeof lstat>[0], ...rest: never[]) => {
+    const key = String(path);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return lstat(path, ...rest);
+  });
+  syncBuiltinESMExports();
+
+  const result = await createContextArchive({
+    cwd: repoDir,
+    files: ["src", "explicit.ts", ".env", "./.env"],
+    format: "tar.gz",
+    maxBytes: 10 * 1024 * 1024,
+    outputPath: join(outDir, "context.tar.gz"),
+  });
+
+  assert.deepEqual(result.includedPaths, ["explicit.ts", "src/a.ts", "src/b.ts"]);
+  assert.equal(result.excludedCount, 2, "the two explicit paths to .env count as one exclusion");
+  const realRepoDir = await fs.realpath(repoDir);
+  for (const file of ["explicit.ts", "src/a.ts", "src/b.ts", "src/secret.pem"]) {
+    assert.equal(
+      counts.get(join(realRepoDir, file)) ?? 0,
+      file === "src/secret.pem" ? 0 : 2,
+      `${file} should be lstat'd once during selection (plus once by modern-tar) when included and never when excluded`,
+    );
+  }
 });
