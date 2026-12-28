@@ -170,14 +170,14 @@ export function buildRealExtensionCommand(_targetName = "ubuntu", config = {}) {
 export function buildPlatformBuildCommand(
   targetName = "ubuntu",
   packageName = "pi-oracle",
-  nodeValidationMajor = 24,
+  nodeValidationMajor = 26,
   releaseCandidate,
 ) {
   const lines = [];
   lines.push("set -o pipefail");
   if (targetName === "macos") {
     lines.push(
-      'if [ -d "$HOME/.local/share/mise/installs/node/24/bin" ]; then export PATH="$HOME/.local/share/mise/installs/node/24/bin:$PATH"; fi',
+      'if [ -d "$HOME/.local/share/mise/installs/node/26/bin" ]; then export PATH="$HOME/.local/share/mise/installs/node/26/bin:$PATH"; fi',
     );
   }
   lines.push(
@@ -350,7 +350,7 @@ function prepareSuite(config, targetName, suiteName) {
       ? buildPlatformBuildCommand(
           targetName,
           config.packageName ?? "pi-oracle",
-          config.nodeValidationMajor ?? 24,
+          config.nodeValidationMajor ?? 26,
           config.releaseCandidate,
         )
       : buildRealExtensionCommand(targetName, config);
@@ -474,7 +474,7 @@ function suiteChecks(config, suiteName, result, command, violations) {
     checks = [
       { id: "build-exit-zero", fn: () => result.code === 0, error: `exit ${result.code}` },
       { id: "build-marker", fn: () => stdout.includes("PLATFORM_BUILD_OK") },
-      { id: "node-version", fn: () => nodeMajor >= (config.nodeValidationMajor ?? 24) },
+      { id: "node-version", fn: () => nodeMajor >= (config.nodeValidationMajor ?? 26) },
       { id: "npm-ci", fn: () => /PLATFORM_NPM_CI_EXIT=0/.test(stdout) },
       { id: "platform-dependencies", fn: () => /PLATFORM_DEPS_EXIT=0/.test(stdout) },
       { id: "platform-verification", fn: () => /PLATFORM_NPM_TEST_EXIT=0/.test(stdout) },

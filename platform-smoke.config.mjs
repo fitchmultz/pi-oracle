@@ -10,11 +10,11 @@ const config = {
     source: "https://github.com/openclaw/crabbox",
     minVersion: "0.26.0",
   },
-  ubuntuContainerImage: "pi-oracle-platform-smoke:node24.22.3",
+  ubuntuContainerImage: "pi-oracle-platform-smoke:node26.15.1",
   ubuntuContainerBaseImage:
-    "cimg/node:24.21@sha256:2944a8d6bea9d71395f670ee689ca63a02b34a846ad9a5d617d21eefe57a9209",
+    "cimg/node:26.9@sha256:bc55340028b0f175fd51352235da98f38cfa54e84beabc73e2f49683d6353545",
 
-  nodeValidationMajor: 24,
+  nodeValidationMajor: 26,
   realSmoke: {
     defaultProvider: "openai",
     defaultModel: "gpt-6-luna",

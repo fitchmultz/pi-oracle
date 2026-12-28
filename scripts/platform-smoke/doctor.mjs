@@ -389,7 +389,7 @@ function checkHostTools(config, hasUbuntu) {
   const nodeVersion = shell("node --version");
   if (nodeVersion !== null && nodeVersion !== "") {
     const major = Number(nodeVersion.replace(/^v/, "").split(".")[0]);
-    const requiredMajor = config.nodeValidationMajor ?? 24;
+    const requiredMajor = config.nodeValidationMajor ?? 26;
     if (major < requiredMajor) {
       fail(`Node ${nodeVersion}; need ${requiredMajor}+ for smoke validation`);
     }

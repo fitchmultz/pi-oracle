@@ -7,6 +7,7 @@ Ask ChatGPT or Grok about your project from [Pi](https://pi.dev) and keep workin
 ## Get started
 
 - Node.js `>=24.22.3 <25 || >=26.13.1`
+  CI qualifies Node 26; Node 24 is best-effort only with no support guarantee.
 - Pi 1.9 or later (official Pi or [Fitch Pi](https://github.com/fitchmultz/pi))
 - A ChatGPT or Grok account and a desktop browser window for sign-in
 

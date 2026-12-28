@@ -141,7 +141,7 @@ export function ubuntuImage(config) {
   return (
     nonempty(env("PI_ORACLE_SMOKE_UBUNTU_IMAGE")) ??
     nonempty(config.ubuntuContainerImage) ??
-    "pi-oracle-platform-smoke:node24.22.3"
+    "pi-oracle-platform-smoke:node26.15.1"
   );
 }
 
