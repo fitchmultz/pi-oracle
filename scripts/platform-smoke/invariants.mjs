@@ -231,7 +231,7 @@ function testTargetBaseArgsEnvOverrides() {
           "--target",
           "linux",
           "--local-container-image",
-          "pi-oracle-platform-smoke:node24.22.3",
+          "pi-oracle-platform-smoke:node26.15.1",
         ]),
         "default ubuntu target args should use the documented default image",
       );

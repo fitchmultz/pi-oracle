@@ -6,7 +6,7 @@ Crabbox runs the packed-tarball platform smoke across `macos` (Apple Silicon) an
 
 - **Crabbox `>=0.26.0`:** `brew install openclaw/tap/crabbox` (override binary with `PI_ORACLE_SMOKE_CRABBOX`).
 - **macOS target:** Remote Login enabled (`ssh $USER@localhost` non-interactive with `node`, `npm`, `git`, `rsync` on `PATH`; custom SSH port via `PI_ORACLE_SMOKE_MAC_PORT`).
-- **Ubuntu target:** Docker running with image `pi-oracle-platform-smoke:node24.22.3` (`docker build -t pi-oracle-platform-smoke:node24.22.3 -f scripts/platform-smoke/Dockerfile.ubuntu .`; override via `PI_ORACLE_SMOKE_UBUNTU_IMAGE`).
+- **Ubuntu target:** Docker running with image `pi-oracle-platform-smoke:node26.15.1` (`docker build -t pi-oracle-platform-smoke:node26.15.1 -f scripts/platform-smoke/Dockerfile.ubuntu .`; override via `PI_ORACLE_SMOKE_UBUNTU_IMAGE`).
 
 ## Validation commands
 
