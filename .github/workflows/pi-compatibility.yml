@@ -84,41 +84,7 @@ jobs:
 
           shellcheck_bin="$tmp/shellcheck-v0.12.0/shellcheck"
           actionlint_bin="$tmp/actionlint"
-          "$shellcheck_bin" --version >/dev/null
-          "$actionlint_bin" -version >/dev/null
-
-          shopt -s nullglob
-          strict_workflows=()
-          npm_version_workflow=""
-          for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
-            if [[ "$wf" == ".github/workflows/npm-version.yml" ]]; then
-              npm_version_workflow="$wf"
-            else
-              strict_workflows+=("$wf")
-            fi
-          done
-          if [[ "${#strict_workflows[@]}" -eq 0 ]]; then
-            printf 'No workflows found for strict actionlint\n' >&2
-            exit 1
-          fi
-          if [[ -z "$npm_version_workflow" ]]; then
-            printf 'Expected .github/workflows/npm-version.yml not found\n' >&2
-            exit 1
-          fi
-
-          "$actionlint_bin" -shellcheck "$shellcheck_bin" "${strict_workflows[@]}"
-          awk '
-            /^concurrency:[[:space:]]*$/ { in_conc = 1; next }
-            in_conc && /^[^[:space:]#]/ { in_conc = 0 }
-            in_conc && /^[[:space:]]+queue:/ {
-              count++
-              if ($0 ~ /^[[:space:]]+queue:[[:space:]]*max([[:space:]]+#.*|[[:space:]]*)?$/) valid++
-            }
-            END { exit(count == 1 && valid == 1 ? 0 : 1) }
-          ' "$npm_version_workflow"
-          "$actionlint_bin" -shellcheck "$shellcheck_bin" \
-            -ignore 'unexpected key "queue" for "concurrency" section' \
-            "$npm_version_workflow"
+          scripts/lint-workflows.sh "$actionlint_bin" "$shellcheck_bin"
 
   compatibility:
     uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main

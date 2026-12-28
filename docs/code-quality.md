@@ -23,37 +23,12 @@ The migration on branch `chore/standards-v1-5` (based on `origin/main` `08ccad61
 On the `chore/standards-v1-5` adoption worktree:
 
 - `npm run verify:oracle` passed cleanly (`format:check` on 51 files, type-aware `lint` on 33 files with 0 warnings and 0 errors, `build:worker`, `check:oracle-extension`, `check:platform-smoke` invariants, `check:oracle-real-smoke`, `typecheck`, `test:all` with 89/89 tests passing, and `pack:check`).
-- Workflow linting fails closed on missing `shellcheck`, runs strict `actionlint` on all workflows except `npm-version.yml`, asserts `concurrency.queue: max` in `npm-version.yml`, and scopes the `queue` ignore to `npm-version.yml` only:
+- [scripts/lint-workflows.sh](../scripts/lint-workflows.sh) is the single workflow lint policy used locally and in CI. It expects `actionlint v1.7.12` and `shellcheck v0.12.0` (accepting optional `[actionlint-bin] [shellcheck-bin]` overrides that default to `PATH`), fails closed if either binary is missing or fails its version check, runs strict `actionlint` on all workflows except `npm-version.yml`, asserts `concurrency.queue: max` in `npm-version.yml`, and scopes the `queue` ignore to `npm-version.yml` only:
 
 ```bash
-shellcheck_bin="$(command -v shellcheck)" && "$shellcheck_bin" --version >/dev/null &&
-  shopt -s nullglob &&
-  strict_workflows=() &&
-  npm_version_workflow="" &&
-  for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
-    if [[ "$wf" == ".github/workflows/npm-version.yml" ]]; then
-      npm_version_workflow="$wf"
-    else
-      strict_workflows+=("$wf")
-    fi
-  done &&
-  test "${#strict_workflows[@]}" -gt 0 &&
-  test -n "$npm_version_workflow" &&
-  actionlint -shellcheck "$shellcheck_bin" "${strict_workflows[@]}" &&
-  awk '
-    /^concurrency:[[:space:]]*$/ { in_conc = 1; next }
-    in_conc && /^[^[:space:]#]/ { in_conc = 0 }
-    in_conc && /^[[:space:]]+queue:/ {
-      count++
-      if ($0 ~ /^[[:space:]]+queue:[[:space:]]*max([[:space:]]+#.*|[[:space:]]*)?$/) valid++
-    }
-    END { exit(count == 1 && valid == 1 ? 0 : 1) }
-  ' "$npm_version_workflow" &&
-  actionlint -shellcheck "$shellcheck_bin" \
-    -ignore 'unexpected key "queue" for "concurrency" section' \
-    "$npm_version_workflow"
+scripts/lint-workflows.sh
 ```
 
-[Pi compatibility](../.github/workflows/pi-compatibility.yml) runs this workflow lint gate in CI (`workflow-lint` job, using checksum-verified `shellcheck v0.12.0` and `actionlint v1.7.12` binaries) alongside the delegated compatibility workflow.
+[Pi compatibility](../.github/workflows/pi-compatibility.yml) invokes this same script in CI (`workflow-lint` job), passing its checksum-verified `actionlint v1.7.12` and `shellcheck v0.12.0` binaries, alongside the delegated compatibility workflow.
 
 This record reflects local worktree verification; link the PR and hosted CI runs on the candidate revision once pushed for full compatibility, build, and release qualification evidence. `npm run check:static` includes `npm run format:check` and `npm run lint`; the compiler runs separately in `npm run check:runtime` against each Pi target.
