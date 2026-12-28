@@ -12,7 +12,7 @@ const config = {
   },
   ubuntuContainerImage: "pi-oracle-platform-smoke:node26.15.1",
   ubuntuContainerBaseImage:
-    "cimg/node:26.9@sha256:bc55340028b0f175fd51352235da98f38cfa54e84beabc73e2f49683d6353545",
+    "cimg/node:26.15.1@sha256:2c82624604da9cc0fc67ab744e913c72c15a7bd65ad2f1add6fa41ae272781da",
 
   nodeValidationMajor: 26,
   realSmoke: {
