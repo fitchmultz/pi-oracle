@@ -198,7 +198,13 @@ function verifyPackageExclusions() {
   const output = shell("npm pack --dry-run --json", { timeout: 120_000 });
   const parsed = parseJson(output);
   // npm 11 returns an array; npm 12 keys the same records by package name.
-  const [pack] = isRecord(parsed) ? Object.values(parsed) : [];
+  /** @type {unknown} */
+  let pack;
+  if (Array.isArray(parsed)) {
+    pack = parsed[0];
+  } else if (isRecord(parsed)) {
+    [pack] = Object.values(parsed);
+  }
   const entries = isRecord(pack) ? pack.files : undefined;
   const hasFiles = Boolean(entries);
   if (!hasFiles) {

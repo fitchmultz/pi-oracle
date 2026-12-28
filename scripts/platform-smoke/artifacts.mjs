@@ -11,7 +11,7 @@ import { relative, resolve } from "node:path";
  * @returns {value is Record<string, unknown>}
  */
 export function isRecord(value) {
-  return value !== null && typeof value === "object";
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /** @param {string} path */

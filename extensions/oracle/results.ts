@@ -17,8 +17,11 @@ type ReadOutput = Static<typeof READ_OUTPUT>;
 type CompleteResponse = Extract<ReadOutput, { responsePath: string }>;
 export type ToolReply<T extends JsonObject> = AgentToolResult<T> & { structuredContent: T };
 
-export function hasText(value: string | undefined): value is string {
-  return Boolean(value);
+declare const nonEmptyTextBrand: unique symbol;
+type NonEmptyText = string & { readonly [nonEmptyTextBrand]: true };
+
+export function hasText(value: string | undefined): value is NonEmptyText {
+  return typeof value === "string" && value.length > 0;
 }
 
 export function errorMessage(error: unknown): string {
