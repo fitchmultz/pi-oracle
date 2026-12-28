@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.7.63 - 2026-12-28
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: bump Pi development dependencies to 1.12.0 (PIF-447) (#141) ([392670f](https://github.com/fitchmultz/pi-oracle/commit/392670fbf9644ed505bf9f42ee57aea40d16f56f))
+
+### What's Changed
+
+- chore: bump Pi development dependencies to 1.12.0 (PIF-447) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/141
+- Default optional Oracle model-agent smoke runs to OpenAI (PIF-448) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/142
+- Default opt-in Oracle smoke runs to GPT-6 Luna (PIF-448) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/143
+- ci: batch npm version checks weekly (PIF-450) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/144
+- chore(quality): adopt strict TypeScript, Oxlint, Oxfmt, and Agentic Engineering Baseline (PIF-453) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/145
+- fix: fail fast on closed-tab auth probes, stream-cap archive size, harden jobId/origin/temp/watcher boundaries (PIF-455) by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/146
+- fix: remove unmeasured PowerShell timeout/maxBuffer limits from POSIX ps query by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/147
+- perf: single-pass archive selection and shared job scan by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/148
+- chore: migrate to FitchHub standards v1.5 / v6.2 by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/149
+- chore(ci): move release and platform-smoke pins to Node 26 by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/150
+- chore(smoke): pin cimg/node base image to 26.15.1 by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/151
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.62...v0.7.63
+
 ## 0.7.62 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->
