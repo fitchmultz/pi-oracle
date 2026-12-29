@@ -68,7 +68,7 @@
     "release:check": "npm run verify:oracle && npm run smoke:platform:all"
   },
   "dependencies": {
-    "agent-browser": "^0.45.0",
+    "agent-browser": "^0.45.1",
     "modern-tar": "^0.8.7",
     "valibot": "^1.6.0"
   },

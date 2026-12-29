@@ -2,8 +2,9 @@ import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { lstat, rm, watch, writeFile } from "node:fs/promises";
+import { lstat, rm, watch, writeFile, type FileChangeInfo } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { scrubBrowserSubprocessEnv } from "./browser.ts";
 import { isRecord, type OracleConfig } from "./config.ts";
 import {
@@ -36,6 +37,7 @@ export {
 
 const TERMINAL_JOB_STATUSES = new Set<OracleJobStatus>(["complete", "failed", "cancelled"]);
 const LIVENESS_INTERVAL_MS = 15_000;
+const DARWIN_WATCH_ARM_RECHECK_MS = 200;
 
 export function isTerminalStatus(status: OracleJobStatus): boolean {
   return TERMINAL_JOB_STATUSES.has(status);
@@ -541,6 +543,39 @@ export class JobWatcher {
     return true;
   }
 
+  private async waitForFirstWatchEvent(
+    jobId: string,
+    first: Promise<IteratorResult<FileChangeInfo<string>>>,
+    signal: AbortSignal,
+  ): Promise<IteratorResult<FileChangeInfo<string>> | undefined> {
+    if (process.platform !== "darwin") {
+      return first;
+    }
+    // libuv starts macOS FSEvents streams asynchronously on a CFRunLoop thread;
+    // a write during stream startup can be dropped before FSEventStreamStart completes.
+    const armCheck = new AbortController();
+    const armSignal = AbortSignal.any([signal, armCheck.signal]);
+    try {
+      const settled = await Promise.race([
+        first.then((next) => ({ kind: "event" as const, next })),
+        sleep(
+          DARWIN_WATCH_ARM_RECHECK_MS,
+          { kind: "recheck" as const },
+          { signal: armSignal, ref: false },
+        ),
+      ]);
+      if (settled.kind === "event") {
+        return settled.next;
+      }
+      if (await this.checkJob(jobId)) {
+        return undefined;
+      }
+      return await first;
+    } finally {
+      armCheck.abort();
+    }
+  }
+
   private async watchJobDir(
     jobId: string,
     jobDir: string,
@@ -558,7 +593,11 @@ export class JobWatcher {
         return;
       }
 
-      for (let result = await first; result.done !== true; result = await watcher.next()) {
+      const initial = await this.waitForFirstWatchEvent(jobId, first, signal);
+      if (initial === undefined) {
+        return;
+      }
+      for (let result = initial; result.done !== true; result = await watcher.next()) {
         if (signal.aborted) {
           break;
         }

@@ -13,7 +13,7 @@ import fs, {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -274,7 +274,12 @@ await test("agent-browser sees equivalent Windows settings from clean and mixed 
   if (address !== null && typeof address === "object") {
     await writeFile(join(root, "oracle.port"), String(address.port));
   }
-  await writeFile(join(root, "oracle.version"), "0.45.0");
+  const installedAgentBrowserPkg: unknown = createRequire(import.meta.url)(
+    "agent-browser/package.json",
+  );
+  expectRecord(installedAgentBrowserPkg);
+  assert.equal(typeof installedAgentBrowserPkg.version, "string");
+  await writeFile(join(root, "oracle.version"), String(installedAgentBrowserPkg.version));
   await writeFile(join(root, "oracle.config"), '{"debug":false}');
 
   const dataDir = join(root, "oracle-data");
@@ -416,6 +421,7 @@ await test("agent-browser ignores project config and ambient output formatting w
           caCert: "/etc/ssl/corp-ca.pem",
           json: true,
           contentBoundaries: true,
+          observe: true,
         }),
       );
       const posixCache = { platform: "linux" } as const;
@@ -429,6 +435,7 @@ await test("agent-browser ignores project config and ambient output formatting w
           AGENT_BROWSER_ENCRYPTION_KEY: "0".repeat(64),
           AGENT_BROWSER_JSON: "1",
           AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
+          AGENT_BROWSER_OBSERVE: "1",
           AGENT_BROWSER_SESSION: "hijack",
         },
         posixCache,
@@ -439,6 +446,7 @@ await test("agent-browser ignores project config and ambient output formatting w
       assert.equal(isolated.AGENT_BROWSER_ENCRYPTION_KEY, "0".repeat(64));
       assert.equal(isolated.AGENT_BROWSER_JSON, undefined);
       assert.equal(isolated.AGENT_BROWSER_CONTENT_BOUNDARIES, undefined);
+      assert.equal(isolated.AGENT_BROWSER_OBSERVE, undefined);
       assert.equal(isolated.AGENT_BROWSER_SESSION, undefined);
       assert.ok(
         isolated.AGENT_BROWSER_CONFIG !== undefined && isolated.AGENT_BROWSER_CONFIG.length > 0,
