@@ -21,6 +21,8 @@ export {
 
 const require = createRequire(import.meta.url);
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
+/** Leaves headroom above agent-browser's 60s cold-start read budget (30s launch + 25s load + 5s margin). */
+const OPEN_COMMAND_TIMEOUT_MS = 70_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
 
 export interface AgentBrowserCommand {
@@ -359,7 +361,10 @@ export class BrowserSession {
   }
 
   async open(url: string, opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.launchArgs, "open", url], opts);
+    const res = await runAgentBrowser([...this.launchArgs, "open", url], {
+      ...opts,
+      timeoutMs: opts?.timeoutMs ?? OPEN_COMMAND_TIMEOUT_MS,
+    });
     return res.stdout;
   }
 

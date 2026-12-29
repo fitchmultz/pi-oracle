@@ -28,6 +28,7 @@ const SCRUBBED_BROWSER_ENV_KEYS = new Set([
   "AGENT_BROWSER_ANNOTATE",
   "AGENT_BROWSER_DEBUG",
   "AGENT_BROWSER_CONTENT_BOUNDARIES",
+  "AGENT_BROWSER_OBSERVE",
   "AGENT_BROWSER_MAX_OUTPUT",
   "AGENT_BROWSER_HEADED",
   "AGENT_BROWSER_COLOR_SCHEME",
@@ -53,6 +54,7 @@ const SCRUBBED_AGENT_BROWSER_CONFIG_KEYS = new Set([
   "annotate",
   "debug",
   "contentBoundaries",
+  "observe",
   "maxOutput",
   "headed",
   "colorScheme",
@@ -75,7 +77,7 @@ const SCRUBBED_AGENT_BROWSER_CONFIG_KEYS = new Set([
 
 const CA_CERT_CONFIG_KEYS = new Set(["caCert", "clearCaCert"]);
 
-// agent-browser@0.45.0 accepts --ca-cert / config caCert across platforms only for these non-browser commands;
+// agent-browser@0.45.1 accepts --ca-cert / config caCert across platforms only for these non-browser commands;
 // local browser launches only support --ca-cert on Linux.
 const CA_CERT_CROSS_PLATFORM_COMMANDS = new Set([
   "install",
@@ -102,6 +104,8 @@ const GLOBAL_FLAGS_WITH_VALUE = new Set([
   "--provider",
   "--headers",
   "--cdp-headers",
+  "--capabilities",
+  "--max-sessions",
   "--extension",
   "--init-script",
   "--input-mode",
@@ -151,7 +155,7 @@ export function scrubBrowserSubprocessEnv(
   return next;
 }
 
-// agent-browser v0.45.0: only fields in cli/src/flags.rs Config with an env equivalent.
+// agent-browser v0.45.1: only fields in cli/src/flags.rs Config with an env equivalent.
 const WINDOWS_TRUSTED_CONFIG_STRING_ENV = {
   namespace: "AGENT_BROWSER_NAMESPACE",
   executablePath: "AGENT_BROWSER_EXECUTABLE_PATH",
@@ -165,6 +169,7 @@ const WINDOWS_TRUSTED_CONFIG_STRING_ENV = {
   provider: "AGENT_BROWSER_PROVIDER",
   cdp: "AGENT_BROWSER_CDP",
   cdpHeaders: "AGENT_BROWSER_CDP_HEADERS",
+  capabilities: "AGENT_BROWSER_CAPABILITIES",
   model: "AI_GATEWAY_MODEL",
   screenshotDir: "AGENT_BROWSER_SCREENSHOT_DIR",
   screenshotFormat: "AGENT_BROWSER_SCREENSHOT_FORMAT",
@@ -256,7 +261,7 @@ const IDLE_TIMEOUT_UNITS = new Map([
 ]);
 
 function isAgentBrowserIdleTimeout(value: string | undefined): boolean {
-  // v0.45.0 trims with Rust str::trim() (Unicode White_Space, including U+0085) and parses u64 ms or s/m/h.
+  // v0.45.1 trims with Rust str::trim() (Unicode White_Space, including U+0085) and parses u64 ms or s/m/h.
   const trimmed = value?.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") ?? "";
   const match = /^(\+?\d+)([smh])?$/.exec(trimmed);
   if (!match) {
@@ -265,6 +270,18 @@ function isAgentBrowserIdleTimeout(value: string | undefined): boolean {
   const [, amount, unit = ""] = match;
   const multiplier = IDLE_TIMEOUT_UNITS.get(unit) ?? 1n;
   return amount !== undefined && BigInt(amount) * multiplier <= 0xffff_ffff_ffff_ffffn;
+}
+
+function isAgentBrowserMaxSessions(value: string | undefined): boolean {
+  const trimmed = value?.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") ?? "";
+  return /^\+?\d+$/.test(trimmed) && BigInt(trimmed) <= 0xffff_ffff_ffff_ffffn;
+}
+
+function trustedMaxSessions(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return String(value);
+  }
+  return typeof value === "string" && isAgentBrowserMaxSessions(value) ? value : undefined;
 }
 
 function trustedScalarEnv(
@@ -283,6 +300,12 @@ function trustedScalarEnv(
     !isAgentBrowserIdleTimeout(env.AGENT_BROWSER_IDLE_TIMEOUT_MS)
   ) {
     overrides.AGENT_BROWSER_IDLE_TIMEOUT_MS = filtered.idleTimeout;
+  }
+  if (
+    typeof filtered.smoothScrolling === "boolean" &&
+    env.AGENT_BROWSER_SMOOTH_SCROLLING === undefined
+  ) {
+    overrides.AGENT_BROWSER_SMOOTH_SCROLLING = String(filtered.smoothScrolling);
   }
   for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_TRUE_ENV)) {
     if (filtered[key] === true) {
@@ -355,6 +378,10 @@ function projectWindowsEnv(
     quality <= 0xffffffff
   ) {
     env.AGENT_BROWSER_SCREENSHOT_QUALITY ??= String(quality);
+  }
+  const maxSessions = trustedMaxSessions(filtered.maxSessions);
+  if (maxSessions !== undefined && !isAgentBrowserMaxSessions(env.AGENT_BROWSER_MAX_SESSIONS)) {
+    env.AGENT_BROWSER_MAX_SESSIONS = maxSessions;
   }
   return Object.assign(env, trustedCaEnv(baseEnv, filtered));
 }
@@ -498,7 +525,7 @@ function projectWindowsHeaders(args: readonly string[], headers: unknown): strin
 export async function createPrivateHeaderConfig(
   headers: string,
 ): Promise<{ path: string; dispose: () => void }> {
-  // In v0.45.0 origin headers are config/CLI-only (AGENT_BROWSER_CDP_HEADERS is unrelated).
+  // In v0.45.1 origin headers are config/CLI-only (AGENT_BROWSER_CDP_HEADERS is unrelated).
   // Windows ignores POSIX modes; create an owner-only inheritable DACL before writing any secret.
   const dir =
     process.platform === "win32"
