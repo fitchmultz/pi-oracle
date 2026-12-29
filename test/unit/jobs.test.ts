@@ -645,54 +645,39 @@ await test("JobWatcher treats the first macOS watch event as a wakeup even for a
   t.after(() => rm(root, { recursive: true, force: true }));
   t.mock.property(process, "platform", "darwin");
 
-  const queuedEvents: Array<FileChangeInfo<string>> = [];
-  const waiters: Array<PromiseWithResolvers<IteratorResult<FileChangeInfo<string>>>> = [];
+  let activeController: ReadableStreamDefaultController<FileChangeInfo<string>> | undefined;
   const emitEvent = (filename: string) => {
-    const event: FileChangeInfo<string> = { eventType: "rename", filename };
-    const waiter = waiters.shift();
-    if (waiter) {
-      waiter.resolve({ done: false, value: event });
-    } else {
-      queuedEvents.push(event);
-    }
+    assert.ok(activeController, "expected active watcher stream");
+    activeController.enqueue({ eventType: "rename", filename });
   };
   const fakeWatch = (
     _path: Parameters<typeof fs.watch>[0],
     options?: Parameters<typeof fs.watch>[1],
   ): NodeJS.AsyncIterator<FileChangeInfo<string>> => {
     const signal = typeof options === "object" ? options.signal : undefined;
-    const abortError = () => Object.assign(new Error("aborted"), { name: "AbortError" });
-    return {
-      [Symbol.asyncIterator]() {
-        return this;
-      },
-      next() {
-        const queued = queuedEvents.shift();
-        if (queued) {
-          return Promise.resolve({ done: false as const, value: queued });
-        }
+    let onAbort: (() => void) | undefined;
+    const stream = new ReadableStream<FileChangeInfo<string>>({
+      start(controller) {
+        activeController = controller;
+        onAbort = () => {
+          if (activeController === controller) {
+            activeController = undefined;
+          }
+          controller.error(signal?.reason);
+        };
         if (signal?.aborted === true) {
-          return Promise.reject(abortError());
+          onAbort();
+          return;
         }
-        const pending = Promise.withResolvers<IteratorResult<FileChangeInfo<string>>>();
-        signal?.addEventListener(
-          "abort",
-          () => {
-            const index = waiters.indexOf(pending);
-            if (index >= 0) {
-              waiters.splice(index, 1);
-            }
-            pending.reject(abortError());
-          },
-          { once: true },
-        );
-        waiters.push(pending);
-        return pending.promise;
+        signal?.addEventListener("abort", onAbort, { once: true });
       },
-      async [Symbol.asyncDispose]() {
-        // Synthetic watcher owns no file descriptor.
+      cancel() {
+        if (onAbort) {
+          signal?.removeEventListener("abort", onAbort);
+        }
       },
-    };
+    });
+    return stream[Symbol.asyncIterator]();
   };
   t.mock.method(fs, "watch", fakeWatch);
   syncBuiltinESMExports();
