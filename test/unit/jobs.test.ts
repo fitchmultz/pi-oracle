@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
-import fs, { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import fs, {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  utimes,
+  writeFile,
+  type FileChangeInfo,
+} from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -630,6 +638,175 @@ await test("JobWatcher catches atomic completion during the initial non-terminal
   );
   await setImmediate();
   assert.equal(watcher.activeCount, 0);
+});
+
+await test("JobWatcher treats the first macOS watch event as a wakeup even for an unrelated filename", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-watcher-darwin-first-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.mock.property(process, "platform", "darwin");
+
+  const queuedEvents: Array<FileChangeInfo<string>> = [];
+  const waiters: Array<PromiseWithResolvers<IteratorResult<FileChangeInfo<string>>>> = [];
+  const emitEvent = (filename: string) => {
+    const event: FileChangeInfo<string> = { eventType: "rename", filename };
+    const waiter = waiters.shift();
+    if (waiter) {
+      waiter.resolve({ done: false, value: event });
+    } else {
+      queuedEvents.push(event);
+    }
+  };
+  const fakeWatch = (
+    _path: Parameters<typeof fs.watch>[0],
+    options?: Parameters<typeof fs.watch>[1],
+  ): NodeJS.AsyncIterator<FileChangeInfo<string>> => {
+    const signal = typeof options === "object" ? options.signal : undefined;
+    const abortError = () => Object.assign(new Error("aborted"), { name: "AbortError" });
+    return {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      next() {
+        const queued = queuedEvents.shift();
+        if (queued) {
+          return Promise.resolve({ done: false as const, value: queued });
+        }
+        if (signal?.aborted === true) {
+          return Promise.reject(abortError());
+        }
+        const pending = Promise.withResolvers<IteratorResult<FileChangeInfo<string>>>();
+        signal?.addEventListener(
+          "abort",
+          () => {
+            const index = waiters.indexOf(pending);
+            if (index >= 0) {
+              waiters.splice(index, 1);
+            }
+            pending.reject(abortError());
+          },
+          { once: true },
+        );
+        waiters.push(pending);
+        return pending.promise;
+      },
+      async [Symbol.asyncDispose]() {
+        // Synthetic watcher owns no file descriptor.
+      },
+    };
+  };
+  t.mock.method(fs, "watch", fakeWatch);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  await t.test(
+    "delivers completion when a missed job.json rename is followed by worker.lock",
+    async () => {
+      const { job, jobDir } = await createJobRecord({
+        provider: "chatgpt",
+        cwd: root,
+        prompt: "darwin missed rename",
+        config: DEFAULT_ORACLE_CONFIG,
+        agentDir: root,
+      });
+      const delivered = Promise.withResolvers<OracleJob>();
+      const watcher = new JobWatcher({
+        agentDir: root,
+        livenessIntervalMs: 60_000,
+        onJobTerminal: delivered.resolve,
+        onError: delivered.reject,
+      });
+      t.after(() => watcher.dispose());
+      const initialDone = Promise.withResolvers<undefined>();
+      const origCheck = watcher.checkJob.bind(watcher);
+      t.mock.method(
+        watcher,
+        "checkJob",
+        async (id: string) => {
+          const result = await origCheck(id);
+          initialDone.resolve(undefined);
+          return result;
+        },
+        { times: 1 },
+      );
+
+      watcher.track(job.id);
+      await initialDone.promise;
+      await writeJsonAtomic(getJobJsonPath(jobDir), {
+        ...job,
+        status: "complete",
+        phase: "complete",
+      });
+      // First event is unrelated (e.g., worker.lock cleanup) and arrives before the 200ms recheck.
+      emitEvent("worker.lock");
+
+      const result = await withDeadline(delivered.promise, 1_000, () =>
+        assert.fail("completion stalled after unrelated first macOS watch event"),
+      );
+      assert.equal(result.id, job.id);
+      assert.equal(result.status, "complete");
+      await setImmediate();
+      assert.equal(watcher.activeCount, 0);
+    },
+  );
+
+  await t.test("still ignores subsequent unrelated filenames after the first wakeup", async () => {
+    const { job, jobDir } = await createJobRecord({
+      provider: "chatgpt",
+      cwd: root,
+      prompt: "darwin subsequent filter",
+      config: DEFAULT_ORACLE_CONFIG,
+      agentDir: root,
+    });
+    const delivered = Promise.withResolvers<OracleJob>();
+    const watcher = new JobWatcher({
+      agentDir: root,
+      livenessIntervalMs: 60_000,
+      onJobTerminal: delivered.resolve,
+      onError: delivered.reject,
+    });
+    t.after(() => watcher.dispose());
+    let checks = 0;
+    const checkCountChanged = () => {
+      checks += 1;
+    };
+    const origCheck = watcher.checkJob.bind(watcher);
+    const secondCheckDone = Promise.withResolvers<undefined>();
+    t.mock.method(watcher, "checkJob", async (id: string) => {
+      checkCountChanged();
+      const result = await origCheck(id);
+      if (checks === 2) {
+        secondCheckDone.resolve(undefined);
+      }
+      return result;
+    });
+
+    watcher.track(job.id);
+    // First unrelated event wakes up once while job is still queued.
+    emitEvent("worker.lock");
+    await withDeadline(secondCheckDone.promise, 1_000, () =>
+      assert.fail("first macOS event did not trigger wakeup check"),
+    );
+    // Subsequent unrelated event must be filtered out without re-reading job.json.
+    emitEvent("worker.lock");
+    await setImmediate();
+    await setImmediate();
+    assert.equal(checks, 2);
+
+    await writeJsonAtomic(getJobJsonPath(jobDir), {
+      ...job,
+      status: "complete",
+      phase: "complete",
+    });
+    emitEvent("job.json");
+    const result = await withDeadline(delivered.promise, 1_000, () =>
+      assert.fail("completion missed on subsequent job.json event"),
+    );
+    assert.equal(result.id, job.id);
+    assert.equal(checks, 3);
+  });
 });
 
 await test("JobWatcher follows a live worker through an invalid record and atomic replacement", async (t) => {

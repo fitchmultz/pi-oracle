@@ -545,6 +545,7 @@ export class JobWatcher {
 
   private async waitForFirstWatchEvent(
     jobId: string,
+    watcher: AsyncIterator<FileChangeInfo<string>>,
     first: Promise<IteratorResult<FileChangeInfo<string>>>,
     signal: AbortSignal,
   ): Promise<IteratorResult<FileChangeInfo<string>> | undefined> {
@@ -555,8 +556,11 @@ export class JobWatcher {
     // a write during stream startup can be dropped before FSEventStreamStart completes.
     const armCheck = new AbortController();
     const armSignal = AbortSignal.any([signal, armCheck.signal]);
+    let settled:
+      | { kind: "event"; next: IteratorResult<FileChangeInfo<string>> }
+      | { kind: "recheck" };
     try {
-      const settled = await Promise.race([
+      settled = await Promise.race([
         first.then((next) => ({ kind: "event" as const, next })),
         sleep(
           DARWIN_WATCH_ARM_RECHECK_MS,
@@ -564,16 +568,24 @@ export class JobWatcher {
           { signal: armSignal, ref: false },
         ),
       ]);
-      if (settled.kind === "event") {
-        return settled.next;
-      }
-      if (await this.checkJob(jobId)) {
-        return undefined;
-      }
-      return await first;
     } finally {
       armCheck.abort();
     }
+    if (settled.kind === "event") {
+      if (settled.next.done === true || signal.aborted) {
+        return settled.next;
+      }
+      // Treat the first Darwin event as a post-arm wakeup regardless of filename
+      // (for example, worker.lock cleanup after a dropped job.json rename).
+      if (await this.checkJob(jobId)) {
+        return undefined;
+      }
+      return watcher.next();
+    }
+    if (await this.checkJob(jobId)) {
+      return undefined;
+    }
+    return first;
   }
 
   private async watchJobDir(
@@ -593,7 +605,7 @@ export class JobWatcher {
         return;
       }
 
-      const initial = await this.waitForFirstWatchEvent(jobId, first, signal);
+      const initial = await this.waitForFirstWatchEvent(jobId, watcher, first, signal);
       if (initial === undefined) {
         return;
       }
