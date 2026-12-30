@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs as parseNodeArgs } from "node:util";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -74,29 +75,40 @@ Exit codes:
 `);
 }
 
-/** @param {string[]} argv */
-function parseArgs(argv) {
-  /** @type {{command: "run" | "doctor" | "help" | null, target: string | null, suite: string | null}} */
-  const args = { command: null, target: null, suite: null };
-  for (let i = 2; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--help" || arg === "-h") {
-      args.command = "help";
-      return args;
-    }
-    if (arg === "doctor" || arg === "run") {
-      args.command = arg;
-      continue;
-    }
-    const value = argv[i + 1];
-    if ((arg === "--target" || arg === "--suite") && value !== undefined) {
-      args[arg === "--target" ? "target" : "suite"] = value;
-      i += 1;
-      continue;
-    }
-    throw new Error(`unknown argument: ${String(arg)}`);
+/**
+ * @param {string[]} argv
+ * @returns {{ command: "run" | "doctor" | "help" | null, target: string | null, suite: string | null }}
+ */
+function parseCliArgs(argv) {
+  const { values, positionals } = parseNodeArgs({
+    args: argv.slice(2),
+    options: {
+      help: { type: "boolean", short: "h", default: false },
+      target: { type: "string" },
+      suite: { type: "string" },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  if (values.help) {
+    return { command: "help", target: null, suite: null };
   }
-  return args;
+  if (positionals.length > 1) {
+    throw new Error(`unknown argument: ${String(positionals[1])}`);
+  }
+  const rawCommand = positionals[0];
+  /** @type {"run" | "doctor" | "help" | null} */
+  let command = null;
+  if (rawCommand === "doctor" || rawCommand === "run") {
+    command = rawCommand;
+  } else if (rawCommand !== undefined) {
+    throw new Error(`unknown argument: ${rawCommand}`);
+  }
+  return {
+    command,
+    target: values.target ?? null,
+    suite: values.suite ?? null,
+  };
 }
 
 /** @param {string} value */
@@ -256,7 +268,7 @@ function selectTargets(value, config) {
 
 async function main() {
   const config = await loadConfig();
-  const args = parseArgs(process.argv);
+  const args = parseCliArgs(process.argv);
   if (args.command === null || args.command === "help") {
     printHelp(config);
     process.exit(args.command === "help" ? 0 : 1);

@@ -33,14 +33,17 @@ import {
   resolveWorkerScriptPath,
 } from "../../extensions/oracle/index.ts";
 import {
+  acquireExclusiveProcessLock,
   cancelJob,
   cleanJobDir,
   createJobRecord,
+  getAdmissionLockPath,
   getJobJsonPath,
   getProcessIdentity,
   isJobNotified,
   listJobs,
   readJob,
+  releaseExclusiveProcessLock,
   spawnDetachedWorker,
   writeJsonAtomic,
 } from "../../extensions/oracle/jobs.ts";
@@ -626,6 +629,51 @@ await test("extension registers tools, commands, completions, prompt guidance, c
     const followUpId = submittedJobId(zeroArchiveFollowUp);
     await cancelJob(followUpId);
     await cleanJobDir(followUpId);
+
+    await t.test(
+      "admission lock wait aborts on caller signal and resumes once released",
+      async () => {
+        const lockPath = getAdmissionLockPath();
+        const heldLock = await acquireExclusiveProcessLock(lockPath);
+        assert.ok(heldLock, "expected to acquire admission.lock for contention test");
+        try {
+          const abortWhileWaiting = new AbortController();
+          const abortStarted = performance.now();
+          const abortTimer = setTimeout(() => abortWhileWaiting.abort(), 60);
+          try {
+            const aborted = await submit.execute(
+              "c8d-lock-abort",
+              {
+                prompt: "Aborted while waiting for admission lock",
+                followUpJobId: jobId,
+              },
+              abortWhileWaiting.signal,
+            );
+            assert.equal(aborted.isError, true);
+            assert.equal(output(aborted)["code"], "aborted");
+            assert.ok(performance.now() - abortStarted >= 40, "expected wait until abort signal");
+          } finally {
+            clearTimeout(abortTimer);
+          }
+
+          const releaseStarted = performance.now();
+          const [afterRelease] = await Promise.all([
+            submit.execute("c8e-lock-release", {
+              prompt: "Proceeds once admission lock releases",
+              followUpJobId: jobId,
+            }),
+            sleep(60).then(() => releaseExclusiveProcessLock(lockPath, heldLock.nonce)),
+          ]);
+          assert.notEqual(afterRelease.isError, true);
+          assert.ok(performance.now() - releaseStarted >= 40, "expected wait until lock release");
+          const resumedId = submittedJobId(afterRelease);
+          await cancelJob(resumedId);
+          await cleanJobDir(resumedId);
+        } finally {
+          await releaseExclusiveProcessLock(lockPath, heldLock.nonce);
+        }
+      },
+    );
 
     for (let i = 0; i < DEFAULT_ORACLE_CONFIG.browser.maxConcurrentJobs; i += 1) {
       const { job: qJob, jobDir: qDir } = await createJobRecord({

@@ -57,7 +57,7 @@ import {
 
 const BUNDLED_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.mjs", import.meta.url));
 const SOURCE_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
-const ADMISSION_LOCK_TIMEOUT_MS = 15_000;
+const ADMISSION_LOCK_RETRY_MS = 25;
 
 export function resolveWorkerScriptPath(
   sourcePath = SOURCE_WORKER_SCRIPT_PATH,
@@ -484,24 +484,16 @@ function archiveFailure(error: unknown, signal: AbortSignal | undefined) {
 }
 
 async function acquireAdmissionLock(lockPath: string, signal: AbortSignal | undefined) {
-  const deadline = performance.now() + ADMISSION_LOCK_TIMEOUT_MS;
-  do {
+  // Dead lock holders are reclaimed deterministically inside acquireExclusiveProcessLock;
+  // live contention waits cleanly until the lock clears or the caller aborts.
+  while (true) {
     signal?.throwIfAborted();
     const lock = await acquireExclusiveProcessLock(lockPath);
-    const remaining = deadline - performance.now();
     if (lock) {
-      if (remaining > 0) {
-        return lock;
-      }
-      await releaseExclusiveProcessLock(lockPath, lock.nonce);
-      break;
+      return lock;
     }
-    if (remaining <= 0) {
-      break;
-    }
-    await sleep(Math.min(25, remaining), undefined, { signal });
-  } while (performance.now() < deadline);
-  throw new Error(`Timed out waiting for Oracle submission lock ${lockPath}.`);
+    await sleep(ADMISSION_LOCK_RETRY_MS, undefined, { signal });
+  }
 }
 
 async function dispatch(
@@ -511,29 +503,35 @@ async function dispatch(
   signal: AbortSignal | undefined,
   track: (id: string) => void,
 ): Promise<ToolReply<SubmitOutput>> {
-  let job: OracleJob;
+  let job: OracleJob | undefined;
   let spawned: Awaited<ReturnType<typeof spawnDetachedWorker>>;
   try {
     const lockPath = getAdmissionLockPath();
+    let admission: Awaited<ReturnType<typeof checkQueueAdmission>>;
     const lock = await acquireAdmissionLock(lockPath, signal);
     try {
       signal?.throwIfAborted();
-      const admission = await checkQueueAdmission(
+      admission = await checkQueueAdmission(
         input.config,
         input.archivePath !== undefined,
         input.archiveBytes,
       );
-      if (admission) {
-        await removeJobDir(jobDir);
-        return failure(admission);
+      if (!admission) {
+        ({ job } = await createJobRecord({
+          ...input,
+          sessionId: ctx.sessionManager.getSessionId(),
+          sessionFile: ctx.sessionManager.getSessionFile(),
+        }));
       }
-      ({ job } = await createJobRecord({
-        ...input,
-        sessionId: ctx.sessionManager.getSessionId(),
-        sessionFile: ctx.sessionManager.getSessionFile(),
-      }));
     } finally {
       await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    }
+    if (admission) {
+      await removeJobDir(jobDir);
+      return failure(admission);
+    }
+    if (!job) {
+      throw new Error("Oracle job record was not created.");
     }
     if (isAborted(signal)) {
       await removeJobDir(jobDir);

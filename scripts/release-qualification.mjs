@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parseArgs as parseNodeArgs } from "node:util";
 
 const USE_PROCESS_GROUP = process.platform !== "win32";
 const SIGKILL_ESCALATION_MS = 5_000;
@@ -133,50 +134,45 @@ function isPrepareHostFn(value) {
  * @param {string[]} argv
  * @returns {{ help: true } | { help: false, options: QualificationArgs }}
  */
-function parseArgs(argv) {
-  /** @type {Record<string, string>} */
-  const raw = {};
-  const valueFlags = new Set([
-    "--automation-dir",
-    "--candidate-dir",
-    "--fork-dir",
-    "--extension-dir",
-    "--evidence-root",
-    "--official-version",
-    "--fork-ref",
-    "--temp-root",
-  ]);
-  for (let i = 2; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--help" || arg === "-h") {
-      return { help: true };
-    }
-    if (arg !== undefined && valueFlags.has(arg)) {
-      const value = argv[i + 1];
-      if (value === undefined || value.trim() === "") {
-        throw new Error(`Option ${arg} requires a non-empty value`);
-      }
-      raw[arg] = value;
-      i += 1;
-      continue;
-    }
-    throw new Error(`Unknown argument: ${String(arg)}`);
+function parseCliArgs(argv) {
+  const { values } = parseNodeArgs({
+    args: argv.slice(2),
+    options: {
+      help: { type: "boolean", short: "h", default: false },
+      "automation-dir": { type: "string" },
+      "candidate-dir": { type: "string" },
+      "fork-dir": { type: "string" },
+      "extension-dir": { type: "string" },
+      "evidence-root": { type: "string" },
+      "official-version": { type: "string" },
+      "fork-ref": { type: "string" },
+      "temp-root": { type: "string" },
+    },
+    allowPositionals: false,
+    strict: true,
+  });
+  if (values.help) {
+    return { help: true };
   }
 
   const runnerTemp = process.env["RUNNER_TEMP"]?.trim();
   const defaultTempRoot = runnerTemp !== undefined && runnerTemp !== "" ? runnerTemp : tmpdir();
+  const tempRoot =
+    values["temp-root"] === undefined
+      ? defaultTempRoot
+      : requireNonEmptyString(values["temp-root"], "--temp-root");
 
   return {
     help: false,
     options: {
-      automationDir: resolve(requireNonEmptyString(raw["--automation-dir"], "--automation-dir")),
-      candidateDir: resolve(requireNonEmptyString(raw["--candidate-dir"], "--candidate-dir")),
-      forkDir: resolve(requireNonEmptyString(raw["--fork-dir"], "--fork-dir")),
-      extensionDir: resolve(requireNonEmptyString(raw["--extension-dir"], "--extension-dir")),
-      evidenceRoot: resolve(requireNonEmptyString(raw["--evidence-root"], "--evidence-root")),
-      officialVersion: requireNonEmptyString(raw["--official-version"], "--official-version"),
-      forkRef: requireNonEmptyString(raw["--fork-ref"], "--fork-ref"),
-      tempRoot: resolve(raw["--temp-root"] ?? defaultTempRoot),
+      automationDir: resolve(requireNonEmptyString(values["automation-dir"], "--automation-dir")),
+      candidateDir: resolve(requireNonEmptyString(values["candidate-dir"], "--candidate-dir")),
+      forkDir: resolve(requireNonEmptyString(values["fork-dir"], "--fork-dir")),
+      extensionDir: resolve(requireNonEmptyString(values["extension-dir"], "--extension-dir")),
+      evidenceRoot: resolve(requireNonEmptyString(values["evidence-root"], "--evidence-root")),
+      officialVersion: requireNonEmptyString(values["official-version"], "--official-version"),
+      forkRef: requireNonEmptyString(values["fork-ref"], "--fork-ref"),
+      tempRoot: resolve(tempRoot),
     },
   };
 }
@@ -194,22 +190,22 @@ async function importDynamicModule(modulePath) {
  * @returns {Promise<AutomationApi>}
  */
 async function loadAutomationApi(automationDir) {
-  const commonPath = join(automationDir, "scripts", "common.mjs");
+  const workspacePath = join(automationDir, "scripts", "workspace.mjs");
   const hostsPath = join(automationDir, "scripts", "hosts.mjs");
-  const [commonMod, hostsMod] = await Promise.all([
-    importDynamicModule(commonPath),
+  const [workspaceMod, hostsMod] = await Promise.all([
+    importDynamicModule(workspacePath),
     importDynamicModule(hostsPath),
   ]);
-  if (!isRecord(commonMod)) {
-    throw new Error(`Expected module namespace object from ${commonPath}`);
+  if (!isRecord(workspaceMod)) {
+    throw new Error(`Expected module namespace object from ${workspacePath}`);
   }
   if (!isRecord(hostsMod)) {
     throw new Error(`Expected module namespace object from ${hostsPath}`);
   }
-  const isolatedEnvironment = commonMod["isolatedEnvironment"];
+  const isolatedEnvironment = workspaceMod["isolatedEnvironment"];
   const prepareHost = hostsMod["prepareHost"];
   if (!isIsolatedEnvironmentFn(isolatedEnvironment)) {
-    throw new Error(`Missing exported function isolatedEnvironment in ${commonPath}`);
+    throw new Error(`Missing exported function isolatedEnvironment in ${workspacePath}`);
   }
   if (!isPrepareHostFn(prepareHost)) {
     throw new Error(`Missing exported function prepareHost in ${hostsPath}`);
@@ -529,7 +525,7 @@ async function qualify(options) {
 }
 
 try {
-  const parsed = parseArgs(process.argv);
+  const parsed = parseCliArgs(process.argv);
   if (parsed.help) {
     usage();
   } else {
