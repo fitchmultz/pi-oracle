@@ -69,6 +69,7 @@ import {
   reconcileDeadWorker,
   releaseExclusiveProcessLock,
   resolveJobByIdOrPrefix,
+  tryAcquireExclusiveProcessLock,
   writeJsonAtomic,
   writeTextAtomic,
   type OracleJob,
@@ -1185,6 +1186,41 @@ await test(
     assert.equal(await isLockHeld(lockPath), false);
   },
 );
+
+await test("tryAcquireExclusiveProcessLock distinguishes unreadable locks and only rejects unreadable reclaim mutex during dead-lock reclaim", async () => {
+  await using cleanup = new AsyncDisposableStack();
+  const root = await mkdtemp(join(tmpdir(), "oracle-try-lock-"));
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  const lockPath = join(root, "admission.lock");
+  const reclaimPath = `${lockPath}.reclaim`;
+
+  await writeFile(reclaimPath, "{corrupt-reclaim");
+  const uncontended = await tryAcquireExclusiveProcessLock(lockPath);
+  assert.equal(uncontended.status, "acquired");
+  const contended = await tryAcquireExclusiveProcessLock(lockPath);
+  assert.deepEqual(contended, { status: "held" });
+  await releaseExclusiveProcessLock(lockPath, uncontended.lock.nonce);
+
+  await writeFile(
+    lockPath,
+    JSON.stringify({
+      pid: process.pid,
+      startToken: "dead-old-token",
+      nonce: "dead-owner",
+      acquiredAt: new Date().toISOString(),
+    }),
+  );
+  const blockedReclaim = await tryAcquireExclusiveProcessLock(lockPath);
+  assert.deepEqual(blockedReclaim, { status: "unreadable", path: reclaimPath });
+  assert.equal(existsSync(lockPath), true);
+  assert.equal(existsSync(reclaimPath), true);
+
+  await rm(reclaimPath, { force: true });
+  await writeFile(lockPath, "{corrupt-lock");
+  const corruptMain = await tryAcquireExclusiveProcessLock(lockPath);
+  assert.deepEqual(corruptMain, { status: "unreadable", path: lockPath });
+  assert.equal(existsSync(lockPath), true);
+});
 
 await test("auth state checks reject directories at saved state and metadata paths", async (t) => {
   await using cleanup = new AsyncDisposableStack();

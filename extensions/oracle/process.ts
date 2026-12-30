@@ -196,7 +196,7 @@ function readLock(path: string): LockReadResult {
   return { state: "ok", pid, startToken, nonce };
 }
 
-type LockStatus = "free" | "held" | "unreadable";
+type LockStatus = "missing" | "dead" | "held" | "unreadable";
 
 export type AcquireProcessLockResult =
   | { status: "acquired"; lock: ProcessLockInfo }
@@ -206,16 +206,17 @@ export type AcquireProcessLockResult =
 async function lockStatus(path: string): Promise<LockStatus> {
   const owner = readLock(path);
   if (owner.state === "missing") {
-    return "free";
+    return "missing";
   }
   if (owner.state === "unreadable") {
     return "unreadable";
   }
-  return (await trackedProcessState(owner.pid, owner.startToken)) === "dead" ? "free" : "held";
+  return (await trackedProcessState(owner.pid, owner.startToken)) === "dead" ? "dead" : "held";
 }
 
 export async function isLockHeld(path: string): Promise<boolean> {
-  return (await lockStatus(path)) !== "free";
+  const status = await lockStatus(path);
+  return status === "held" || status === "unreadable";
 }
 
 async function tryLink(tempPath: string, target: string): Promise<boolean> {
@@ -250,7 +251,7 @@ function unlinkOwnedLock(path: string, nonce: string): boolean {
 async function removeDeadReclaimer(reclaimPath: string): Promise<LockStatus> {
   const reclaimer = readLock(reclaimPath);
   if (reclaimer.state === "missing") {
-    return "free";
+    return "missing";
   }
   if (reclaimer.state === "unreadable") {
     return "unreadable";
@@ -259,7 +260,7 @@ async function removeDeadReclaimer(reclaimPath: string): Promise<LockStatus> {
     return "held";
   }
   unlinkOwnedLock(reclaimPath, reclaimer.nonce);
-  return "free";
+  return "dead";
 }
 
 async function replaceDeadLock(
@@ -326,6 +327,9 @@ export async function tryAcquireExclusiveProcessLock(
         return { status: "acquired", lock: info };
       }
       const current = await lockStatus(lockPath);
+      if (current === "missing") {
+        continue;
+      }
       if (current === "held") {
         return { status: "held" };
       }
