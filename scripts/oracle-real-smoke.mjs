@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { parseArgs as parseNodeArgs } from "node:util";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import config from "../platform-smoke.config.mjs";
 
@@ -119,24 +120,22 @@ Exit codes:
 }
 
 /** @param {string[]} argv */
-function parseArgs(argv) {
-  const args = { command: argv[2] ?? "run", mode: "packed" };
-  for (let i = 3; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const next = argv[i + 1];
-    if (arg === "--mode" && next !== undefined && next !== "") {
-      args.mode = next;
-      i += 1;
-    } else if (arg === "--help" || arg === "-h") {
-      args.command = "help";
-    } else {
-      throw new Error(`unknown argument: ${String(arg)}`);
-    }
+function parseCliArgs(argv) {
+  const { values, positionals } = parseNodeArgs({
+    args: argv.slice(2),
+    options: { help: { type: "boolean", short: "h" }, mode: { type: "string", default: "packed" } },
+    allowPositionals: true,
+  });
+  if (values.help === true) {
+    return { command: "help", mode: "packed" };
   }
-  if (!["packed", "source"].includes(args.mode)) {
-    throw new Error(`unknown mode: ${args.mode}`);
+  if (positionals.length > 1) {
+    throw new Error(`unknown argument: ${String(positionals[1])}`);
   }
-  return args;
+  if (!["packed", "source"].includes(values.mode)) {
+    throw new Error(`unknown mode: ${values.mode}`);
+  }
+  return { command: positionals[0] ?? "run", mode: values.mode };
 }
 
 /** @param {string} name */
@@ -980,7 +979,7 @@ async function run(mode) {
 }
 
 try {
-  const args = parseArgs(process.argv);
+  const args = parseCliArgs(process.argv);
   if (["-h", "--help", "help"].includes(args.command)) {
     usage();
   } else if (args.command === "doctor") {

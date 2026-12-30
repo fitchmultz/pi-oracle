@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 // Verifies GitHub Actions SHA pins, container image SHA-256 digests,
 // first-party reusable workflow waiver boundaries, and Dockerfile npm pinning.
-// Zero npm dependencies: runs in CI before `npm ci`.
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs as parseNodeArgs } from "node:util";
+import { forEachChild, parse as parseShell } from "unbash";
+import { LineCounter, isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
+
+/** @import { SyntaxNode } from "unbash" */
+/** @import { Pair, YAMLMap } from "yaml" */
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LOCAL_USES_RE = /^\.\/[^\s@]+$/;
@@ -15,35 +20,9 @@ const THIRD_PARTY_SHA_USES_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s@]+)?
 const DOCKER_USES_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/;
 const IMAGE_DIGEST_RE = /^(?:docker:\/\/)?[^\s@]+@sha256:[0-9a-f]{64}$/;
 const PACKAGE_MANAGER_NPM_RE = /^npm@(\d+\.\d+\.\d+)$/;
-const BLOCK_SCALAR_HEADER_RE = /^[|>][+-]?([1-9]?)[+-]?(?:\s+#.*)?$/;
-const NODE_PROPERTY_RE = /^(?:&[^\s,[\]{}]+|!<[^>\s]+>|!(?!<)[^\s,[\]{}]*)/;
-const FLOW_COLLECTION_RE = /^[{[]/;
-const FLOW_VALUE_RE = /^[{["']/;
-const INDIRECT_YAML_MSG =
-  "YAML aliases and merge keys are unsupported and cannot bypass pin verification";
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_TOKEN_RE =
-  /'([^']*)'|"((?:\\.|[^"\\])*)"|(&&|\|\||[|;()\n])|([ \t]+)|((?:\\.|[^\s"'&|;()])+)/g;
 const SHA256_MSG = "must be pinned with @sha256:<64 lowercase hex chars>";
 const SHELL_BINS = new Set(["sh", "bash", "/bin/sh", "/bin/bash"]);
-/** @type {Record<string, string>} */
-const DOUBLE_ESCAPES = Object.assign(
-  { 0: "\0", a: "\u0007", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r" },
-  {
-    e: "\u001b",
-    " ": " ",
-    '"': '"',
-    "/": "/",
-    "\\": "\\",
-    N: "\u0085",
-    _: "\u00a0",
-    L: "\u2028",
-    P: "\u2029",
-  },
-);
-/** @type {Record<string, number>} */
-const HEX_ESCAPE_LEN = { x: 2, u: 4, U: 8 };
-const HEX_RE = /^[0-9a-fA-F]+$/;
 const NPM_VALUE_FLAGS = new Set(
   "--prefix -C --cache --registry --userconfig --globalconfig --location --loglevel --tag --workspace -w".split(
     " ",
@@ -52,422 +31,59 @@ const NPM_VALUE_FLAGS = new Set(
 
 /**
  * @typedef {{ file: string, line: number, message: string }} Violation
- * @typedef {{ kind: "scalar", value: string, line: number }} YamlScalar
- * @typedef {{ key: string, value: YamlNode }} YamlMapEntry
- * @typedef {{ kind: "map", entries: YamlMapEntry[], line: number }} YamlMap
- * @typedef {{ kind: "seq", items: YamlNode[], line: number }} YamlSeq
- * @typedef {YamlScalar | YamlMap | YamlSeq} YamlNode
- * @typedef {{ lines: string[], line: number }} BlockState
- * @typedef {{ lines: string[], line: number, col: number }} FlowCursor
+ * @typedef {{ line: number, text: string }} DockerfileInstruction
  */
 
-class YamlParseError extends Error {
-  /** @param {string} message @param {number} line */
-  constructor(message, line) {
-    super(message);
-    this.line = line;
-  }
-}
-
 /** @param {string[]} argv @returns {{ help: true } | { help: false, root: string }} */
-function parseArgs(argv) {
-  let root = DEFAULT_ROOT;
-  for (let i = 2; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--help" || arg === "-h") {
-      return { help: true };
-    }
-    if (arg === "--root") {
-      const next = argv[i + 1];
-      if (next === undefined || next.trim() === "") {
-        throw new Error("Option --root requires a non-empty directory path");
-      }
-      root = resolve(next);
-      i += 1;
-      continue;
-    }
-    throw new Error(`Unknown argument: ${String(arg)}`);
+function parseCliArgs(argv) {
+  const { values } = parseNodeArgs({
+    args: argv.slice(2),
+    options: {
+      help: { type: "boolean", short: "h", default: false },
+      root: { type: "string" },
+    },
+    allowPositionals: false,
+    strict: true,
+  });
+  if (values.help) {
+    return { help: true };
   }
-  return { help: false, root };
+  if (values.root !== undefined && values.root.trim() === "") {
+    throw new Error("Option --root requires a non-empty directory path");
+  }
+  return { help: false, root: values.root === undefined ? DEFAULT_ROOT : resolve(values.root) };
 }
 
 /** @param {Violation[]} out @param {string} file @param {number} line @param {string} message */
 const fail = (out, file, line, message) => out.push({ file, line, message });
-/** @param {string | undefined} ch */
-const isWs = (ch) => ch === " " || ch === "\t";
-/** @param {string} line */
-const leadingSpaces = (line) => /^ */.exec(line)?.[0].length ?? 0;
-/** @param {string} line @param {number} start */
-const skipWs = (line, start) => start + (/^[ \t]*/.exec(line.slice(start))?.[0].length ?? 0);
-/** @param {string} line @param {number} col */
-const isSeqLine = (line, col) =>
-  line[col] === "-" && (line[col + 1] === undefined || isWs(line[col + 1]));
-/** @param {string} line @param {number} idx */
-const isCommentAt = (line, idx) => line[idx] === "#" && (idx === 0 || isWs(line[idx - 1]));
-/** @param {string} text */
-const stripComment = (text) => text.replace(/(?:^|[ \t])#.*$/, "").trim();
-/** @param {number} line @returns {YamlScalar} */
-const emptyScalar = (line) => ({ kind: "scalar", value: "", line });
-/** @param {string} key @param {number} line */
-function checkYamlKey(key, line) {
-  if (key === "<<") {
-    throw new YamlParseError(INDIRECT_YAML_MSG, line);
+
+/** @param {LineCounter} lineCounter @param {unknown} node @param {number} fallback */
+function nodeLine(lineCounter, node, fallback) {
+  if (
+    node !== null &&
+    typeof node === "object" &&
+    "range" in node &&
+    Array.isArray(node.range) &&
+    typeof node.range[0] === "number"
+  ) {
+    const line = lineCounter.linePos(node.range[0]).line;
+    if (line > 0) {
+      return line;
+    }
   }
-  return key;
+  return fallback;
 }
-/** @param {FlowCursor} cur @param {string} line @param {number} lineNum @returns {string} */
-function decodeDoubleEscape(cur, line, lineNum) {
-  if (cur.col >= line.length) {
-    if (cur.line + 1 >= cur.lines.length) {
-      throw new YamlParseError("Unterminated YAML escape sequence", lineNum);
-    }
-    cur.line += 1;
-    cur.col = skipWs(cur.lines[cur.line] ?? "", 0);
-    return "";
-  }
-  const next = line[cur.col++] ?? "";
-  const simple = DOUBLE_ESCAPES[next];
-  if (simple !== undefined) {
-    return simple;
-  }
-  const hexLen = HEX_ESCAPE_LEN[next];
-  if (hexLen !== undefined) {
-    const hex = line.slice(cur.col, cur.col + hexLen);
-    if (hex.length !== hexLen || !HEX_RE.test(hex)) {
-      throw new YamlParseError(`Invalid YAML \\${next} escape sequence`, lineNum);
-    }
-    const codePoint = Number.parseInt(hex, 16);
-    if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
-      throw new YamlParseError(`Invalid YAML Unicode code point \\${next}${hex}`, lineNum);
-    }
-    cur.col += hexLen;
-    return String.fromCodePoint(codePoint);
-  }
-  throw new YamlParseError(`Unsupported YAML escape sequence "\\${next}"`, lineNum);
+
+/** @param {unknown} key @returns {string | undefined} */
+function scalarString(key) {
+  return isScalar(key) && typeof key.value === "string" ? key.value : undefined;
 }
-/** @param {FlowCursor} cur @returns {YamlScalar} */
-function parseQuotedScalar(cur) {
-  const startLine = cur.line + 1;
-  const quote = cur.lines[cur.line]?.[cur.col++];
-  let value = "";
-  while (cur.line < cur.lines.length) {
-    const line = cur.lines[cur.line] ?? "";
-    const ch = line[cur.col++];
-    if (ch === undefined) {
-      cur.line += 1;
-      cur.col = 0;
-      value += " ";
-    } else if (ch === quote) {
-      if (quote !== "'" || line[cur.col] !== "'") {
-        return { kind: "scalar", value, line: startLine };
-      }
-      cur.col += 1;
-      value += ch;
-    } else if (quote === '"' && ch === "\\") {
-      value += decodeDoubleEscape(cur, line, cur.line + 1);
-    } else {
-      value += ch;
-    }
-  }
-  throw new YamlParseError("Unterminated quoted YAML scalar", startLine);
+
+/** @param {YAMLMap} map @param {string} key @returns {Pair[]} */
+function mapPairsByKey(map, key) {
+  return map.items.filter((pair) => scalarString(pair.key) === key);
 }
-/** @param {FlowCursor} cur */
-function skipFlowWs(cur) {
-  while (cur.line < cur.lines.length) {
-    const line = cur.lines[cur.line] ?? "";
-    cur.col = skipWs(line, cur.col);
-    if (cur.col < line.length && line[cur.col] !== "#") {
-      return;
-    }
-    cur.line += 1;
-    cur.col = 0;
-  }
-}
-/** @param {FlowCursor} cur @param {boolean} flow */
-function skipNodeProperties(cur, flow) {
-  while (true) {
-    if (flow) {
-      skipFlowWs(cur);
-    }
-    const line = cur.lines[cur.line] ?? "";
-    cur.col = skipWs(line, cur.col);
-    const prop = NODE_PROPERTY_RE.exec(line.slice(cur.col))?.[0];
-    if (prop === undefined) {
-      break;
-    }
-    cur.col += prop.length;
-  }
-  const line = cur.lines[cur.line] ?? "";
-  if (line[cur.col] === "*") {
-    throw new YamlParseError(INDIRECT_YAML_MSG, cur.line + 1);
-  }
-  if (line[cur.col] === "?" && (line[cur.col + 1] === undefined || isWs(line[cur.col + 1]))) {
-    throw new YamlParseError("Explicit YAML mapping keys are unsupported", cur.line + 1);
-  }
-}
-/** @param {string} line @param {number} idx @param {boolean} isKey */
-function isFlowStop(line, idx, isKey) {
-  const ch = line[idx] ?? "";
-  if (ch === "," || ch === "}" || ch === "]") {
-    return true;
-  }
-  const next = line[idx + 1];
-  return isKey && ch === ":" && (next === undefined || isWs(next) || ",}]".includes(next));
-}
-/** @param {FlowCursor} cur @param {boolean} isKey @returns {YamlScalar} */
-function parseFlowPlain(cur, isKey) {
-  const startLine = cur.line + 1;
-  /** @type {string[]} */
-  const parts = [];
-  while (cur.line < cur.lines.length) {
-    const line = cur.lines[cur.line] ?? "";
-    const startCol = cur.col;
-    while (
-      cur.col < line.length &&
-      !isCommentAt(line, cur.col) &&
-      !isFlowStop(line, cur.col, isKey)
-    ) {
-      cur.col += 1;
-    }
-    const part = line.slice(startCol, cur.col).trim();
-    if (part !== "") {
-      parts.push(part);
-    }
-    if (isFlowStop(line, cur.col, isKey)) {
-      break;
-    }
-    cur.line += 1;
-    cur.col = 0;
-  }
-  return { kind: "scalar", value: parts.join(" "), line: startLine };
-}
-/**
- * @template T
- * @param {FlowCursor} cur @param {"}" | "]"} closeCh @param {string} label @param {() => T} readItem
- * @returns {{ items: T[], line: number }}
- */
-function parseFlowList(cur, closeCh, label, readItem) {
-  const line = cur.line + 1;
-  cur.col += 1;
-  /** @type {T[]} */
-  const items = [];
-  while (true) {
-    skipFlowWs(cur);
-    const ch = cur.lines[cur.line]?.[cur.col];
-    if (ch === undefined) {
-      throw new YamlParseError(`Unclosed ${label}`, line);
-    }
-    if (ch === closeCh) {
-      cur.col += 1;
-      return { items, line };
-    }
-    items.push(readItem());
-    skipFlowWs(cur);
-    const sepCh = cur.lines[cur.line]?.[cur.col];
-    if (sepCh === ",") {
-      cur.col += 1;
-    } else if (sepCh !== closeCh) {
-      throw new YamlParseError(`Expected ',' or '${closeCh}' in ${label}`, cur.line + 1);
-    }
-  }
-}
-/** @param {FlowCursor} cur @returns {YamlMap} */
-function parseFlowMap(cur) {
-  const { items: entries, line } = parseFlowList(cur, "}", "flow mapping", () => {
-    skipNodeProperties(cur, true);
-    const keyLine = cur.line + 1;
-    const ch = cur.lines[cur.line]?.[cur.col];
-    const keyNode = ch === '"' || ch === "'" ? parseQuotedScalar(cur) : parseFlowPlain(cur, true);
-    const key = checkYamlKey(keyNode.value, keyLine);
-    skipFlowWs(cur);
-    if (cur.lines[cur.line]?.[cur.col] === ":") {
-      cur.col += 1;
-      return { key, value: parseFlowValue(cur) };
-    }
-    return { key, value: emptyScalar(keyLine) };
-  });
-  return { kind: "map", entries, line };
-}
-/** @param {FlowCursor} cur @returns {YamlNode} */
-function parseFlowValue(cur) {
-  skipNodeProperties(cur, true);
-  const ch = cur.lines[cur.line]?.[cur.col];
-  if (ch === "{") {
-    return parseFlowMap(cur);
-  }
-  if (ch === "[") {
-    return { kind: "seq", ...parseFlowList(cur, "]", "flow sequence", () => parseFlowValue(cur)) };
-  }
-  return ch === '"' || ch === "'" ? parseQuotedScalar(cur) : parseFlowPlain(cur, false);
-}
-/** @param {FlowCursor} cur @returns {{ key: string, restCol: number } | null} */
-function splitBlockKeyValue(cur) {
-  const { col: startCol } = cur;
-  const line = cur.lines[cur.line] ?? "";
-  const keyLine = cur.line + 1;
-  const first = line[startCol];
-  if (first === '"' || first === "'") {
-    const quoted = { ...cur };
-    const key = parseQuotedScalar(quoted).value;
-    const delimiter =
-      quoted.line === cur.line ? /^[ \t]*:(?=$|[ \t])/.exec(line.slice(quoted.col)) : null;
-    return delimiter === null
-      ? null
-      : { key: checkYamlKey(key, keyLine), restCol: quoted.col + delimiter[0].length };
-  }
-  const plain = /^(.+?):(?=$|[ \t])/.exec(stripComment(line.slice(startCol)));
-  return plain === null
-    ? null
-    : { key: checkYamlKey((plain[1] ?? "").trim(), keyLine), restCol: startCol + plain[0].length };
-}
-/** @param {BlockState} state */
-function skipIgnorableLines(state) {
-  while (state.line < state.lines.length) {
-    const raw = state.lines[state.line] ?? "";
-    const trimmed = raw.trim();
-    if (trimmed === "" || trimmed.startsWith("#") || /^---(?:\s+#.*|\s*)?$/.test(raw)) {
-      state.line += 1;
-      continue;
-    }
-    if (/^\.\.\.(?:\s+#.*|\s*)?$/.test(raw)) {
-      state.line = state.lines.length;
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
-/** @param {BlockState} state @param {number} col @param {number} parentIndent @returns {YamlScalar | null} */
-function tryParseBlockScalar(state, col, parentIndent) {
-  const line = state.line + 1;
-  const match = BLOCK_SCALAR_HEADER_RE.exec((state.lines[state.line] ?? "").slice(col).trim());
-  if (match === null) {
-    return null;
-  }
-  const digit = Number(match[1]);
-  let blockIndent = digit > 0 ? parentIndent + digit : null;
-  /** @type {string[]} */
-  const collected = [];
-  for (state.line += 1; state.line < state.lines.length; state.line += 1) {
-    const raw = state.lines[state.line] ?? "";
-    if (raw.trim() === "") {
-      continue;
-    }
-    const ind = leadingSpaces(raw);
-    blockIndent ??= ind > parentIndent ? ind : -1;
-    if (blockIndent < 0 || ind < blockIndent) {
-      break;
-    }
-    collected.push(raw.slice(blockIndent));
-  }
-  // Pins are trimmed and cannot contain whitespace, so folding and chomping cannot change the verdict.
-  return { kind: "scalar", value: collected.join("\n"), line };
-}
-/** @param {BlockState} state @param {number} parentIndent @param {boolean} allowIndentlessSequence @returns {YamlNode} */
-function parseNestedValue(state, parentIndent, allowIndentlessSequence) {
-  const line = ++state.line;
-  if (!skipIgnorableLines(state)) {
-    return emptyScalar(line);
-  }
-  const next = state.lines[state.line] ?? "";
-  const indent = leadingSpaces(next);
-  return indent > parentIndent ||
-    (allowIndentlessSequence && indent === parentIndent && isSeqLine(next, indent))
-    ? parseInlineValue(state, indent, indent, true)
-    : emptyScalar(line);
-}
-/** @param {BlockState} state @param {number} col @param {number} indent @returns {YamlScalar} */
-function parsePlainBlockScalar(state, col, indent) {
-  let value = stripComment((state.lines[state.line] ?? "").slice(col));
-  const line = ++state.line;
-  for (; state.line < state.lines.length; state.line += 1) {
-    const next = state.lines[state.line] ?? "";
-    const part = stripComment(next);
-    if (part === "" || leadingSpaces(next) <= indent) {
-      break;
-    }
-    value += ` ${part}`;
-  }
-  return { kind: "scalar", value, line };
-}
-/** @param {BlockState} state @param {FlowCursor} cur @param {number} col @returns {YamlNode | null} */
-function parseBlockCollection(state, cur, col) {
-  const line = cur.lines[cur.line] ?? "";
-  if (isSeqLine(line, cur.col)) {
-    return parseBlockSeq(state, col, cur.col);
-  }
-  return FLOW_COLLECTION_RE.test(line.slice(cur.col)) ? null : tryParseBlockMap(state, cur, col);
-}
-/** @param {BlockState} state @param {number} col @param {number} indent @param {boolean} [allowBlock] @returns {YamlNode} */
-function parseInlineValue(state, col, indent, allowBlock = false) {
-  const cur = { ...state, col };
-  skipNodeProperties(cur, false);
-  const rest = (cur.lines[cur.line] ?? "").slice(cur.col);
-  const ch = rest[0];
-  if (ch === undefined || ch === "#") {
-    return parseNestedValue(state, allowBlock && col === indent ? indent - 1 : indent, !allowBlock);
-  }
-  if (allowBlock) {
-    const node = parseBlockCollection(state, cur, col);
-    if (node !== null) {
-      return node;
-    }
-  }
-  if (FLOW_VALUE_RE.test(rest)) {
-    const node = parseFlowValue(cur);
-    if (stripComment((cur.lines[cur.line] ?? "").slice(cur.col)) !== "") {
-      throw new YamlParseError("Unexpected content after YAML value", cur.line + 1);
-    }
-    state.line = cur.line + 1;
-    return node;
-  }
-  return (
-    tryParseBlockScalar(state, cur.col, indent) ?? parsePlainBlockScalar(state, cur.col, indent)
-  );
-}
-/** @param {BlockState} state @param {FlowCursor} first @param {number} indent @returns {YamlMap | null} */
-function tryParseBlockMap(state, first, indent) {
-  const startLine = state.line + 1;
-  /** @type {YamlMapEntry[]} */
-  const entries = [];
-  let cur = first;
-  while (true) {
-    const kv = splitBlockKeyValue(cur);
-    if (kv === null) {
-      break;
-    }
-    entries.push({ key: kv.key, value: parseInlineValue(state, kv.restCol, indent) });
-    if (!skipIgnorableLines(state)) {
-      break;
-    }
-    const line = state.lines[state.line] ?? "";
-    if (leadingSpaces(line) !== indent || isSeqLine(line, indent)) {
-      break;
-    }
-    cur = { ...state, col: indent };
-    skipNodeProperties(cur, false);
-  }
-  return entries.length === 0 ? null : { kind: "map", entries, line: startLine };
-}
-/** @param {BlockState} state @param {number} dashCol @param {number} indent */
-function parseSeqItem(state, dashCol, indent) {
-  return parseInlineValue(state, skipWs(state.lines[state.line] ?? "", dashCol + 1), indent, true);
-}
-/** @param {BlockState} state @param {number} indent @param {number} [firstDash] @returns {YamlSeq} */
-function parseBlockSeq(state, indent, firstDash = indent) {
-  const startLine = state.line + 1;
-  /** @type {YamlNode[]} */
-  const items = [parseSeqItem(state, firstDash, indent)];
-  while (skipIgnorableLines(state)) {
-    const lineIdx = state.line;
-    const line = state.lines[lineIdx] ?? "";
-    if (leadingSpaces(line) !== indent || !isSeqLine(line, indent)) {
-      break;
-    }
-    items.push(parseSeqItem(state, indent, indent));
-  }
-  return { kind: "seq", items, line: startLine };
-}
+
 /** @param {string} uses @param {boolean} allowMain @returns {string | null} */
 function validateUsesValue(uses, allowMain) {
   if (uses === "") {
@@ -488,78 +104,102 @@ function validateUsesValue(uses, allowMain) {
   return `action/workflow "${uses}" must be pinned to a full 40-character lowercase hex commit SHA`;
 }
 
-/** @param {string} file @param {YamlMapEntry} entry @param {boolean} allowMain @param {Violation[]} out */
-function checkUsesEntry(file, entry, allowMain, out) {
-  if (entry.value.kind !== "scalar") {
-    fail(out, file, entry.value.line, "uses value must be a string scalar");
+/** @param {string} file @param {LineCounter} lc @param {Pair} pair @param {boolean} allowMain @param {Violation[]} out */
+function checkUsesPair(file, lc, pair, allowMain, out) {
+  const line = nodeLine(lc, pair.value, nodeLine(lc, pair.key, 1));
+  const value = scalarString(pair.value);
+  if (value === undefined) {
+    fail(out, file, line, "uses value must be a string scalar");
     return;
   }
-  const error = validateUsesValue(entry.value.value.trim(), allowMain);
+  const error = validateUsesValue(value.trim(), allowMain);
   if (error !== null) {
-    fail(out, file, entry.value.line, error);
+    fail(out, file, line, error);
   }
 }
 
-/** @param {string} file @param {string} label @param {YamlNode} node @param {Violation[]} out */
-function checkContainerNode(file, label, node, out) {
-  if (node.kind === "seq") {
-    fail(out, file, node.line, `${label} must be a pinned image string or mapping`);
+/** @param {string} file @param {LineCounter} lc @param {string} label @param {unknown} node @param {number} fallbackLine @param {Violation[]} out */
+function checkContainerNode(file, lc, label, node, fallbackLine, out) {
+  const line = nodeLine(lc, node, fallbackLine);
+  const scalar = scalarString(node);
+  if (scalar !== undefined) {
+    const trimmed = scalar.trim();
+    if (!IMAGE_DIGEST_RE.test(trimmed)) {
+      fail(out, file, line, `${label} "${trimmed}" ${SHA256_MSG}`);
+    }
     return;
   }
-  const images =
-    node.kind === "map"
-      ? node.entries.filter((e) => e.key === "image").map((e) => e.value)
-      : [node];
+  if (!isMap(node)) {
+    fail(out, file, line, `${label} must be a pinned image string or mapping`);
+    return;
+  }
+  const images = mapPairsByKey(node, "image");
   if (images.length === 0) {
-    fail(out, file, node.line, `${label} mapping must declare a pinned image`);
+    fail(out, file, line, `${label} mapping must declare a pinned image`);
     return;
   }
-  const refLabel = node.kind === "map" ? "container image" : label;
-  for (const image of images) {
-    if (image.kind !== "scalar") {
-      fail(out, file, image.line, `${label}.image must be a string scalar`);
-    } else if (!IMAGE_DIGEST_RE.test(image.value.trim())) {
-      fail(out, file, image.line, `${refLabel} "${image.value.trim()}" ${SHA256_MSG}`);
+  for (const pair of images) {
+    const imageLine = nodeLine(lc, pair.value, nodeLine(lc, pair.key, line));
+    const image = scalarString(pair.value);
+    if (image === undefined) {
+      fail(out, file, imageLine, `${label}.image must be a string scalar`);
+    } else if (!IMAGE_DIGEST_RE.test(image.trim())) {
+      fail(out, file, imageLine, `container image "${image.trim()}" ${SHA256_MSG}`);
     }
   }
 }
 
-/** @param {string} file @param {YamlNode} node @param {string} label @param {Violation[]} out */
-function mappingEntries(file, node, label, out) {
-  if (node.kind === "map") {
-    return node.entries;
+/** @param {string} file @param {LineCounter} lc @param {unknown} node @param {number} fallbackLine @param {string} label @param {Violation[]} out @returns {Pair[]} */
+function mappingPairs(file, lc, node, fallbackLine, label, out) {
+  if (isMap(node)) {
+    return node.items;
   }
-  fail(out, file, node.line, `${label} must be a YAML mapping`);
+  fail(out, file, nodeLine(lc, node, fallbackLine), `${label} must be a YAML mapping`);
   return [];
 }
 
-/** @param {string} file @param {YamlNode} stepsNode @param {Violation[]} out */
-function checkJobSteps(file, stepsNode, out) {
-  if (stepsNode.kind !== "seq") {
-    fail(out, file, stepsNode.line, "steps must be a YAML sequence");
+/** @param {string} file @param {LineCounter} lc @param {unknown} stepsNode @param {number} fallbackLine @param {Violation[]} out */
+function checkJobSteps(file, lc, stepsNode, fallbackLine, out) {
+  const line = nodeLine(lc, stepsNode, fallbackLine);
+  if (!isSeq(stepsNode)) {
+    fail(out, file, line, "steps must be a YAML sequence");
     return;
   }
   for (const step of stepsNode.items) {
-    for (const u of mappingEntries(file, step, "step", out).filter(
-      (entry) => entry.key === "uses",
-    )) {
-      checkUsesEntry(file, u, false, out);
+    for (const pair of mappingPairs(file, lc, step, line, "step", out)) {
+      if (scalarString(pair.key) === "uses") {
+        checkUsesPair(file, lc, pair, false, out);
+      }
     }
   }
 }
 
-/** @param {string} file @param {YamlMapEntry} job @param {Violation[]} out */
-function checkWorkflowJob(file, job, out) {
-  for (const entry of mappingEntries(file, job.value, `job "${job.key}"`, out)) {
-    if (entry.key === "uses") {
-      checkUsesEntry(file, entry, true, out);
-    } else if (entry.key === "steps") {
-      checkJobSteps(file, entry.value, out);
-    } else if (entry.key === "container") {
-      checkContainerNode(file, "container", entry.value, out);
-    } else if (entry.key === "services") {
-      for (const svc of mappingEntries(file, entry.value, "services", out)) {
-        checkContainerNode(file, `service "${svc.key}"`, svc.value, out);
+/** @param {string} file @param {LineCounter} lc @param {Pair} job @param {Violation[]} out */
+function checkWorkflowJob(file, lc, job, out) {
+  const keyLine = nodeLine(lc, job.key, 1);
+  const jobName = scalarString(job.key);
+  if (jobName === undefined) {
+    fail(out, file, keyLine, "job key must be a string scalar");
+    return;
+  }
+  for (const entry of mappingPairs(file, lc, job.value, keyLine, `job "${jobName}"`, out)) {
+    const entryLine = nodeLine(lc, entry.key, keyLine);
+    const key = scalarString(entry.key);
+    if (key === "uses") {
+      checkUsesPair(file, lc, entry, true, out);
+    } else if (key === "steps") {
+      checkJobSteps(file, lc, entry.value, entryLine, out);
+    } else if (key === "container") {
+      checkContainerNode(file, lc, "container", entry.value, entryLine, out);
+    } else if (key === "services") {
+      for (const svc of mappingPairs(file, lc, entry.value, entryLine, "services", out)) {
+        const svcLine = nodeLine(lc, svc.key, entryLine);
+        const svcName = scalarString(svc.key);
+        if (svcName === undefined) {
+          fail(out, file, svcLine, "service key must be a string scalar");
+        } else {
+          checkContainerNode(file, lc, `service "${svcName}"`, svc.value, svcLine, out);
+        }
       }
     }
   }
@@ -568,37 +208,55 @@ function checkWorkflowJob(file, job, out) {
 /** @param {string} root @param {string} filePath @param {Violation[]} out */
 function checkWorkflowFile(root, filePath, out) {
   const file = relative(root, filePath).split(sep).join("/");
-  const state = { lines: readFileSync(filePath, "utf8").split(/\r?\n/), line: 0 };
-  /** @type {YamlNode | null} */
-  let doc;
-  try {
-    const hasContent = skipIgnorableLines(state);
-    const indent = leadingSpaces(state.lines[state.line] ?? "");
-    doc = hasContent ? parseInlineValue(state, indent, indent, true) : null;
-    if (skipIgnorableLines(state)) {
-      throw new YamlParseError("Unexpected content after workflow document", state.line + 1);
+  const lineCounter = new LineCounter();
+  const doc = parseDocument(readFileSync(filePath, "utf8"), {
+    lineCounter,
+    merge: false,
+    prettyErrors: false,
+  });
+  if (doc.errors.length > 0) {
+    for (const error of doc.errors) {
+      fail(out, file, error.linePos?.[0]?.line ?? 1, `YAML parse error: ${error.message}`);
     }
-  } catch (error) {
-    const line = error instanceof YamlParseError ? error.line : 1;
-    fail(
-      out,
-      file,
-      line,
-      `YAML parse error: ${error instanceof Error ? error.message : String(error)}`,
-    );
     return;
   }
-  if (doc === null || doc.kind !== "map") {
-    fail(out, file, doc?.line ?? 1, "workflow root must be a YAML mapping");
+  const violationsBefore = out.length;
+  visit(doc, {
+    Alias(_key, node) {
+      fail(
+        out,
+        file,
+        nodeLine(lineCounter, node, 1),
+        "YAML aliases are not allowed in workflows because they cannot bypass pin verification",
+      );
+    },
+    Pair(_key, pair) {
+      if (scalarString(pair.key) === "<<") {
+        fail(
+          out,
+          file,
+          nodeLine(lineCounter, pair.key, 1),
+          'YAML merge keys ("<<") are not allowed in workflows because they cannot bypass pin verification',
+        );
+      }
+    },
+  });
+  if (out.length > violationsBefore) {
     return;
   }
-  const jobs = doc.entries.filter((entry) => entry.key === "jobs");
+  if (!isMap(doc.contents)) {
+    fail(out, file, nodeLine(lineCounter, doc.contents, 1), "workflow root must be a YAML mapping");
+    return;
+  }
+  const jobs = mapPairsByKey(doc.contents, "jobs");
   if (jobs.length === 0) {
-    fail(out, file, doc.line, "workflow must declare jobs");
+    fail(out, file, nodeLine(lineCounter, doc.contents, 1), "workflow must declare jobs");
+    return;
   }
   for (const entry of jobs) {
-    for (const job of mappingEntries(file, entry.value, "jobs", out)) {
-      checkWorkflowJob(file, job, out);
+    const entryLine = nodeLine(lineCounter, entry.key, 1);
+    for (const job of mappingPairs(file, lineCounter, entry.value, entryLine, "jobs", out)) {
+      checkWorkflowJob(file, lineCounter, job, out);
     }
   }
 }
@@ -664,9 +322,9 @@ function readExpectedPackageManager(root, out) {
   return parsed.packageManager;
 }
 
-/** @param {string} content @returns {{ line: number, text: string }[]} */
+/** @param {string} content @returns {DockerfileInstruction[]} */
 function parseDockerfileInstructions(content) {
-  /** @type {{ line: number, text: string }[]} */
+  /** @type {DockerfileInstruction[]} */
   const instructions = [];
   let text = "";
   let start = 0;
@@ -692,44 +350,34 @@ function parseDockerfileInstructions(content) {
   return instructions;
 }
 
-/** @param {string} input @returns {string[][]} */
-function splitShellSegments(input) {
+/** @param {string} source @returns {{ ok: true, commands: string[][] } | { ok: false, error: string }} */
+function parseShellCommands(source) {
+  let parsed;
+  try {
+    parsed = parseShell(source);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  if (parsed.errors !== undefined && parsed.errors.length > 0) {
+    return { ok: false, error: parsed.errors[0]?.message ?? "invalid shell syntax" };
+  }
   /** @type {string[][]} */
-  const segments = [];
-  /** @type {string[]} */
-  let args = [];
-  let word = "";
-  let hasWord = false;
-  const flushWord = () => {
-    if (hasWord) {
-      args.push(word);
-      word = "";
-      hasWord = false;
+  const commands = [];
+  /** @param {SyntaxNode} node */
+  const collect = (node) => {
+    if (node.type === "Command" && node.name !== undefined) {
+      commands.push([
+        node.name.value,
+        ...node.args.map((arg) => (arg.type === "Word" ? arg.value : arg.text)),
+      ]);
     }
+    forEachChild(node, collect);
   };
-  for (const match of input.matchAll(SHELL_TOKEN_RE)) {
-    const [, single, dbl, sepTok, ws, plain] = match;
-    if (ws !== undefined) {
-      flushWord();
-    } else if (sepTok !== undefined) {
-      flushWord();
-      if (args.length > 0) {
-        segments.push(args);
-        args = [];
-      }
-    } else {
-      word += single ?? (dbl ?? plain ?? "").replace(/\\(.)/g, "$1");
-      hasWord = true;
-    }
-  }
-  flushWord();
-  if (args.length > 0) {
-    segments.push(args);
-  }
-  return segments;
+  collect(parsed);
+  return { ok: true, commands };
 }
 
-/** @param {string} file @param {{ line: number, text: string }} inst @param {Set<string>} aliases @param {Violation[]} out */
+/** @param {string} file @param {DockerfileInstruction} inst @param {Set<string>} aliases @param {Violation[]} out */
 function checkDockerfileFrom(file, inst, aliases, out) {
   const match = inst.text.match(/^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+([A-Za-z0-9._-]+))?$/i);
   if (match === null) {
@@ -751,13 +399,18 @@ function checkDockerfileFrom(file, inst, aliases, out) {
   return { matched: true, external };
 }
 
-/** @param {string} file @param {{ line: number, text: string }} inst @param {Set<string>} aliases @param {Violation[]} out */
+/** @param {string} file @param {DockerfileInstruction} inst @param {Set<string>} aliases @param {Violation[]} out */
 function checkDockerfileCopyFrom(file, inst, aliases, out) {
   const copyMatch = /^COPY\s+(.+)$/i.exec(inst.text);
   if (copyMatch === null) {
     return false;
   }
-  for (const token of splitShellSegments(copyMatch[1] ?? "")[0] ?? []) {
+  const parsed = parseShellCommands(copyMatch[1] ?? "");
+  if (!parsed.ok) {
+    fail(out, file, inst.line, `Dockerfile COPY parse error: ${parsed.error}`);
+    return true;
+  }
+  for (const token of parsed.commands[0] ?? []) {
     if (token === "--" || !token.startsWith("--")) {
       break;
     }
@@ -790,8 +443,28 @@ function skipEnvArgs(args, start) {
   return idx;
 }
 
-/** @param {string[]} args @param {number} [depth] @returns {string[][]} */
-function unwrapCommandSegment(args, depth = 0) {
+/** @param {string[]} args @param {number} start @returns {string | null} */
+function findShellCommandScript(args, start) {
+  for (let i = start; i < args.length; i += 1) {
+    const tok = args[i] ?? "";
+    if (tok === "--") {
+      return null;
+    }
+    if (tok === "-c" || /^-[A-Za-z]*c[A-Za-z]*$/.test(tok)) {
+      return args[i + 1] ?? null;
+    }
+    if (!tok.startsWith("-")) {
+      return null;
+    }
+    if (tok === "-o" || tok === "+o" || /^[-+][A-Za-z]*o$/.test(tok)) {
+      i += 1;
+    }
+  }
+  return null;
+}
+
+/** @param {string} file @param {number} line @param {string[]} args @param {Violation[]} out @param {number} [depth] @returns {string[][]} */
+function unwrapCommandArgs(file, line, args, out, depth = 0) {
   if (depth > 3 || args.length === 0) {
     return [];
   }
@@ -801,19 +474,25 @@ function unwrapCommandSegment(args, depth = 0) {
   }
   const cmd = args[idx] ?? "";
   if (cmd === "env") {
-    return unwrapCommandSegment(args.slice(skipEnvArgs(args, idx + 1)), depth + 1);
+    return unwrapCommandArgs(file, line, args.slice(skipEnvArgs(args, idx + 1)), out, depth + 1);
   }
-  if (SHELL_BINS.has(cmd) && args[idx + 1] === "-c") {
-    return splitShellSegments(args[idx + 2] ?? "").flatMap((seg) =>
-      unwrapCommandSegment(seg, depth + 1),
-    );
+  if (SHELL_BINS.has(cmd)) {
+    const script = findShellCommandScript(args, idx + 1);
+    if (script !== null) {
+      const nested = parseShellCommands(script);
+      if (!nested.ok) {
+        fail(out, file, line, `Dockerfile RUN shell parse error: ${nested.error}`);
+        return [];
+      }
+      return nested.commands.flatMap((seg) => unwrapCommandArgs(file, line, seg, out, depth + 1));
+    }
   }
   return idx < args.length ? [args.slice(idx)] : [];
 }
 
-/** @param {string} runText @returns {string[][]} */
-function extractRunSegments(runText) {
-  const body = runText
+/** @param {string} file @param {DockerfileInstruction} inst @param {Violation[]} out @returns {string[][]} */
+function extractRunSegments(file, inst, out) {
+  const body = inst.text
     .replace(/^RUN\s+/i, "")
     .trim()
     .replace(/^(?:--\S+\s+)+/, "");
@@ -825,14 +504,20 @@ function extractRunSegments(runText) {
       /** @type {unknown} */
       const parsed = JSON.parse(body);
       if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-        return unwrapCommandSegment(parsed);
+        return unwrapCommandArgs(file, inst.line, parsed, out);
       }
     } catch {
       // Fall through to shell-form parsing.
     }
   }
-  return splitShellSegments(body).flatMap((seg) => unwrapCommandSegment(seg));
+  const parsed = parseShellCommands(body);
+  if (!parsed.ok) {
+    fail(out, file, inst.line, `Dockerfile RUN shell parse error: ${parsed.error}`);
+    return [];
+  }
+  return parsed.commands.flatMap((seg) => unwrapCommandArgs(file, inst.line, seg, out));
 }
+
 /** @param {string[]} args */
 function findNpmSubcommandIndex(args) {
   for (let i = 1; i < args.length; i += 1) {
@@ -845,6 +530,7 @@ function findNpmSubcommandIndex(args) {
   }
   return -1;
 }
+
 /** @param {string[]} args @param {number} subcmdIdx */
 function parseNpmInstallOptions(args, subcmdIdx) {
   let hasIgnoreScripts = false;
@@ -873,6 +559,7 @@ function parseNpmInstallOptions(args, subcmdIdx) {
   }
   return { hasIgnoreScripts, isGlobal, specs };
 }
+
 /** @param {string[]} seg */
 function analyzeNpmInstall(seg) {
   const bin = seg[0] ?? "";
@@ -883,13 +570,14 @@ function analyzeNpmInstall(seg) {
   const sub = subIdx === -1 ? "" : (seg[subIdx] ?? "");
   return sub === "install" || sub === "i" ? parseNpmInstallOptions(seg, subIdx) : null;
 }
-/** @param {string} file @param {{ line: number, text: string }} inst @param {string | null} pm @param {Violation[]} out */
+
+/** @param {string} file @param {DockerfileInstruction} inst @param {string | null} pm @param {Violation[]} out */
 function checkDockerfileRun(file, inst, pm, out) {
   if (!/^RUN\b/i.test(inst.text)) {
     return false;
   }
   let foundExact = false;
-  for (const seg of extractRunSegments(inst.text)) {
+  for (const seg of extractRunSegments(file, inst, out)) {
     const info = analyzeNpmInstall(seg);
     if (info === null) {
       continue;
@@ -914,6 +602,7 @@ function checkDockerfileRun(file, inst, pm, out) {
   }
   return foundExact;
 }
+
 /** @param {string} root @param {string | null} pm @param {Violation[]} out @returns {{ image: string, line: number } | null} */
 function checkDockerfile(root, pm, out) {
   const dockerfilePath = join(root, "scripts", "platform-smoke", "Dockerfile.ubuntu");
@@ -944,6 +633,7 @@ function checkDockerfile(root, pm, out) {
   }
   return lastFrom;
 }
+
 /** @param {string} root @param {{ image: string, line: number } | null} finalFrom @param {Violation[]} out */
 function checkPlatformSmokeConfig(root, finalFrom, out) {
   const configPath = join(root, "platform-smoke.config.mjs");
@@ -970,7 +660,7 @@ function checkPlatformSmokeConfig(root, finalFrom, out) {
 }
 
 try {
-  const parsed = parseArgs(process.argv);
+  const parsed = parseCliArgs(process.argv);
   if (parsed.help) {
     console.log(
       "Usage: node scripts/check-pins.mjs [--root <dir>]\n\n" +

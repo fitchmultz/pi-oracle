@@ -179,7 +179,7 @@ await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile 
       overrides: {
         workflow: 'name: ci\njobs:\n  build:\n    steps:\n      - "\\qses": actions/checkout@v7\n',
       },
-      expectedError: /Unsupported YAML escape sequence/,
+      expectedError: /Invalid escape sequence \\q/,
     },
     {
       name: "rejects non-waived @main external action",
@@ -265,6 +265,20 @@ await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile 
       },
       expectedError: /Dockerfile npm install has invalid "npm@latest"; expected "npm@11\.21\.0"/,
     },
+    {
+      name: "catches unpinned npm install inside nested sh -eu -c via unbash",
+      overrides: {
+        dockerfile: `FROM ${VALID_BASE_IMAGE}\nRUN sh -eu -c "npm install -g npm@11.21.0"\n`,
+      },
+      expectedError: /Dockerfile npm install must pass --ignore-scripts/,
+    },
+    {
+      name: "fails closed on unparseable shell syntax in Dockerfile RUN",
+      overrides: {
+        dockerfile: `FROM ${VALID_BASE_IMAGE}\nRUN echo "unterminated\nRUN npm install -g --ignore-scripts npm@11.21.0\n`,
+      },
+      expectedError: /Dockerfile RUN shell parse error:/,
+    },
   ];
 
   for (const scenario of cases) {
@@ -286,6 +300,23 @@ await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile 
     const repoResult = runNodeScript(CHECK_PINS_SCRIPT, ["--root", REPO_ROOT]);
     assert.equal(repoResult.status, 0, repoResult.stderr);
     assert.equal(repoResult.stderr, "");
+  });
+
+  await t.test("CLI scripts parse --help and reject unknown flags via node:util parseArgs", () => {
+    for (const rel of [
+      "scripts/check-pins.mjs",
+      "scripts/release-qualification.mjs",
+      "scripts/oracle-real-smoke.mjs",
+      "scripts/platform-smoke.mjs",
+    ]) {
+      const scriptPath = join(REPO_ROOT, rel);
+      const help = runNodeScript(scriptPath, ["--help"]);
+      assert.equal(help.status, 0, `${rel} --help failed: ${help.stderr}`);
+      assert.match(help.stdout, /Usage:/);
+      const bad = runNodeScript(scriptPath, ["--definitely-unknown-flag"]);
+      assert.equal(bad.status, 1, `${rel} should reject unknown flag`);
+      assert.match(bad.stderr, /Unknown option|unknown argument/i);
+    }
   });
 });
 
@@ -360,7 +391,7 @@ async function createQualificationFixture(root: string): Promise<QualificationFi
   await mkdir(tempRoot, { recursive: true });
 
   await writeFile(
-    join(automationDir, "scripts", "common.mjs"),
+    join(automationDir, "scripts", "workspace.mjs"),
     `import { mkdirSync } from "node:fs";
 
 export function isolatedEnvironment(dir) {

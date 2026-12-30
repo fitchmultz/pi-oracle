@@ -85,7 +85,9 @@
     "oxlint": "1.100.0",
     "tsrs": "7.1.0",
     "typebox": "1.4.8",
-    "typescript": "7.1.2"
+    "typescript": "7.1.2",
+    "unbash": "6.0.6",
+    "yaml": "2.9.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -106,6 +108,9 @@
     "typebox": {
       "optional": true
     }
+  },
+  "overrides": {
+    "minimatch@>=7.0.0 <=11.0.24": "11.0.28"
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"

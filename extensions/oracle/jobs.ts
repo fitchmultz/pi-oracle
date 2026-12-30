@@ -34,6 +34,8 @@ export {
   getProcessIdentity,
   isTrackedProcessAlive,
   releaseExclusiveProcessLock,
+  tryAcquireExclusiveProcessLock,
+  type AcquireProcessLockResult,
   type ProcessLockInfo,
 } from "./process.ts";
 
