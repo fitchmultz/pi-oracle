@@ -656,22 +656,28 @@ await test("extension registers tools, commands, completions, prompt guidance, c
             clearTimeout(abortTimer);
           }
 
-          const pendingSubmit = submit.execute("c8e-lock-release", {
-            prompt: "Proceeds once admission lock releases",
-            followUpJobId: jobId,
-          });
-          const pendingState = await Promise.race([pendingSubmit, sleep(60, "still-waiting")]);
-          assert.equal(
-            pendingState,
-            "still-waiting",
-            "expected submission to remain pending while admission.lock is held",
-          );
-          await releaseExclusiveProcessLock(lockPath, heldLock.nonce);
-          const afterRelease = await pendingSubmit;
-          assert.notEqual(afterRelease.isError, true);
-          const resumedId = submittedJobId(afterRelease);
-          await cancelJob(resumedId);
-          await cleanJobDir(resumedId);
+          const reclaimPath = `${lockPath}.reclaim`;
+          await writeFile(reclaimPath, "{not-valid-reclaim");
+          try {
+            const pendingSubmit = submit.execute("c8e-lock-release", {
+              prompt: "Proceeds once admission lock releases",
+              followUpJobId: jobId,
+            });
+            const pendingState = await Promise.race([pendingSubmit, sleep(60, "still-waiting")]);
+            assert.equal(
+              pendingState,
+              "still-waiting",
+              "expected submission to remain pending while admission.lock is held",
+            );
+            await releaseExclusiveProcessLock(lockPath, heldLock.nonce);
+            const afterRelease = await pendingSubmit;
+            assert.notEqual(afterRelease.isError, true);
+            const resumedId = submittedJobId(afterRelease);
+            await cancelJob(resumedId);
+            await cleanJobDir(resumedId);
+          } finally {
+            await rm(reclaimPath, { force: true });
+          }
         } finally {
           await releaseExclusiveProcessLock(lockPath, heldLock.nonce);
         }

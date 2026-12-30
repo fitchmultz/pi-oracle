@@ -30,17 +30,16 @@ import {
   type OracleProvider,
 } from "./config.ts";
 import {
-  acquireExclusiveProcessLock,
   createJobRecord,
   getAdmissionLockPath,
   getJobDir,
   isJobWorkerAlive,
-  isLockUnreadable,
   isTerminalStatus,
   listJobs,
   releaseExclusiveProcessLock,
   resolveJobByIdOrPrefix,
   spawnDetachedWorker,
+  tryAcquireExclusiveProcessLock,
   type CreateJobInput,
   type OracleJob,
 } from "./jobs.ts";
@@ -485,20 +484,16 @@ function archiveFailure(error: unknown, signal: AbortSignal | undefined) {
 }
 
 async function acquireAdmissionLock(lockPath: string, signal: AbortSignal | undefined) {
-  // Dead lock holders are reclaimed deterministically inside acquireExclusiveProcessLock;
+  // Dead lock holders are reclaimed deterministically inside tryAcquireExclusiveProcessLock;
   // live contention waits cleanly until the lock clears or the caller aborts.
-  const reclaimPath = `${lockPath}.reclaim`;
   while (true) {
     signal?.throwIfAborted();
-    const lock = await acquireExclusiveProcessLock(lockPath);
-    if (lock) {
-      return lock;
+    const result = await tryAcquireExclusiveProcessLock(lockPath);
+    if (result.status === "acquired") {
+      return result.lock;
     }
-    if (isLockUnreadable(lockPath)) {
-      throw new Error(`Oracle submission lock ${lockPath} is unreadable or malformed.`);
-    }
-    if (isLockUnreadable(reclaimPath)) {
-      throw new Error(`Oracle submission lock ${reclaimPath} is unreadable or malformed.`);
+    if (result.status === "unreadable") {
+      throw new Error(`Oracle submission lock ${result.path} is unreadable or malformed.`);
     }
     await sleep(ADMISSION_LOCK_RETRY_MS, undefined, { signal });
   }
