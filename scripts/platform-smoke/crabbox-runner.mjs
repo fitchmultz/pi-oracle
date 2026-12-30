@@ -5,13 +5,42 @@
 import { spawn } from "node:child_process";
 
 /** @import { SmokeOptions } from "../../platform-smoke.config.mjs" */
-/** @typedef {{stdout: string, stderr: string, code: number, signal: NodeJS.Signals | null}} CrabboxResult */
+/** @typedef {{stdout: string, stderr: string, code: number, signal: NodeJS.Signals | null, timedOut: boolean}} CrabboxResult */
+/** @typedef {{ child: import("node:child_process").ChildProcess, exited: Promise<void>, isCleanup: boolean }} TrackedChild */
 
-const CRABBOX_BIN = nonempty(process.env.PI_ORACLE_SMOKE_CRABBOX) ?? "crabbox";
+const CRABBOX_BIN = nonempty(process.env["PI_ORACLE_SMOKE_CRABBOX"]) ?? "crabbox";
+const USE_PROCESS_GROUP = process.platform !== "win32";
+const ABORT_SIGKILL_MS = 5_000;
+
+let aborted = false;
+
+/** @type {Set<TrackedChild>} */
+const activeChildren = new Set();
+
+/** @type {Set<Promise<void>>} */
+const pendingWarmups = new Set();
+
+/** @type {Map<string, { config: SmokeOptions, targetName: string, leaseId: string }>} */
+const activeLeases = new Map();
+
+/** @type {Map<string, Promise<CrabboxResult>>} */
+const inFlightStops = new Map();
+
+/**
+ * @param {string} targetName
+ * @param {string} leaseId
+ */
+function leaseKey(targetName, leaseId) {
+  return `${targetName}:${leaseId}`;
+}
 
 /** @param {string | null | undefined} value */
 export function nonempty(value) {
   return value === "" || value === null ? undefined : value;
+}
+
+export function isAborted() {
+  return aborted;
 }
 
 /** @param {string} name */
@@ -20,15 +49,46 @@ function env(name) {
 }
 
 /**
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {NodeJS.Signals} signal
+ */
+function signalChildTree(child, signal) {
+  if (USE_PROCESS_GROUP && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall through to direct child signal if process group already exited.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // The child may have exited already.
+  }
+}
+
+/**
  * @param {string[]} args
- * @param {{timeout?: number}} [opts]
+ * @param {{timeout?: number, allowDuringAbort?: boolean}} [opts]
  * @returns {Promise<CrabboxResult>}
  */
 export function execCrabbox(args, opts = {}) {
+  const isCleanup = opts.allowDuringAbort === true;
+  if (aborted && !isCleanup) {
+    return Promise.resolve({
+      stdout: "",
+      stderr: "[platform-smoke] crabbox command aborted",
+      code: 130,
+      signal: "SIGTERM",
+      timedOut: false,
+    });
+  }
   return new Promise((resolve) => {
     const child = spawn(CRABBOX_BIN, args, {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, CRABBOX_SYNC_GIT_SEED: "false" },
+      detached: USE_PROCESS_GROUP,
     });
     /** @type {Buffer[]} */
     const stdoutChunks = [];
@@ -38,57 +98,77 @@ export function execCrabbox(args, opts = {}) {
     let timeout;
     /** @type {NodeJS.Timeout | undefined} */
     let killTimeout;
+    let timedOut = false;
+    let settled = false;
+
+    const clearTimers = () => {
+      if (timeout) {
+        clearTimeout(timeout);
+        timeout = undefined;
+      }
+      if (killTimeout) {
+        clearTimeout(killTimeout);
+        killTimeout = undefined;
+      }
+    };
+
+    /** @type {Promise<void>} */
+    const exited = new Promise((resolveExit) => {
+      /** @param {CrabboxResult} result */
+      const finish = (result) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimers();
+        activeChildren.delete(tracked);
+        resolveExit(undefined);
+        resolve(result);
+      };
+
+      child.on("error", (error) => {
+        finish({
+          stdout: Buffer.concat(stdoutChunks).toString(),
+          stderr: `${Buffer.concat(stderrChunks).toString()}\n${error.message}`.trim(),
+          code: timedOut ? 124 : 1,
+          signal: null,
+          timedOut,
+        });
+      });
+
+      child.on("close", (code, signal) => {
+        finish({
+          stdout: Buffer.concat(stdoutChunks).toString(),
+          stderr: Buffer.concat(stderrChunks).toString(),
+          code: timedOut ? 124 : (code ?? (signal === null ? 0 : 1)),
+          signal,
+          timedOut,
+        });
+      });
+    });
+
+    /** @type {TrackedChild} */
+    const tracked = { child, exited, isCleanup };
+    activeChildren.add(tracked);
+
     if ((opts.timeout ?? 0) > 0) {
       timeout = setTimeout(() => {
+        timedOut = true;
         stderrChunks.push(
           Buffer.from(
             `\n[platform-smoke] crabbox command timed out after ${String(opts.timeout)}ms\n`,
           ),
         );
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          /* The child may have exited already. */
-        }
+        signalChildTree(child, "SIGTERM");
         killTimeout = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            /* The child may have exited already. */
-          }
+          signalChildTree(child, "SIGKILL");
         }, 10_000);
+        killTimeout.unref();
       }, opts.timeout);
     }
+
     child.stdout.on("data", (/** @type {Buffer} */ chunk) => stdoutChunks.push(chunk));
     child.stderr.on("data", (/** @type {Buffer} */ chunk) => stderrChunks.push(chunk));
-    child.on("error", (error) => {
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-      if (killTimeout) {
-        clearTimeout(killTimeout);
-      }
-      resolve({
-        stdout: Buffer.concat(stdoutChunks).toString(),
-        stderr: `${Buffer.concat(stderrChunks).toString()}\n${error.message}`.trim(),
-        code: 1,
-        signal: null,
-      });
-    });
-    child.on("close", (code, signal) => {
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-      if (killTimeout) {
-        clearTimeout(killTimeout);
-      }
-      resolve({
-        stdout: Buffer.concat(stdoutChunks).toString(),
-        stderr: Buffer.concat(stderrChunks).toString(),
-        code: code ?? (signal === null ? 0 : 1),
-        signal,
-      });
-    });
   });
 }
 
@@ -156,17 +236,49 @@ function parseLeaseId(output) {
  * @param {string} slug
  */
 export async function warmupLease(config, targetName, slug) {
+  if (aborted) {
+    return {
+      ok: false,
+      stdout: "",
+      stderr: "[platform-smoke] warmup aborted",
+      code: 130,
+      signal: /** @type {NodeJS.Signals} */ ("SIGTERM"),
+      timedOut: false,
+      leaseId: slug,
+    };
+  }
   const args = ["warmup", ...buildTargetBaseArgs(targetName, config), "--slug", slug, "--keep"];
   if (targetName === "macos") {
     args.push("--reclaim");
   }
   console.log(`  [crabbox] ${args.join(" ")}`);
-  const result = await execCrabbox(args, { timeout: 300_000 });
-  return {
-    ok: result.code === 0,
-    ...result,
-    leaseId: parseLeaseId(result.stdout) ?? parseLeaseId(result.stderr) ?? slug,
+
+  const runWarmup = async () => {
+    const result = await execCrabbox(args, { timeout: 300_000 });
+    const parsedLeaseId = parseLeaseId(result.stdout) ?? parseLeaseId(result.stderr);
+    const leaseId = parsedLeaseId ?? slug;
+    const ok = !aborted && !result.timedOut && result.code === 0;
+    if (ok || parsedLeaseId !== null || aborted) {
+      activeLeases.set(leaseKey(targetName, leaseId), { config, targetName, leaseId });
+    }
+    return {
+      ok,
+      ...result,
+      leaseId,
+    };
   };
+
+  const warmupPromise = runWarmup();
+  const settleToken = warmupPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  pendingWarmups.add(settleToken);
+  try {
+    return await warmupPromise;
+  } finally {
+    pendingWarmups.delete(settleToken);
+  }
 }
 
 /**
@@ -202,7 +314,58 @@ export async function runOnLease(config, targetName, leaseId, command, opts = {}
  * @param {string} leaseId
  */
 export async function stopLease(config, targetName, leaseId) {
+  const key = leaseKey(targetName, leaseId);
+  const existing = inFlightStops.get(key);
+  if (existing !== undefined) {
+    return existing;
+  }
   const args = ["stop", ...buildTargetBaseArgs(targetName, config), "--id", leaseId];
   console.log(`  [crabbox] ${args.join(" ")}`);
-  return execCrabbox(args, { timeout: 60_000 });
+  const stopPromise = (async () => {
+    try {
+      return await execCrabbox(args, { timeout: 60_000, allowDuringAbort: true });
+    } finally {
+      activeLeases.delete(key);
+      inFlightStops.delete(key);
+    }
+  })();
+  inFlightStops.set(key, stopPromise);
+  return stopPromise;
+}
+
+async function terminateRunningChildren() {
+  const running = [...activeChildren].filter((entry) => !entry.isCleanup);
+  if (running.length === 0) {
+    return;
+  }
+  for (const entry of running) {
+    signalChildTree(entry.child, "SIGTERM");
+  }
+  const killTimer = setTimeout(() => {
+    for (const entry of running) {
+      signalChildTree(entry.child, "SIGKILL");
+    }
+  }, ABORT_SIGKILL_MS);
+  killTimer.unref();
+  try {
+    await Promise.allSettled(running.map((entry) => entry.exited));
+  } finally {
+    clearTimeout(killTimer);
+  }
+}
+
+export async function stopOwnedLeases() {
+  aborted = true;
+  await terminateRunningChildren();
+  while (pendingWarmups.size > 0) {
+    await Promise.allSettled(pendingWarmups);
+  }
+  while (activeLeases.size > 0 || inFlightStops.size > 0) {
+    const leases = [...activeLeases.values()];
+    activeLeases.clear();
+    const stopPromises = leases.map(({ config, targetName, leaseId }) =>
+      stopLease(config, targetName, leaseId),
+    );
+    await Promise.allSettled([...stopPromises, ...inFlightStops.values()]);
+  }
 }

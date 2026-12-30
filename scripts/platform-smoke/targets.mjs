@@ -95,7 +95,7 @@ function posixSection(name, command) {
 /** @param {SmokeOptions} [config] */
 function realSmokeProvider(config = {}) {
   return (
-    nonempty(process.env.PI_ORACLE_REAL_TEST_PROVIDER) ??
+    nonempty(process.env["PI_ORACLE_REAL_TEST_PROVIDER"]) ??
     nonempty(config.realSmoke?.defaultProvider) ??
     defaultConfig.realSmoke.defaultProvider
   );
@@ -104,7 +104,7 @@ function realSmokeProvider(config = {}) {
 /** @param {SmokeOptions} [config] */
 function realSmokeModel(config = {}) {
   return (
-    nonempty(process.env.PI_ORACLE_REAL_TEST_MODEL) ??
+    nonempty(process.env["PI_ORACLE_REAL_TEST_MODEL"]) ??
     nonempty(config.realSmoke?.defaultModel) ??
     defaultConfig.realSmoke.defaultModel
   );
@@ -116,7 +116,7 @@ function truthy(value) {
 }
 
 function realSmokeUsesModelAgent() {
-  return truthy(process.env.PI_ORACLE_REAL_TEST_MODEL_AGENT);
+  return truthy(process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"]);
 }
 
 /** @param {SmokeOptions} [config] */
@@ -145,7 +145,7 @@ export function buildRealExtensionCommand(_targetName = "ubuntu", config = {}) {
   const model = realSmokeModel(config);
   const useModelAgent = realSmokeUsesModelAgent();
   return [
-    "set -o pipefail",
+    "set -euo pipefail",
     `export PI_ORACLE_REAL_TEST_PROVIDER=${shellQuote(provider)}`,
     `export PI_ORACLE_REAL_TEST_MODEL=${shellQuote(model)}`,
     `export PI_ORACLE_REAL_TEST_MODEL_AGENT=${shellQuote(useModelAgent ? "1" : "")}`,
@@ -155,9 +155,9 @@ export function buildRealExtensionCommand(_targetName = "ubuntu", config = {}) {
           `export PI_ORACLE_RELEASE_SHA256=${shellQuote(config.releaseCandidate.sha256)}`,
         ]
       : []),
-    "if [ ! -d node_modules ]; then npm ci; fi",
-    "npm run smoke:real:doctor",
-    "npm run smoke:real:packed",
+    "if [ ! -d node_modules ]; then npm ci --ignore-scripts; fi \\",
+    "  && npm run smoke:real:doctor \\",
+    "  && npm run smoke:real:packed",
   ].join("\n");
 }
 
@@ -201,7 +201,7 @@ export function buildPlatformBuildCommand(
   lines.push('echo "PLATFORM_NODE_VERSION_EXIT=$NODE_VERSION_EXIT"');
   lines.push("");
   lines.push('echo "=== npm ci ==="');
-  lines.push("npm ci 2>&1");
+  lines.push("npm ci --ignore-scripts");
   lines.push("CI_EXIT=$?");
   lines.push('echo "PLATFORM_NPM_CI_EXIT=$CI_EXIT"');
   lines.push("");
@@ -209,18 +209,15 @@ export function buildPlatformBuildCommand(
   lines.push("DEPS_EXIT=0");
   lines.push('AGENT_BROWSER_BIN="$PWD/node_modules/.bin/agent-browser"');
   lines.push(
-    'if [ ! -x "$AGENT_BROWSER_BIN" ]; then AGENT_BROWSER_BIN="$(command -v agent-browser || true)"; fi',
-  );
-  lines.push(
-    'if [ -n "$AGENT_BROWSER_BIN" ] && "$AGENT_BROWSER_BIN" --version >/dev/null 2>&1; then AGENT_BROWSER_INSTALL_EXIT=0; else echo "bundled agent-browser unavailable after npm ci"; AGENT_BROWSER_INSTALL_EXIT=1; fi',
+    'if [ -x "$AGENT_BROWSER_BIN" ] && "$AGENT_BROWSER_BIN" --version >/dev/null 2>&1; then AGENT_BROWSER_INSTALL_EXIT=0; else echo "bundled agent-browser unavailable after npm ci" >&2; AGENT_BROWSER_INSTALL_EXIT=1; fi',
   );
   lines.push('if [ "$AGENT_BROWSER_INSTALL_EXIT" -ne 0 ]; then DEPS_EXIT=1; fi');
   lines.push('echo "PLATFORM_AGENT_BROWSER_INSTALL_EXIT=$AGENT_BROWSER_INSTALL_EXIT"');
   lines.push('echo "PLATFORM_DEPS_EXIT=$DEPS_EXIT"');
-  lines.push('if [ -n "$AGENT_BROWSER_BIN" ]; then echo "$AGENT_BROWSER_BIN"; fi');
+  lines.push('if [ -x "$AGENT_BROWSER_BIN" ]; then echo "$AGENT_BROWSER_BIN"; fi');
   lines.push("");
   lines.push('echo "=== platform verification ==="');
-  lines.push("env -u PI_ORACLE_AGENT_BROWSER_BIN npm run verify:oracle:platform 2>&1");
+  lines.push("env -u PI_ORACLE_AGENT_BROWSER_BIN npm run verify:oracle:platform");
   lines.push("TEST_EXIT=$?");
   lines.push('echo "PLATFORM_NPM_TEST_EXIT=$TEST_EXIT"');
   lines.push("");
@@ -232,13 +229,19 @@ export function buildPlatformBuildCommand(
     );
     lines.push('echo "PLATFORM_CANDIDATE_SHA256=$CANDIDATE_SHA256"');
     lines.push(
-      `if [ "$CANDIDATE_SHA256" = ${shellQuote(releaseCandidate.sha256)} ]; then cp "$CANDIDATE" "$PACK_DIR/release-candidate.tgz" || exit 1; PACK_TARBALL=release-candidate.tgz; PACK_EXIT=0; else echo "Retained release candidate checksum changed"; exit 1; fi`,
+      `if [ "$CANDIDATE_SHA256" = ${shellQuote(releaseCandidate.sha256)} ]; then cp "$CANDIDATE" "$PACK_DIR/release-candidate.tgz" || exit 1; PACK_TARBALL=release-candidate.tgz; PACK_EXIT=0; else echo "Retained release candidate checksum changed" >&2; exit 1; fi`,
     );
     lines.push('echo "PLATFORM_NPM_PACK_EXIT=$PACK_EXIT"');
   } else {
-    lines.push('PACK_TARBALL=$(npm pack --silent 2>"$PACK_DIR/npm-pack.stderr.txt")');
-    lines.push("PACK_EXIT=$?");
-    lines.push('cat "$PACK_DIR/npm-pack.stderr.txt"');
+    lines.push(
+      'npm run build:worker >"$PACK_DIR/build-worker.stdout.txt" 2>"$PACK_DIR/build-worker.stderr.txt"',
+    );
+    lines.push("BUILD_WORKER_EXIT=$?");
+    lines.push('cat "$PACK_DIR/build-worker.stderr.txt" >&2');
+    lines.push(
+      'if [ "$BUILD_WORKER_EXIT" -eq 0 ]; then PACK_TARBALL=$(npm pack --ignore-scripts --silent 2>"$PACK_DIR/npm-pack.stderr.txt"); PACK_EXIT=$?; else PACK_TARBALL=""; PACK_EXIT=$BUILD_WORKER_EXIT; fi',
+    );
+    lines.push('cat "$PACK_DIR/npm-pack.stderr.txt" >&2 2>/dev/null || true');
     lines.push('echo "PLATFORM_NPM_PACK_EXIT=$PACK_EXIT"');
     lines.push(
       'if [ -n "$PACK_TARBALL" ] && [ -f "$PACK_TARBALL" ]; then mv "$PACK_TARBALL" "$PACK_DIR/$PACK_TARBALL"; fi',
@@ -252,7 +255,7 @@ export function buildPlatformBuildCommand(
   lines.push('if [ ! -x "$PI_CLI" ]; then PI_CLI="$(command -v pi || true)"; fi');
   lines.push('echo "PLATFORM_PI_CLI=$PI_CLI"');
   lines.push(
-    'if [ -n "$PACK_TARBALL" ] && [ -n "$PI_CLI" ] && [ -f "$PACK_DIR/$PACK_TARBALL" ]; then (cd "$PI_PROJECT" && npm init -y >"$PACK_DIR/packed-node-install.stdout.txt" 2>"$PACK_DIR/packed-node-install.stderr.txt" && npm install --no-save "$PACK_DIR/$PACK_TARBALL" >>"$PACK_DIR/packed-node-install.stdout.txt" 2>>"$PACK_DIR/packed-node-install.stderr.txt"); PACKED_NODE_INSTALL_EXIT=$?; else echo "missing pi cli or tarball" >"$PACK_DIR/packed-node-install.stderr.txt"; PACKED_NODE_INSTALL_EXIT=1; fi',
+    'if [ -n "$PACK_TARBALL" ] && [ -n "$PI_CLI" ] && [ -f "$PACK_DIR/$PACK_TARBALL" ]; then (cd "$PI_PROJECT" && npm init -y >"$PACK_DIR/packed-node-install.stdout.txt" 2>"$PACK_DIR/packed-node-install.stderr.txt" && npm install --ignore-scripts --no-save "$PACK_DIR/$PACK_TARBALL" >>"$PACK_DIR/packed-node-install.stdout.txt" 2>>"$PACK_DIR/packed-node-install.stderr.txt"); PACKED_NODE_INSTALL_EXIT=$?; else echo "missing pi cli or tarball" >"$PACK_DIR/packed-node-install.stderr.txt"; PACKED_NODE_INSTALL_EXIT=1; fi',
   );
   lines.push('echo "PLATFORM_PACKED_NODE_INSTALL_EXIT=$PACKED_NODE_INSTALL_EXIT"');
   lines.push(
@@ -303,7 +306,7 @@ export function buildPlatformBuildCommand(
     'if [ "$NODE_VERSION_EXIT" -ne 0 ] || [ "$CI_EXIT" -ne 0 ] || [ "$DEPS_EXIT" -ne 0 ] || [ "$TEST_EXIT" -ne 0 ] || [ "$PACK_EXIT" -ne 0 ] || [ "$PACKED_NODE_INSTALL_EXIT" -ne 0 ] || [ "$PI_INSTALL_EXIT" -ne 0 ] || [ "$PI_LIST_EXIT" -ne 0 ]; then',
   );
   lines.push(
-    '  echo "PLATFORM_BUILD_FAILED: node=$NODE_VERSION_EXIT ci=$CI_EXIT deps=$DEPS_EXIT test=$TEST_EXIT pack=$PACK_EXIT packedNodeInstall=$PACKED_NODE_INSTALL_EXIT install=$PI_INSTALL_EXIT list=$PI_LIST_EXIT"',
+    '  echo "PLATFORM_BUILD_FAILED: node=$NODE_VERSION_EXIT ci=$CI_EXIT deps=$DEPS_EXIT test=$TEST_EXIT pack=$PACK_EXIT packedNodeInstall=$PACKED_NODE_INSTALL_EXIT install=$PI_INSTALL_EXIT list=$PI_LIST_EXIT" >&2',
   );
   lines.push("  exit 1");
   lines.push("fi");
@@ -378,39 +381,50 @@ export async function runTargetSuite(config, targetName, suiteName, leaseSession
     leaseId = warmup.leaseId;
   }
 
-  const startedAt = Date.now();
-  console.log(`  executing ${suiteName} on ${targetName}...`);
-  const result = await runOnLease(config, targetName, leaseId, command, {
-    timeout: 900_000,
-    sync: leaseSession?.sync,
-    allowEnvNames: suiteName === "real-extension" ? realSmokeAllowedEnvNames(config) : undefined,
-  });
-  const elapsedMs = Date.now() - startedAt;
-
-  writeFileSync(resolve(suiteDir, "crabbox.stdout.txt"), result.stdout);
-  writeFileSync(resolve(suiteDir, "crabbox.stderr.txt"), result.stderr);
-  writeFileSync(
-    resolve(suiteDir, "crabbox.timing.json"),
-    JSON.stringify(
-      {
-        startedAt: new Date(startedAt).toISOString(),
-        elapsedMs,
-        code: result.code,
-        signal: result.signal,
-      },
-      null,
-      2,
-    ),
-  );
-  writeExitCode(suiteDir, result.code, result.signal);
-  if (suiteName === "platform-build") {
-    writeExtracts(suiteDir, result.stdout);
-  }
-
+  /** @type {CrabboxResult | undefined} */
+  let result;
+  let elapsedMs = 0;
+  /** @type {CrabboxResult | undefined} */
   let stopResult;
-  if (!leaseSession) {
-    stopResult = await stopLease(config, targetName, leaseId);
-    writeStopArtifacts(suiteDir, stopResult);
+  try {
+    const startedAt = Date.now();
+    console.log(`  executing ${suiteName} on ${targetName}...`);
+    result = await runOnLease(config, targetName, leaseId, command, {
+      timeout: 900_000,
+      sync: leaseSession?.sync,
+      allowEnvNames: suiteName === "real-extension" ? realSmokeAllowedEnvNames(config) : undefined,
+    });
+    elapsedMs = Date.now() - startedAt;
+
+    writeFileSync(resolve(suiteDir, "crabbox.stdout.txt"), result.stdout);
+    writeFileSync(resolve(suiteDir, "crabbox.stderr.txt"), result.stderr);
+    writeFileSync(
+      resolve(suiteDir, "crabbox.timing.json"),
+      JSON.stringify(
+        {
+          startedAt: new Date(startedAt).toISOString(),
+          elapsedMs,
+          code: result.code,
+          signal: result.signal,
+          timedOut: result.timedOut,
+        },
+        null,
+        2,
+      ),
+    );
+    writeExitCode(suiteDir, result.code, result.signal);
+    if (suiteName === "platform-build") {
+      writeExtracts(suiteDir, result.stdout);
+    }
+  } finally {
+    if (!leaseSession) {
+      stopResult = await stopLease(config, targetName, leaseId);
+      try {
+        writeStopArtifacts(suiteDir, stopResult);
+      } catch {
+        // Preserve any primary suite failure if stop artifacts cannot be written.
+      }
+    }
   }
 
   const violations = [
@@ -426,8 +440,12 @@ export async function runTargetSuite(config, targetName, suiteName, leaseSession
 
   const { checks, expectedFiles } = suiteChecks(config, suiteName, result, command, violations);
   if (stopResult) {
-    const { code } = stopResult;
-    checks.push({ id: "lease-stop", fn: () => code === 0, error: `stop exit ${code}` });
+    const { code, timedOut } = stopResult;
+    checks.push({
+      id: "lease-stop",
+      fn: () => !timedOut && code === 0,
+      error: timedOut ? "stop timed out" : `stop exit ${code}`,
+    });
     expectedFiles.push(
       "crabbox.stop.stdout.txt",
       "crabbox.stop.stderr.txt",
@@ -442,6 +460,7 @@ export async function runTargetSuite(config, targetName, suiteName, leaseSession
       suite: suiteName,
       exitCode: result.code,
       signal: result.signal,
+      timedOut: result.timedOut,
       elapsedMs,
     },
     expectedFiles,
@@ -472,7 +491,11 @@ function suiteChecks(config, suiteName, result, command, violations) {
     const packageInstallPattern = new RegExp(`node_modules[\\\\/]${escapedPackageName}`);
     const nodeMajor = Number(stdout.match(/PLATFORM_NODE_VERSION=v?(\d+)\./)?.[1] ?? 0);
     checks = [
-      { id: "build-exit-zero", fn: () => result.code === 0, error: `exit ${result.code}` },
+      {
+        id: "build-exit-zero",
+        fn: () => !result.timedOut && result.code === 0,
+        error: result.timedOut ? "command timed out" : `exit ${result.code}`,
+      },
       { id: "build-marker", fn: () => stdout.includes("PLATFORM_BUILD_OK") },
       { id: "node-version", fn: () => nodeMajor >= (config.nodeValidationMajor ?? 26) },
       { id: "npm-ci", fn: () => /PLATFORM_NPM_CI_EXIT=0/.test(stdout) },
@@ -530,7 +553,11 @@ function suiteChecks(config, suiteName, result, command, violations) {
   } else {
     const provider = realSmokeProvider(config);
     checks = [
-      { id: "real-smoke-exit-zero", fn: () => result.code === 0, error: `exit ${result.code}` },
+      {
+        id: "real-smoke-exit-zero",
+        fn: () => !result.timedOut && result.code === 0,
+        error: result.timedOut ? "command timed out" : `exit ${result.code}`,
+      },
       {
         id: "real-smoke-doctor",
         fn: () =>
@@ -613,7 +640,7 @@ export async function runTargetSuites(config, targetName, suiteNames) {
       result.assertions = stopAssertions;
     }
   }
-  if (stopResult.code !== 0) {
+  if (stopResult.timedOut || stopResult.code !== 0) {
     results.push(createStopFailureResult(config, targetName, warmup.leaseId, stopResult));
   }
   return { ok: results.every((result) => result.ok), results };
@@ -663,10 +690,13 @@ function recordStopResultOnSuite(suiteDir, stopResult) {
   const manifestPath = resolve(suiteDir, "artifact-manifest.json");
   const assertions = readAssertions(suiteDir);
   const summary = readObject(summaryPath);
+  const stopOk = !stopResult.timedOut && stopResult.code === 0;
   const stopCheck = {
     id: "lease-stop",
-    ok: stopResult.code === 0,
-    ...(stopResult.code === 0 ? {} : { error: `stop exit ${stopResult.code}` }),
+    ok: stopOk,
+    ...(stopOk
+      ? {}
+      : { error: stopResult.timedOut ? "stop timed out" : `stop exit ${stopResult.code}` }),
   };
   const checks = assertions.checks.filter((check) => check.id !== "lease-stop");
   if (stopViolations.length > 0) {
@@ -691,11 +721,11 @@ function recordStopResultOnSuite(suiteDir, stopResult) {
       `# Assertion Failures\n\n${failed.map((check) => `- **${check.id}**: ${check.error ?? "failed"}`).join("\n")}\n\nTotal: ${failed.length} failure(s)\n`,
     );
   }
-  writeSummary(suiteDir, { ...summary, ok: Boolean(summary.ok) && assertions.ok });
+  writeSummary(suiteDir, { ...summary, ok: Boolean(summary["ok"]) && assertions.ok });
   const previousManifest = readObject(manifestPath);
   const expected = [
     ...new Set([
-      ...stringList(previousManifest.expected ?? []),
+      ...stringList(previousManifest["expected"] ?? []),
       "crabbox.stop.stdout.txt",
       "crabbox.stop.stderr.txt",
       "crabbox.stop.exit-code.txt",

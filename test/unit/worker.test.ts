@@ -114,12 +114,12 @@ for (const { platform, recover, queries } of [
         assert.equal(launched.startToken, `win32:${ticks}`);
         assert.deepEqual(await exited, [0, null]);
         const published = parseRecord(await readFile(started, "utf8"));
-        assert.equal(published.workerPid, launched.pid);
-        assert.equal(published.workerStartToken, launched.startToken);
+        assert.equal(published["workerPid"], launched.pid);
+        assert.equal(published["workerStartToken"], launched.startToken);
       } else {
         await assert.rejects(launching, /Could not establish Oracle worker process identity/);
         child?.ref();
-        assert.deepEqual(await exited, [null, "SIGTERM"]);
+        assert.deepEqual(await exited, [null, "SIGKILL"]);
         assert.equal(existsSync(started), false);
         assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
       }
@@ -191,7 +191,7 @@ await test("Windows worker launch aborts without releasing the waiting child whe
     (error: unknown) => error instanceof Error && error.name === "AbortError",
   );
   child?.ref();
-  assert.deepEqual(await exited, [null, "SIGTERM"]);
+  assert.deepEqual(await exited, [null, "SIGKILL"]);
   assert.equal(existsSync(started), false);
   assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
   assert.equal(child?.connected, false);
@@ -304,6 +304,7 @@ await test("Windows cancelJob gives the worker time to exit and only escalates a
       await writeJsonAtomic(getJobJsonPath(jobDir), {
         ...job,
         status: "running",
+        phase: "awaiting_response",
         workerPid: fixturePid,
         workerStartToken: `win32:${ticks}`,
       } satisfies OracleJob);
@@ -395,24 +396,35 @@ await test("a detached worker's completion survives a slow launcher record write
       PI_ORACLE_AGENT_BROWSER_BIN: "/usr/bin/true",
     },
   });
-  await launcherPaused.promise;
-  for (let attempt = 0; attempt < 20 && readJob(job.id)?.status === "queued"; attempt++) {
-    await sleep(15);
-  }
-  assert.equal(
-    readJob(job.id)?.status,
-    "queued",
-    "worker must wait for IPC start until launcher writes identity",
-  );
-  assert.equal(readJob(job.id)?.workerPid, undefined);
-  releaseLauncherRename.resolve(undefined);
-  await launchPromise;
+  try {
+    await Promise.race([
+      launcherPaused.promise,
+      launchPromise.then(() => assert.fail("launcher never paused before publishing identity")),
+    ]);
+    for (let attempt = 0; attempt < 20 && readJob(job.id)?.status === "queued"; attempt++) {
+      await sleep(15);
+    }
+    assert.equal(
+      readJob(job.id)?.status,
+      "queued",
+      "worker must wait for IPC start until launcher writes identity",
+    );
+    assert.equal(readJob(job.id)?.workerPid, undefined);
+    releaseLauncherRename.resolve(undefined);
+    await launchPromise;
 
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline && readJob(job.id)?.status !== "complete") {
-    await sleep(15);
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && readJob(job.id)?.status !== "complete") {
+      await sleep(15);
+    }
+    assert.equal(readJob(job.id)?.status, "complete");
+  } finally {
+    releaseLauncherRename.resolve(undefined);
+    const [launch] = await Promise.allSettled([launchPromise]);
+    if (launch.status === "fulfilled") {
+      await cancelJob(job.id);
+    }
   }
-  assert.equal(readJob(job.id)?.status, "complete");
 });
 
 for (const failure of ["open", "event"]) {
@@ -481,6 +493,7 @@ await test("a follow-up waiting for its conversation does not take an unrelated 
     ...running.job,
     ...identity,
     status: "running",
+    phase: "awaiting_response",
   });
   await writeJsonAtomic(getJobJsonPath(followUp.jobDir), { ...followUp.job, ...identity });
 
@@ -500,7 +513,11 @@ await test("a follow-up waiting for its conversation does not take an unrelated 
     2_000,
     () => false,
   );
-  await writeJsonAtomic(getJobJsonPath(running.jobDir), { ...running.job, status: "complete" });
+  await writeJsonAtomic(getJobJsonPath(running.jobDir), {
+    ...running.job,
+    status: "complete",
+    phase: "complete",
+  });
   await run;
   assert.equal(
     startedWithoutWaiting,
@@ -511,15 +528,15 @@ await test("a follow-up waiting for its conversation does not take an unrelated 
 
 await test("two workers cannot both claim the last slot before either publishes running", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-admission-race-"));
-  const jobsDir = join(root, "jobs");
-  await mkdir(jobsDir, { recursive: true });
-  setTestEnv(t, "PI_ORACLE_JOBS_DIR", jobsDir);
-  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", "/usr/bin/true");
   t.after(async () => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
     await rm(root, { recursive: true, force: true });
   });
+  const jobsDir = join(root, "jobs");
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", jobsDir);
+  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", "/usr/bin/true");
+  await mkdir(jobsDir, { recursive: true });
 
   const config = {
     ...DEFAULT_ORACLE_CONFIG,
@@ -528,8 +545,8 @@ await test("two workers cannot both claim the last slot before either publishes 
   const input = { provider: "chatgpt" as const, cwd: root, prompt: "admission", config };
   const earlier = await createJobRecord({ ...input, id: "aaaa-earlier" });
   const later = await createJobRecord({ ...input, id: "bbbb-later" });
-  const events = new EventEmitter();
-  const beforePublish = once(events, "publishing");
+  const publishing = Promise.withResolvers<undefined>();
+  const publish = Promise.withResolvers<undefined>();
   const rename = fs.rename;
   t.mock.method(
     fs,
@@ -537,10 +554,10 @@ await test("two workers cannot both claim the last slot before either publishes 
     async (from: Parameters<typeof rename>[0], to: Parameters<typeof rename>[1]) => {
       if (
         to === getJobJsonPath(later.jobDir) &&
-        parseRecord(await readFile(from, "utf8")).status === "running"
+        parseRecord(await readFile(from, "utf8"))["status"] === "running"
       ) {
-        events.emit("publishing");
-        await once(events, "publish");
+        publishing.resolve(undefined);
+        await publish.promise;
       }
       return rename(from, to);
     },
@@ -566,29 +583,42 @@ await test("two workers cannot both claim the last slot before either publishes 
     },
   };
 
+  let second: Promise<OracleJob> | undefined;
   const first = runWorkerJob(later.jobDir, options);
-  await beforePublish;
-  const second = runWorkerJob(earlier.jobDir, options);
-  for (
-    let attempt = 0;
-    attempt < 50 && (readJob(earlier.job.id)?.workerPid ?? 0) === 0;
-    attempt++
-  ) {
-    await sleep(5);
-  }
-  await setImmediate();
-  events.emit("publish");
-  await firstEnteredDriver.promise;
-  assert.equal(readJob(earlier.job.id)?.status, "queued");
-  assert.equal(running, 1);
-  releaseFirstDriver.resolve(undefined);
+  try {
+    await Promise.race([
+      publishing.promise,
+      first.then(() => assert.fail("first worker never reached the running record write")),
+    ]);
+    second = runWorkerJob(earlier.jobDir, options);
+    for (
+      let attempt = 0;
+      attempt < 50 && (readJob(earlier.job.id)?.workerPid ?? 0) === 0;
+      attempt++
+    ) {
+      await sleep(5);
+    }
+    await setImmediate();
+    publish.resolve(undefined);
+    await Promise.race([
+      firstEnteredDriver.promise,
+      first.then(() => assert.fail("first worker never entered its driver")),
+    ]);
+    assert.equal(readJob(earlier.job.id)?.status, "queued");
+    assert.equal(running, 1);
+    releaseFirstDriver.resolve(undefined);
 
-  const results = await Promise.all([first, second]);
-  assert.deepEqual(
-    results.map((job) => job.status),
-    ["complete", "complete"],
-  );
-  assert.equal(maxRunning, 1);
+    const results = await Promise.all([first, second]);
+    assert.deepEqual(
+      results.map((job) => job.status),
+      ["complete", "complete"],
+    );
+    assert.equal(maxRunning, 1);
+  } finally {
+    publish.resolve(undefined);
+    releaseFirstDriver.resolve(undefined);
+    await Promise.allSettled([first, second]);
+  }
 });
 
 await test("worker enforces single-writer lock and cancelJob waits for detached worker exit cleanly", async (t) => {
@@ -669,14 +699,131 @@ await test("worker enforces single-writer lock and cancelJob waits for detached 
       PI_ORACLE_AGENT_BROWSER_BIN: "/usr/bin/true",
     },
   });
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline && readJob(job2.id)?.phase !== "awaiting_response") {
-    await sleep(15);
+  try {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && readJob(job2.id)?.phase !== "awaiting_response") {
+      await sleep(15);
+    }
+    assert.equal(readJob(job2.id)?.phase, "awaiting_response", "worker never reached the driver");
+    const cancelled = await cancelJob(job2.id);
+    assert.equal(cancelled.status, "cancelled");
+    assert.ok(cancelled.completedAt !== undefined && cancelled.completedAt.length > 0);
+    assert.equal(readJob(job2.id)?.status, "cancelled");
+    assert.equal(existsSync(getWorkerLockPath(dir2)), false);
+    assert.throws(() => process.kill(spawned.pid, 0), { code: "ESRCH" });
+  } finally {
+    await cancelJob(job2.id);
   }
-  const cancelled = await cancelJob(job2.id);
-  assert.equal(cancelled.status, "cancelled");
-  assert.ok(cancelled.completedAt !== undefined && cancelled.completedAt.length > 0);
-  assert.equal(readJob(job2.id)?.status, "cancelled");
-  assert.equal(existsSync(getWorkerLockPath(dir2)), false);
-  assert.throws(() => process.kill(spawned.pid, 0), { code: "ESRCH" });
+});
+
+await test("detached worker appends fatal startup errors to its job log", async (t) => {
+  const jobDir = await mkdtemp(join(tmpdir(), "oracle-worker-fatal-"));
+  t.after(() => rm(jobDir, { recursive: true, force: true }));
+  const logsDir = join(jobDir, "logs");
+  const logPath = join(logsDir, "worker.log");
+  await mkdir(logsDir);
+  await writeFile(logPath, "existing log entry\n");
+
+  const child = spawn(process.execPath, [WORKER_SCRIPT, jobDir], {
+    detached: true,
+    stdio: "ignore",
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.deepEqual(await once(child, "exit"), [1, null]);
+  assert.match(
+    await readFile(logPath, "utf8"),
+    /^existing log entry\n\[[^\]]+\] Fatal Oracle worker error: Error: No valid job\.json found in /,
+  );
+});
+
+await test("worker finishes browser close before publishing terminal job.json status", async (t) => {
+  await using cleanup = new AsyncDisposableStack();
+  const root = await mkdtemp(join(tmpdir(), "oracle-worker-close-order-"));
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+
+  for (const scenario of ["complete", "driver_error", "close_error"] as const) {
+    await t.test(scenario, async (subtest) => {
+      const { job, jobDir } = await createJobRecord({
+        provider: "chatgpt",
+        tier: "instant",
+        cwd: root,
+        prompt: `close order ${scenario}`,
+        config: DEFAULT_ORACLE_CONFIG,
+      });
+
+      const events: string[] = [];
+      const jobJsonPath = getJobJsonPath(jobDir);
+      const originalRename = fs.rename;
+      subtest.after(() => {
+        subtest.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+      subtest.mock.method(
+        fs,
+        "rename",
+        async (
+          from: Parameters<typeof originalRename>[0],
+          to: Parameters<typeof originalRename>[1],
+        ) => {
+          if (to === jobJsonPath) {
+            const payload = parseRecord(await readFile(from, "utf8"));
+            const status = payload["status"];
+            if (status === "complete" || status === "failed" || status === "cancelled") {
+              events.push(`terminal:${status}`);
+            }
+          }
+          return originalRename(from, to);
+        },
+      );
+      syncBuiltinESMExports();
+
+      subtest.mock.method(BrowserSession.prototype, "close", async () => {
+        events.push("close:start");
+        assert.equal(
+          readJob(job.id)?.status,
+          "running",
+          "job.json must still be running when browser close starts",
+        );
+        await sleep(15);
+        assert.equal(
+          readJob(job.id)?.status,
+          "running",
+          "job.json must remain non-terminal until browser close finishes",
+        );
+        if (scenario === "close_error") {
+          events.push("close:throw");
+          throw new Error("browser close exploded");
+        }
+        events.push("close:end");
+      });
+
+      const finalJob = await runWorkerJob(jobDir, {
+        skipAuthStateCheck: true,
+        driver: {
+          async run() {
+            if (scenario === "driver_error") {
+              events.push("driver:throw");
+              throw new Error("driver exploded");
+            }
+            events.push("driver:end");
+            return { responseText: "ordered completion", artifacts: [] };
+          },
+        },
+      });
+
+      if (scenario === "complete") {
+        assert.equal(finalJob.status, "complete");
+        assert.deepEqual(events, ["driver:end", "close:start", "close:end", "terminal:complete"]);
+      } else if (scenario === "driver_error") {
+        assert.equal(finalJob.status, "failed");
+        assert.deepEqual(events, ["driver:throw", "close:start", "close:end", "terminal:failed"]);
+      } else {
+        assert.equal(finalJob.status, "failed");
+        assert.match(finalJob.error ?? "", /Failed to close the Oracle browser session/);
+        assert.deepEqual(events, ["driver:end", "close:start", "close:throw", "terminal:failed"]);
+      }
+    });
+  }
 });

@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as v from "valibot";
 import { authProbeFields, probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { GrokMode } from "../config.ts";
+import type { DownloadedArtifact } from "../job-store.ts";
 import {
   parsePage,
   parseSelector,
@@ -14,7 +14,6 @@ import {
   turnFields,
   artifactFields,
   DEFAULT_UI_WAIT_MS,
-  GROK_STOP_LABEL_PATTERN,
   READ_TURN_MARKDOWN_JS,
   GROK_UPLOAD_TIMEOUT_MS,
   canonicalizeGrokUrl,
@@ -24,16 +23,19 @@ import {
   isSendAccepted,
   isTurnComplete,
   sanitizeArtifactName,
-  sha256File,
+  inspectDownloadedArtifact,
   waitForPageFn,
   waitUntil,
 } from "./common.ts";
-import type {
-  DownloadedArtifact,
-  ProviderDriver,
-  ProviderRunContext,
-  ProviderRunResult,
-} from "./types.ts";
+import type { ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
+
+const GROK_STOP_LABEL_PATTERN =
+  "^stop$|\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b";
+const GROK_STOP_LABEL_RE = new RegExp(GROK_STOP_LABEL_PATTERN, "i");
+
+export function isGrokStopLabel(label: string): boolean {
+  return GROK_STOP_LABEL_RE.test(label.trim());
+}
 
 export const GROK_MODE_LABEL: Readonly<Record<GrokMode, string>> = Object.freeze({
   auto: "Auto",
@@ -428,19 +430,17 @@ async function downloadArtifacts(
         signal,
         timeoutMs: GROK_UPLOAD_TIMEOUT_MS,
       });
-      if (!existsSync(destPath)) {
-        warnings.push(`Download command completed without writing "${safeName}".`);
-        continue;
-      }
-      const { bytes, sha256 } = await sha256File(destPath);
-      artifacts.push({ name: safeName, path: destPath, bytes, sha256 });
-      await log(`Downloaded Grok artifact ${safeName} (${bytes} bytes).`);
     } catch (error) {
-      if (signal.aborted) {
-        throw error;
-      }
-      const msg = error instanceof Error ? error.message : String(error);
-      warnings.push(`Failed to download Grok artifact "${safeName}": ${msg}`);
+      signal.throwIfAborted();
+      warnings.push(`Failed to download Grok artifact "${safeName}": ${String(error)}`);
+      continue;
+    }
+    const downloaded = await inspectDownloadedArtifact(destPath, safeName, signal);
+    if ("warning" in downloaded) {
+      warnings.push(downloaded.warning);
+    } else {
+      artifacts.push(downloaded.artifact);
+      await log(`Downloaded Grok artifact ${safeName} (${downloaded.artifact.bytes} bytes).`);
     }
   }
 

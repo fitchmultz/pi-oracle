@@ -44,6 +44,10 @@ export function mockStartTokenQuery(
   platform: "darwin" | "win32",
   lookup: (options: QueryOptions) => Promise<string>,
 ): Mock<StartTokenQuery> {
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
   t.mock.property(process, "platform", platform);
   const query = t.mock.fn(async (_file: string, _args: string[], options: QueryOptions) => ({
     stdout: await lookup(options),
@@ -64,10 +68,6 @@ export function mockStartTokenQuery(
     ),
   );
   syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
   return query;
 }
 

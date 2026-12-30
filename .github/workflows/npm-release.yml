@@ -95,10 +95,17 @@ jobs:
           name: npm-fork-host-${{ needs.plan.outputs.source }}
           path: ${{ runner.temp }}/fork-package
       - name: Install the reviewed npm
+        shell: bash
         run: |
+          set -euo pipefail
           PM="$(node -p 'require("./extension/package.json").packageManager ?? require("./automation/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          if [[ ! "$PM" =~ ^npm@[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Unexpected packageManager value: %s\n' "$PM" >&2
+            exit 1
+          fi
+          npm_config_ignore_scripts=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
       - name: Verify and exercise the retained candidate on official and fork hosts
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_REF: ${{ needs.plan.outputs.source }}
@@ -106,71 +113,24 @@ jobs:
           OFFICIAL_VERSION: ${{ needs.plan.outputs.official-version }}
           FORK_REF: ${{ needs.plan.outputs.fork-ref }}
         run: |
+          set -euo pipefail
           test "$(git -C extension rev-parse HEAD)" = "$SOURCE_REF"
-          test -z "$(git -C extension status --porcelain)"
+          ext_status="$(git -C extension status --porcelain --untracked-files=all)"
+          test -z "$ext_status"
           node automation/scripts/npm-release.mjs verify \
             --repository "$GITHUB_REPOSITORY" --artifact "$RUNNER_TEMP/npm-candidate" \
             --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \
             --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
-          node --input-type=module - "$RUNNER_TEMP/npm-candidate" "$RUNNER_TEMP/fork-package" <<'NODE'
-          import assert from 'node:assert/strict';
-          import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-          import { join, resolve } from 'node:path';
-          import { isolatedEnvironment, run } from './automation/scripts/common.mjs';
-          import { prepareHost } from './automation/scripts/hosts.mjs';
-
-          const [candidateDir, forkDir] = process.argv.slice(2).map((p) => resolve(p));
-          const candidate = JSON.parse(readFileSync(join(candidateDir, 'release.json'), 'utf8'));
-          const tarball = join(candidateDir, candidate.filename);
-          const root = mkdtempSync(join(process.env.RUNNER_TEMP, 'oracle-qual-'));
-          const evidenceRoot = join(process.env.RUNNER_TEMP, 'release-smoke-evidence');
-          rmSync(evidenceRoot, { recursive: true, force: true });
-          mkdirSync(evidenceRoot, { recursive: true });
-          try {
-            for (const [flavor, target] of [
-              ['official', process.env.OFFICIAL_VERSION],
-              ['fork', forkDir],
-            ]) {
-              const env = isolatedEnvironment(join(root, flavor, 'env'));
-              const host = await prepareHost(join(root, flavor, 'host'), flavor, target, env);
-              if (flavor === 'fork') assert.equal(host.provenance.ref, process.env.FORK_REF);
-              run(process.execPath, [resolve('extension/scripts/oracle-real-smoke.mjs'), 'run', '--mode', 'packed'], {
-                cwd: resolve('extension'),
-                env: {
-                  ...env,
-                  PI_HOST_CLI: host.cli,
-                  PI_COMPAT_EXPECTED_VERSION: host.version,
-                  PI_PACKAGE_DIR: host.packageDir,
-                  PI_ORACLE_RELEASE_TARBALL: tarball,
-                  PI_ORACLE_RELEASE_SHA256: candidate.sha256,
-                  PI_ORACLE_REAL_TEST_ARTIFACT_ROOT: join(evidenceRoot, flavor),
-                },
-              });
-            }
-          } finally {
-            for (const flavor of ['official', 'fork']) {
-              const flavorDir = join(evidenceRoot, flavor);
-              if (!existsSync(flavorDir)) continue;
-              for (const runEntry of readdirSync(flavorDir)) {
-                const runDir = join(flavorDir, runEntry);
-                for (const heavy of [
-                  join(runDir, 'packed-install', 'pi-project'),
-                  join(runDir, 'packed-install', 'pack'),
-                  join(runDir, 'agent1'),
-                  join(runDir, 'agent2'),
-                  join(runDir, 'sessions1'),
-                  join(runDir, 'sessions2'),
-                  join(runDir, 'jobs1'),
-                  join(runDir, 'jobs2'),
-                ]) {
-                  rmSync(heavy, { recursive: true, force: true });
-                }
-              }
-            }
-            rmSync(root, { recursive: true, force: true });
-          }
-          NODE
-          test -z "$(git -C extension status --porcelain)"
+          node extension/scripts/release-qualification.mjs \
+            --automation-dir automation \
+            --candidate-dir "$RUNNER_TEMP/npm-candidate" \
+            --fork-dir "$RUNNER_TEMP/fork-package" \
+            --extension-dir extension \
+            --evidence-root "$RUNNER_TEMP/release-smoke-evidence" \
+            --official-version "$OFFICIAL_VERSION" \
+            --fork-ref "$FORK_REF"
+          ext_status="$(git -C extension status --porcelain --untracked-files=all)"
+          test -z "$ext_status"
           node automation/scripts/npm-release.mjs verify \
             --repository "$GITHUB_REPOSITORY" --artifact "$RUNNER_TEMP/npm-candidate" \
             --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \

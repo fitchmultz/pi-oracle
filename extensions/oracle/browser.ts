@@ -25,13 +25,13 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const OPEN_COMMAND_TIMEOUT_MS = 70_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
 
-export interface AgentBrowserCommand {
+interface AgentBrowserCommand {
   command: string;
   prefixArgs: string[];
   source: "env" | "bundled-native" | "bundled-js" | "path";
 }
 
-export interface ExecResult {
+interface ExecResult {
   code: number;
   stdout: string;
   stderr: string;
@@ -46,7 +46,7 @@ export interface ExecOptions {
   platform?: NodeJS.Platform;
 }
 
-export interface BrowserLaunchOptions {
+interface BrowserLaunchOptions {
   statePath?: string | undefined;
   profileDir?: string;
   headed?: boolean;
@@ -71,11 +71,23 @@ function reportsGlibc(): boolean {
   // Some runtimes omit diagnostic reports; Node's types omit excludeNetwork.
   const host: { report?: { excludeNetwork?: boolean; getReport?: () => object } } = process;
   const { report } = host;
-  if (report) {
-    report.excludeNetwork = true;
+  if (!report) {
+    return false;
   }
-  const data = report?.getReport?.();
-  return isRecord(data) && isRecord(data.header) && Boolean(data.header.glibcVersionRuntime);
+  const previous = report.excludeNetwork;
+  try {
+    report.excludeNetwork = true;
+    const data = report.getReport?.();
+    return (
+      isRecord(data) && isRecord(data["header"]) && Boolean(data["header"]["glibcVersionRuntime"])
+    );
+  } finally {
+    if (previous === undefined) {
+      delete report.excludeNetwork;
+    } else {
+      report.excludeNetwork = previous;
+    }
+  }
 }
 
 function linuxLibc(arch: "arm64" | "x64"): "gnu" | "musl" {
@@ -107,7 +119,7 @@ function platformNativePackage(): { packageName: string; binaryName: string } | 
 }
 
 export function resolveAgentBrowserCommand(): AgentBrowserCommand {
-  const override = trimmedString(process.env.PI_ORACLE_AGENT_BROWSER_BIN);
+  const override = trimmedString(process.env["PI_ORACLE_AGENT_BROWSER_BIN"]);
   if (override !== undefined) {
     if ((override.includes("/") || override.includes("\\")) && /\.(?:m|c)?js$/iu.test(override)) {
       return { command: process.execPath, prefixArgs: [override], source: "env" };
@@ -115,7 +127,7 @@ export function resolveAgentBrowserCommand(): AgentBrowserCommand {
     return { command: override, prefixArgs: [], source: "env" };
   }
   cachedCommand ??= bundledAgentBrowserCommand();
-  return cachedCommand;
+  return { ...cachedCommand, prefixArgs: [...cachedCommand.prefixArgs] };
 }
 
 function bundledAgentBrowserCommand(): AgentBrowserCommand {
@@ -186,83 +198,113 @@ export async function runAgentBrowser(
   });
   const headerConfig = headers === undefined ? undefined : await createPrivateHeaderConfig(headers);
   if (headerConfig) {
-    env.AGENT_BROWSER_CONFIG = headerConfig.path;
+    env["AGENT_BROWSER_CONFIG"] = headerConfig.path;
   }
 
-  return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
-    remainingMs();
-    let settled = false;
-    let killEscalation: NodeJS.Timeout | undefined;
+  const execute = () =>
+    new Promise<ExecResult>((resolvePromise, rejectPromise) => {
+      remainingMs();
+      let settled = false;
+      let killEscalation: NodeJS.Timeout | undefined;
 
-    const child = execFile(
-      command,
-      [...prefixArgs, ...extraArgs, ...args],
-      {
-        cwd: options.cwd,
-        encoding: "utf8",
-        maxBuffer: 16 * 1024 * 1024,
-        windowsHide: true,
-        env,
-      },
-      (error, stdout, stderr) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-
-        try {
-          remainingMs();
-        } catch (deadlineError) {
-          rejectPromise(deadlineError);
-          return;
-        }
-        if (!error) {
-          resolvePromise({ code: 0, stdout, stderr });
-          return;
-        }
-        if (typeof error.code === "number") {
-          if (options.allowFailure === true) {
-            resolvePromise({ code: error.code, stdout, stderr });
+      const child = execFile(
+        command,
+        [...prefixArgs, ...extraArgs, ...args],
+        {
+          cwd: options.cwd,
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true,
+          env,
+        },
+        (error, stdout, stderr) => {
+          if (settled) {
             return;
           }
-          const detail = (stderr !== "" ? stderr : stdout).trim().slice(0, 500);
+          settled = true;
+          cleanup();
+
+          try {
+            remainingMs();
+          } catch (deadlineError) {
+            rejectPromise(
+              error && deadlineError instanceof Error
+                ? new Error(deadlineError.message, { cause: error })
+                : deadlineError,
+            );
+            return;
+          }
+          if (!error) {
+            resolvePromise({ code: 0, stdout, stderr });
+            return;
+          }
+          if (typeof error.code === "number") {
+            if (options.allowFailure === true) {
+              resolvePromise({ code: error.code, stdout, stderr });
+              return;
+            }
+            const detail = (stderr !== "" ? stderr : stdout).trim().slice(0, 500);
+            rejectPromise(
+              new Error(
+                `agent-browser exited ${error.code} (${args.slice(0, 3).join(" ")})${detail !== "" ? `: ${detail}` : ""}`,
+                { cause: error },
+              ),
+            );
+            return;
+          }
           rejectPromise(
-            new Error(
-              `agent-browser exited ${error.code} (${args.slice(0, 3).join(" ")})${detail !== "" ? `: ${detail}` : ""}`,
-            ),
+            new Error(`Failed to execute agent-browser (${command}): ${error.message}`, {
+              cause: error,
+            }),
           );
+        },
+      );
+
+      // Close stdin immediately so stdin-reading commands receive EOF instead of hanging.
+      child.stdin?.end();
+
+      const terminateChild = () => {
+        if (child.exitCode !== null || child.signalCode !== null) {
           return;
         }
-        rejectPromise(new Error(`Failed to execute agent-browser (${command}): ${error.message}`));
-      },
-    );
+        child.kill("SIGTERM");
+        killEscalation = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+          }
+        }, browserTiming.sigkillEscalationMs);
+        killEscalation.unref();
+      };
 
-    // Close stdin immediately so stdin-reading commands receive EOF instead of hanging.
-    child.stdin?.end();
+      signal.addEventListener("abort", terminateChild, { once: true });
 
-    const terminateChild = () => {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        return;
-      }
-      child.kill("SIGTERM");
-      killEscalation = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
+      const cleanup = () => {
+        if (killEscalation) {
+          clearTimeout(killEscalation);
         }
-      }, browserTiming.sigkillEscalationMs);
-      killEscalation.unref();
-    };
-
-    signal.addEventListener("abort", terminateChild, { once: true });
-
-    const cleanup = () => {
-      if (killEscalation) {
-        clearTimeout(killEscalation);
+        signal.removeEventListener("abort", terminateChild);
+      };
+      if (signal.aborted) {
+        terminateChild();
       }
-      signal.removeEventListener("abort", terminateChild);
-    };
-  }).finally(() => headerConfig?.dispose());
+    });
+  let failed = false;
+  try {
+    return await execute();
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    if (failed) {
+      try {
+        headerConfig?.dispose();
+      } catch (error) {
+        console.error("Could not remove Oracle browser header config:", error);
+      }
+    } else {
+      headerConfig?.dispose();
+    }
+  }
 }
 
 export function parseEvalOutput(rawStdout: string): unknown {
@@ -274,7 +316,10 @@ export function parseEvalOutput(rawStdout: string): unknown {
   if (typeof parsed === "string" && (parsed.startsWith("{") || parsed.startsWith("["))) {
     try {
       return JSON.parse(parsed);
-    } catch {
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) {
+        throw error;
+      }
       return parsed;
     }
   }
@@ -285,22 +330,18 @@ function doctorHasChrome(doctor: ExecResult): boolean {
   let report: unknown;
   try {
     report = JSON.parse(doctor.stdout);
-  } catch {
-    return doctor.code === 0;
-  }
-  // A null report or check is unreadable, like a non-JSON doctor response.
-  if (report === null) {
-    return doctor.code === 0;
-  }
-  if (!isRecord(report) || !Array.isArray(report.checks)) {
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
     return false;
   }
-  const checks: unknown[] = report.checks;
+  if (!isRecord(report) || !Array.isArray(report["checks"])) {
+    return false;
+  }
+  const checks: unknown[] = report["checks"];
   for (const check of checks) {
-    if (check === null) {
-      return doctor.code === 0;
-    }
-    if (isRecord(check) && check.id === "chrome.installed" && check.status === "pass") {
+    if (isRecord(check) && check["id"] === "chrome.installed" && check["status"] === "pass") {
       return true;
     }
   }
@@ -333,6 +374,7 @@ export async function ensureChromeInstalled(
 export class BrowserSession {
   readonly sessionName: string;
   private readonly launchArgs: string[];
+  private openAttempted = false;
 
   constructor(sessionName: string, launch: BrowserLaunchOptions = {}) {
     this.sessionName = sessionName;
@@ -361,6 +403,7 @@ export class BrowserSession {
   }
 
   async open(url: string, opts?: ExecOptions): Promise<string> {
+    this.openAttempted = true;
     const res = await runAgentBrowser([...this.launchArgs, "open", url], {
       ...opts,
       timeoutMs: opts?.timeoutMs ?? OPEN_COMMAND_TIMEOUT_MS,
@@ -416,6 +459,9 @@ export class BrowserSession {
   }
 
   async close(): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "close"], { allowFailure: true });
+    if (this.openAttempted) {
+      await runAgentBrowser([...this.sessionArgs(), "close"]);
+      this.openAttempted = false;
+    }
   }
 }

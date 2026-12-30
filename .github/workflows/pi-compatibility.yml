@@ -66,15 +66,35 @@ jobs:
               ;;
           esac
 
-          tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/workflow-lint.XXXXXXXX")"
-          cleanup() { rm -rf -- "$tmp"; }
+          tmp=""
+          child_pid=""
+          cleanup() {
+            trap - EXIT INT TERM
+            if [[ -n "$child_pid" ]]; then
+              kill "$child_pid" 2>/dev/null || true
+              wait "$child_pid" 2>/dev/null || true
+              child_pid=""
+            fi
+            if [[ -n "$tmp" ]]; then
+              rm -rf -- "$tmp"
+            fi
+          }
+          run_bg() {
+            "$@" &
+            child_pid=$!
+            local rc=0
+            wait "$child_pid" || rc=$?
+            child_pid=""
+            return "$rc"
+          }
           trap cleanup EXIT
-          trap 'trap - EXIT; cleanup; exit 130' INT
-          trap 'trap - EXIT; cleanup; exit 143' TERM
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+          tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/workflow-lint.XXXXXXXX")"
 
-          curl -fsSL --retry 3 -o "$tmp/shellcheck.tar.xz" \
+          run_bg curl -fsSL --retry 3 -o "$tmp/shellcheck.tar.xz" \
             "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.${shellcheck_arch}.tar.xz"
-          curl -fsSL --retry 3 -o "$tmp/actionlint.tar.gz" \
+          run_bg curl -fsSL --retry 3 -o "$tmp/actionlint.tar.gz" \
             "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${actionlint_arch}.tar.gz"
           printf '%s  %s\n' \
             "$shellcheck_sha" "$tmp/shellcheck.tar.xz" \
@@ -84,9 +104,10 @@ jobs:
 
           shellcheck_bin="$tmp/shellcheck-v0.12.0/shellcheck"
           actionlint_bin="$tmp/actionlint"
-          scripts/lint-workflows.sh "$actionlint_bin" "$shellcheck_bin"
+          run_bg scripts/lint-workflows.sh "$actionlint_bin" "$shellcheck_bin"
 
   compatibility:
+    needs: workflow-lint
     uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
     with:
       automation-ref: ${{ inputs.automation-ref }}

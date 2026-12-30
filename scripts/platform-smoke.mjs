@@ -65,6 +65,12 @@ Environment:
   PI_ORACLE_REAL_TEST_PROVIDER   Real smoke provider (default: ${smoke?.defaultProvider ?? "unavailable"})
   PI_ORACLE_REAL_TEST_MODEL      Real smoke model (default: ${smoke?.defaultModel ?? "unavailable"})
   ${smoke?.authEnvByProvider[smoke.defaultProvider]?.[0] ?? "unavailable"}                 Default provider API key for optional model-agent runs
+
+Exit codes:
+  0    All checks or selected platform suites passed
+  1    Invalid arguments, preflight failure, or one or more suites failed
+  130  Interrupted by SIGINT
+  143  Terminated by SIGTERM
 `);
 }
 
@@ -129,7 +135,7 @@ function retainCandidate(inputDir, tarball) {
   const candidate = resolve(inputDir, "candidate");
   copyFileSync(resolve(tarball), candidate);
   const sha256 = createHash("sha256").update(readFileSync(candidate)).digest("hex");
-  const expected = process.env.PI_ORACLE_RELEASE_SHA256;
+  const expected = process.env["PI_ORACLE_RELEASE_SHA256"];
   if (expected !== undefined && expected !== "" && sha256 !== expected) {
     throw new Error("Retained release candidate checksum changed");
   }
@@ -144,34 +150,94 @@ function retainCandidate(inputDir, tarball) {
  * @param {string | null} singleSuite
  */
 async function runTargets(config, targets, suites, singleSuite) {
+  /** @type {string | undefined} */
   let inputDir;
   let runConfig = config;
+  let handlingSignal = false;
+  /** @type {Promise<void> | null} */
+  let abortPromise = null;
+  const getAbortPromise = () => abortPromise;
+
+  const { isAborted, stopOwnedLeases } = await import("./platform-smoke/crabbox-runner.mjs");
+
+  const cleanupTemp = () => {
+    if (inputDir !== undefined) {
+      rmSync(inputDir, { recursive: true, force: true });
+      inputDir = undefined;
+    }
+  };
+
+  /** @param {number} exitCode */
+  const handleSignal = (exitCode) => {
+    if (handlingSignal) {
+      return;
+    }
+    handlingSignal = true;
+    process.exitCode = exitCode;
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    const finish = async () => {
+      try {
+        await stopOwnedLeases();
+      } finally {
+        cleanupTemp();
+      }
+      process.exit(exitCode);
+    };
+    abortPromise = finish();
+    abortPromise.catch(() => {
+      cleanupTemp();
+      process.exit(exitCode);
+    });
+  };
+  const onSigInt = () => handleSignal(130);
+  const onSigTerm = () => handleSignal(143);
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
+
   try {
-    const tarball = process.env.PI_ORACLE_RELEASE_TARBALL;
+    const tarball = process.env["PI_ORACLE_RELEASE_TARBALL"];
     if (tarball !== undefined && tarball !== "") {
       // Crabbox syncs nonignored files, but this repository ignores *.tgz.
       inputDir = mkdtempSync(resolve(repoRoot, ".oracle-release-input-"));
       runConfig = { ...config, releaseCandidate: retainCandidate(inputDir, tarball) };
     }
+    if (isAborted()) {
+      return;
+    }
     const runs = targets.map(async (target) => {
+      if (isAborted()) {
+        return { ok: false };
+      }
       console.log(`\n=== Target: ${target} ===`);
       const { runTargetSuite, runTargetSuites } = await import("./platform-smoke/targets.mjs");
+      if (isAborted()) {
+        return { ok: false };
+      }
       return singleSuite === null
         ? runTargetSuites(runConfig, target, suites)
         : runTargetSuite(runConfig, target, singleSuite);
     });
     // Keep the candidate until every target finishes, then propagate the first rejection in target order.
     await Promise.allSettled(runs);
+    if (isAborted()) {
+      return;
+    }
     const results = await Promise.all(runs);
     if (results.some((result) => !result.ok)) {
-      console.log(
+      console.error(
         "\nOne or more platform smoke suites failed. Check .artifacts/platform-smoke/ for details.",
       );
       process.exitCode = 1;
     }
   } finally {
-    if (inputDir !== undefined) {
-      rmSync(inputDir, { recursive: true, force: true });
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    const pendingAbort = getAbortPromise();
+    if (pendingAbort !== null) {
+      await pendingAbort;
+    } else {
+      cleanupTemp();
     }
   }
 }

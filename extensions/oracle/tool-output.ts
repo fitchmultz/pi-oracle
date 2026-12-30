@@ -83,6 +83,7 @@ export const SUBMIT_OUTPUT = Type.Union([
         "provider_mismatch",
         "missing_chat_url",
         "invalid_conversation_id",
+        "conflicting_follow_up_targets",
         "invalid_model",
         "files_required",
         "queue_full",

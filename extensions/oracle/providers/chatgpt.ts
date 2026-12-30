@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as v from "valibot";
 import { authProbeFields, probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { ChatGptTier } from "../config.ts";
+import type { DownloadedArtifact } from "../job-store.ts";
 import {
   parsePage,
   parseSelector,
@@ -23,16 +23,11 @@ import {
   isSendAccepted,
   isTurnComplete,
   sanitizeArtifactName,
-  sha256File,
+  inspectDownloadedArtifact,
   waitForPageFn,
   waitUntil,
 } from "./common.ts";
-import type {
-  DownloadedArtifact,
-  ProviderDriver,
-  ProviderRunContext,
-  ProviderRunResult,
-} from "./types.ts";
+import type { ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
 
 export const CHATGPT_TIER_STEP: Readonly<Record<ChatGptTier, number>> = Object.freeze({
   instant: 0,
@@ -66,7 +61,7 @@ const parseSlider = v.parser(
     announcement: v.exactOptional(v.string()),
   }),
 );
-export type ChatGptSliderState = ReturnType<typeof parseSlider>;
+type ChatGptSliderState = ReturnType<typeof parseSlider>;
 const parseCandidates = v.parser(
   v.array(v.object({ ...artifactFields, kind: v.picklist(["preview", "direct"]) })),
 );
@@ -95,6 +90,11 @@ export function verifyChatGptSliderBounds(
   if (state.min !== 0 || state.max !== 4) {
     throw new Error(
       `Unsupported ChatGPT power slider range ${state.min}..${state.max} (expected 0..4 for 5-tier picker while selecting "${tier}").`,
+    );
+  }
+  if (!Number.isInteger(state.now) || state.now < state.min || state.now > state.max) {
+    throw new Error(
+      `ChatGPT power slider reported invalid current step ${state.now} (range ${state.min}..${state.max}) while selecting "${tier}".`,
     );
   }
   const targetStep = CHATGPT_TIER_STEP[tier];
@@ -571,34 +571,41 @@ async function downloadArtifacts(
     const safeName = sanitizeArtifactName(candidate.rawName, i, usedNames);
     const destPath = join(artifactsDir, safeName);
 
+    let finalSelector: string;
     try {
-      const finalSelector =
+      finalSelector =
         candidate.kind === "direct"
           ? `[data-oracle-dl-idx="${candidate.index}"]`
           : await previewDownloadSelector(session, candidate.index, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      warnings.push(
+        `Could not locate download button for artifact "${safeName}": ${String(error)}`,
+      );
+      continue;
+    }
 
-      if (finalSelector === "") {
-        warnings.push(`Could not locate download button for artifact "${safeName}".`);
-        continue;
-      }
+    if (finalSelector === "") {
+      warnings.push(`Could not locate download button for artifact "${safeName}".`);
+      continue;
+    }
 
+    try {
       await session.download(finalSelector, destPath, {
         signal,
         timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS,
       });
-      if (!existsSync(destPath)) {
-        warnings.push(`Download command completed without writing "${safeName}".`);
-        continue;
-      }
-      const { bytes, sha256 } = await sha256File(destPath);
-      artifacts.push({ name: safeName, path: destPath, bytes, sha256 });
-      await log(`Downloaded artifact ${safeName} (${bytes} bytes).`);
     } catch (error) {
-      if (signal.aborted) {
-        throw error;
-      }
-      const msg = error instanceof Error ? error.message : String(error);
-      warnings.push(`Failed to download artifact "${safeName}": ${msg}`);
+      signal.throwIfAborted();
+      warnings.push(`Failed to download artifact "${safeName}": ${String(error)}`);
+      continue;
+    }
+    const downloaded = await inspectDownloadedArtifact(destPath, safeName, signal);
+    if ("warning" in downloaded) {
+      warnings.push(downloaded.warning);
+    } else {
+      artifacts.push(downloaded.artifact);
+      await log(`Downloaded artifact ${safeName} (${downloaded.artifact.bytes} bytes).`);
     }
   }
 

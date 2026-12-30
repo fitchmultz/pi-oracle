@@ -17,19 +17,19 @@ import { resolve } from "node:path";
 function isCheckResult(value) {
   return (
     isRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.ok === "boolean" &&
-    (value.error === undefined || typeof value.error === "string")
+    typeof value["id"] === "string" &&
+    typeof value["ok"] === "boolean" &&
+    (value["error"] === undefined || typeof value["error"] === "string")
   );
 }
 
 /** @param {string} dir */
 export function readAssertions(dir) {
   const record = readObject(resolve(dir, "assertions.json"));
-  const checks = record.checks ?? [];
+  const checks = record["checks"] ?? [];
   assert(Array.isArray(checks) && checks.every(isCheckResult));
-  assert(typeof record.ok === "boolean" && typeof record.writtenAt === "string");
-  return { ...record, checks, ok: record.ok, writtenAt: record.writtenAt };
+  assert(typeof record["ok"] === "boolean" && typeof record["writtenAt"] === "string");
+  return { ...record, checks, ok: record["ok"], writtenAt: record["writtenAt"] };
 }
 
 /**

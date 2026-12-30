@@ -1,11 +1,14 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFileSync, unlinkSync } from "node:fs";
+import { link, mkdir, readFile, rm } from "node:fs/promises";
 import { dirname, win32 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { isRecord } from "./config.ts";
+import { hasErrorCode, isRecord } from "./config.ts";
+import { syncDirectory, writeNewSyncedFile } from "./persistence.ts";
+
+export { hasErrorCode };
 
 export interface ProcessLockInfo {
   pid: number;
@@ -18,8 +21,15 @@ const TERM_ESCALATION_MS = 5_000;
 // Conservative, unmeasured bound for a cold PowerShell startup.
 const WINDOWS_IDENTITY_QUERY_LIMITS = { timeout: 3_000, maxBuffer: 4096 };
 
-export function hasErrorCode(error: unknown, code: string): boolean {
-  return isRecord(error) && error.code === code;
+export function windowsPowerShellPath(): string {
+  const systemRoot = process.env["SystemRoot"];
+  return win32.join(
+    systemRoot !== undefined && /^[A-Za-z]:[\\/]/u.test(systemRoot) ? systemRoot : "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
 }
 
 type ProcessIdentity =
@@ -69,16 +79,9 @@ async function readProcessStartToken(
     return linuxStartToken(pid, signal);
   }
   if (process.platform === "win32") {
-    const powershell = win32.join(
-      process.env.SystemRoot ?? "C:\\Windows",
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe",
-    );
     try {
       const { stdout } = await promisify(execFile)(
-        powershell,
+        windowsPowerShellPath(),
         [
           "-NoProfile",
           "-NonInteractive",
@@ -153,35 +156,51 @@ export async function isTrackedProcessAlive(
   return (await trackedProcessState(pid, expectedStartToken)) === "alive";
 }
 
-interface LockOwner {
-  pid?: number;
-  startToken?: string;
-  nonce?: unknown;
-}
+type LockReadResult =
+  | { state: "missing" | "unreadable" }
+  | { state: "ok"; pid: number; startToken: string | undefined; nonce: string };
 
 // Missing files and unreadable/malformed owners are distinct during stale lock reclaim.
-function readLock(path: string): LockOwner | undefined {
+function readLock(path: string): LockReadResult {
+  let text: string;
   try {
-    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (!isRecord(value)) {
-      return {};
-    }
-    const owner: LockOwner = { nonce: value.nonce };
-    if (typeof value.pid === "number") {
-      owner.pid = value.pid;
-    }
-    if (typeof value.startToken === "string") {
-      owner.startToken = value.startToken;
-    }
-    return owner;
+    text = readFileSync(path, "utf8");
   } catch (error) {
-    return hasErrorCode(error, "ENOENT") ? undefined : {};
+    return { state: hasErrorCode(error, "ENOENT") ? "missing" : "unreadable" };
   }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
+    return { state: "unreadable" };
+  }
+  if (!isRecord(value)) {
+    return { state: "unreadable" };
+  }
+  const { pid, startToken, nonce } = value;
+  if (
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    pid > 2_147_483_647 ||
+    typeof nonce !== "string" ||
+    nonce === "" ||
+    (startToken !== undefined && (typeof startToken !== "string" || startToken === ""))
+  ) {
+    return { state: "unreadable" };
+  }
+  return { state: "ok", pid, startToken, nonce };
 }
 
 export async function isLockHeld(path: string): Promise<boolean> {
   const owner = readLock(path);
-  return owner !== undefined && (await trackedProcessState(owner.pid, owner.startToken)) !== "dead";
+  if (owner.state !== "ok") {
+    return owner.state !== "missing";
+  }
+  return (await trackedProcessState(owner.pid, owner.startToken)) !== "dead";
 }
 
 async function tryLink(tempPath: string, target: string): Promise<boolean> {
@@ -196,40 +215,62 @@ async function tryLink(tempPath: string, target: string): Promise<boolean> {
   }
 }
 
+function unlinkOwnedLock(path: string, nonce: string): boolean {
+  const current = readLock(path);
+  if (current.state !== "ok" || current.nonce !== nonce) {
+    return false;
+  }
+  try {
+    // No asynchronous gap after revalidating ownership. Main-lock reclaims are serialized.
+    unlinkSync(path);
+    return true;
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 async function removeDeadReclaimer(reclaimPath: string): Promise<void> {
   const reclaimer = readLock(reclaimPath);
-  if (!reclaimer || (await trackedProcessState(reclaimer.pid, reclaimer.startToken)) !== "dead") {
+  if (
+    reclaimer.state !== "ok" ||
+    (await trackedProcessState(reclaimer.pid, reclaimer.startToken)) !== "dead"
+  ) {
     return;
   }
-  const current = readLock(reclaimPath);
-  if (current && current.nonce === reclaimer.nonce) {
-    await rm(reclaimPath, { force: true }).catch(() => undefined);
-  }
+  unlinkOwnedLock(reclaimPath, reclaimer.nonce);
 }
 
 async function replaceDeadLock(
   lockPath: string,
   tempPath: string,
   reclaimPath: string,
+  nonce: string,
 ): Promise<boolean> {
   try {
     const recheck = readLock(lockPath);
-    if (recheck) {
+    if (recheck.state === "unreadable") {
+      return false;
+    }
+    if (recheck.state === "ok") {
       if ((await trackedProcessState(recheck.pid, recheck.startToken)) !== "dead") {
         return false;
       }
-      await rm(lockPath, { force: true });
+      const reclaimer = readLock(reclaimPath);
+      if (
+        reclaimer.state !== "ok" ||
+        reclaimer.nonce !== nonce ||
+        !unlinkOwnedLock(lockPath, recheck.nonce)
+      ) {
+        return false;
+      }
     }
     // Publish before dropping the mutex. A normal acquirer may have won the unlink/link gap.
-    await link(tempPath, lockPath);
-    return true;
-  } catch (error) {
-    if (hasErrorCode(error, "EEXIST")) {
-      return false;
-    }
-    throw error;
+    return await tryLink(tempPath, lockPath);
   } finally {
-    await rm(reclaimPath, { force: true }).catch(() => undefined);
+    await releaseExclusiveProcessLock(reclaimPath, nonce);
   }
 }
 
@@ -251,13 +292,14 @@ export async function acquireExclusiveProcessLock(
     nonce: randomUUID(),
     acquiredAt: new Date().toISOString(),
   };
-  const tempPath = `${lockPath}.tmp-${process.pid}-${info.nonce.slice(0, 8)}`;
+  const tempPath = `${lockPath}.tmp-${process.pid}-${info.nonce}`;
   const reclaimPath = `${lockPath}.reclaim`;
   try {
-    await writeFile(tempPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
+    await writeNewSyncedFile(tempPath, `${JSON.stringify(info, null, 2)}\n`);
     for (let attempt = 0; attempt < 3; attempt += 1) {
       // link() publishes a complete lock file without an empty-file window.
       if (await tryLink(tempPath, lockPath)) {
+        await syncDirectory(dirname(lockPath));
         return info;
       }
       if (await isLockHeld(lockPath)) {
@@ -266,11 +308,18 @@ export async function acquireExclusiveProcessLock(
 
       // Serialize stale-lock reclaim so two reclaimers never unlink a newly acquired lock.
       if (await tryLink(tempPath, reclaimPath)) {
-        return (await replaceDeadLock(lockPath, tempPath, reclaimPath)) ? info : undefined;
+        if (await replaceDeadLock(lockPath, tempPath, reclaimPath, info.nonce)) {
+          await syncDirectory(dirname(lockPath));
+          return info;
+        }
+        return undefined;
       }
       await removeDeadReclaimer(reclaimPath);
     }
     return undefined;
+  } catch (error) {
+    await releaseExclusiveProcessLock(lockPath, info.nonce);
+    throw error;
   } finally {
     await rm(tempPath, { force: true }).catch(() => undefined);
   }
@@ -278,9 +327,8 @@ export async function acquireExclusiveProcessLock(
 
 export async function releaseExclusiveProcessLock(lockPath: string, nonce: string): Promise<void> {
   try {
-    const existing = readLock(lockPath);
-    if (existing?.nonce === nonce) {
-      await rm(lockPath, { force: true });
+    if (unlinkOwnedLock(lockPath, nonce)) {
+      await syncDirectory(dirname(lockPath));
     }
   } catch {
     // Already removed or unreadable.

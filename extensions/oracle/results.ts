@@ -163,7 +163,12 @@ export function formatWakeupContent(job: OracleJob): string {
   ].join("\n");
 }
 
-export function formatStatusReport(cwd: string, jobs: OracleJob[], config: OracleConfig): string {
+export function formatStatusReport(
+  cwd: string,
+  jobs: OracleJob[],
+  config: OracleConfig,
+  limit = 20,
+): string {
   const lines: string[] = ["Oracle status:"];
   const authSummary = ORACLE_PROVIDERS.map((provider) => {
     const ready = hasProviderAuthState(provider);
@@ -183,11 +188,11 @@ export function formatStatusReport(cwd: string, jobs: OracleJob[], config: Oracl
   }
 
   lines.push(`Jobs (${jobs.length}):`);
-  for (const job of jobs.slice(0, 20)) {
+  for (const job of jobs.slice(0, limit)) {
     lines.push(`- ${formatJobSummaryLine(job)}`);
   }
-  if (jobs.length > 20) {
-    lines.push(`...and ${jobs.length - 20} older jobs.`);
+  if (jobs.length > limit) {
+    lines.push(`...and ${jobs.length - limit} older jobs.`);
   }
   return lines.join("\n");
 }

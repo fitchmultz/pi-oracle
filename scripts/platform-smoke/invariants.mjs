@@ -102,7 +102,7 @@ esac
         env: {
           ...process.env,
           PI_ORACLE_SMOKE_CRABBOX: crabbox,
-          PATH: `${dir}:${String(process.env.PATH)}`,
+          PATH: `${dir}:${String(process.env["PATH"])}`,
         },
       },
     );
@@ -125,6 +125,16 @@ function testPackedInstallCommandRendering() {
   );
   assert.match(
     command,
+    /npm ci --ignore-scripts\n/,
+    "platform-build should run npm ci --ignore-scripts without merging stderr into stdout",
+  );
+  assert.doesNotMatch(
+    command,
+    /command -v agent-browser/,
+    "platform-build must require the bundled agent-browser binary",
+  );
+  assert.match(
+    command,
     /verify:oracle:platform/,
     "platform-build should run the platform-focused verification gate",
   );
@@ -133,11 +143,20 @@ function testPackedInstallCommandRendering() {
     /npm test/,
     "platform-build should not run the full local iteration gate on every target",
   );
-  assert.match(command, /npm pack --silent/, "platform-build should pack the package");
   assert.match(
     command,
-    /npm install --no-save/,
-    "platform-build should install the packed tarball",
+    /npm run build:worker/,
+    "platform-build should build the worker explicitly before packing",
+  );
+  assert.match(
+    command,
+    /npm pack --ignore-scripts --silent/,
+    "platform-build should pack the package with --ignore-scripts",
+  );
+  assert.match(
+    command,
+    /npm install --ignore-scripts --no-save/,
+    "platform-build should install the packed tarball with --ignore-scripts",
   );
   assert.match(
     command,
@@ -155,14 +174,71 @@ function testRealExtensionPackedInstallRendering() {
   const command = buildRealExtensionCommand("ubuntu", config);
   assert.match(
     command,
-    /smoke:real:packed/,
-    "required real-extension suite should run packed real smoke",
+    /^set -euo pipefail$/m,
+    "real-extension suite must enable errexit, nounset, and pipefail",
+  );
+  assert.match(
+    command,
+    /npm ci --ignore-scripts; fi \\\n {2}&& npm run smoke:real:doctor \\\n {2}&& npm run smoke:real:packed/,
+    "real-extension suite must chain npm ci --ignore-scripts, doctor, and packed with &&",
   );
   assert.doesNotMatch(
     command,
     /smoke:real:source|extensions\/oracle\/index\.ts|\bpi\s+-e\b/,
     "required real-extension suite must not use source extension loading",
   );
+}
+
+function testDockerfilePinsAndConfigConsistency() {
+  const dockerfile = readFileSync(
+    join(repoRoot, "scripts", "platform-smoke", "Dockerfile.ubuntu"),
+    "utf8",
+  );
+  const pkg = readObject(join(repoRoot, "package.json"));
+  const expectedPm = pkg["packageManager"];
+  assert(typeof expectedPm === "string", "package.json must declare string packageManager");
+
+  /** @type {Set<string>} */
+  const aliases = new Set();
+  /** @type {string | null} */
+  let lastExternalFrom = null;
+  for (const rawLine of dockerfile.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const fromMatch = line.match(
+      /^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+([A-Za-z0-9._-]+))?$/i,
+    );
+    if (fromMatch !== null) {
+      const image = fromMatch[1] ?? "";
+      const alias = fromMatch[2];
+      if (!aliases.has(image.toLowerCase())) {
+        assert.match(
+          image,
+          /@sha256:[0-9a-f]{64}$/,
+          `Dockerfile external FROM must be digest-pinned: ${image}`,
+        );
+        lastExternalFrom = image;
+      }
+      if (alias !== undefined && alias !== "") {
+        aliases.add(alias.toLowerCase());
+      }
+    }
+  }
+  assert.equal(
+    lastExternalFrom,
+    config.ubuntuContainerBaseImage,
+    "platform-smoke.config.mjs ubuntuContainerBaseImage must match final external FROM in Dockerfile.ubuntu",
+  );
+  assert.match(
+    dockerfile,
+    new RegExp(
+      `^RUN\\s+npm\\s+install\\s+-g\\s+--ignore-scripts\\s+${expectedPm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+      "m",
+    ),
+    `Dockerfile.ubuntu must install ${expectedPm} with --ignore-scripts`,
+  );
+
+  const pinsCheck = runNode(["scripts/check-pins.mjs"]);
+  assert.equal(pinsCheck.status, 0, `scripts/check-pins.mjs failed: ${pinsCheck.stderr}`);
 }
 
 function testManifestFailure() {
@@ -236,7 +312,7 @@ function testTargetBaseArgsEnvOverrides() {
         "default ubuntu target args should use the documented default image",
       );
 
-      process.env.PI_ORACLE_SMOKE_UBUNTU_IMAGE = "invariants-custom-image";
+      process.env["PI_ORACLE_SMOKE_UBUNTU_IMAGE"] = "invariants-custom-image";
       let args = buildTargetBaseArgs("ubuntu", {});
       assert(
         args.includes("invariants-custom-image"),
@@ -246,8 +322,8 @@ function testTargetBaseArgsEnvOverrides() {
       args = buildTargetBaseArgs("macos", {});
       assert.equal(args[args.indexOf("--static-port") + 1], "22", "macOS SSH defaults to port 22");
 
-      process.env.PI_ORACLE_SMOKE_MAC_WORK_ROOT = "/invariants/custom-work";
-      process.env.PI_ORACLE_SMOKE_MAC_PORT = "2201";
+      process.env["PI_ORACLE_SMOKE_MAC_WORK_ROOT"] = "/invariants/custom-work";
+      process.env["PI_ORACLE_SMOKE_MAC_PORT"] = "2201";
       args = buildTargetBaseArgs("macos", {});
       assert(
         args.includes("/invariants/custom-work"),
@@ -319,7 +395,9 @@ function fakeCrabboxScript(argvLogPath) {
  * @returns {value is {ok: boolean, suiteDir: string}}
  */
 function isSuite(value) {
-  return isRecord(value) && typeof value.ok === "boolean" && typeof value.suiteDir === "string";
+  return (
+    isRecord(value) && typeof value["ok"] === "boolean" && typeof value["suiteDir"] === "string"
+  );
 }
 
 /** @param {{dir:string, modelAgent:boolean, provider?:string, model?:string}} options */
@@ -334,19 +412,19 @@ function runFakeLeaseSuites({ dir, modelAgent, provider, model }) {
   chmodSync(fakeCrabbox, 0o700);
   writeFileSync(driverPath, DRIVER_SOURCE);
   const childEnv = { ...process.env };
-  childEnv.PI_ORACLE_SMOKE_CRABBOX = fakeCrabbox;
-  childEnv.PI_ORACLE_SMOKE_UBUNTU_IMAGE = "invariants-override-image";
-  delete childEnv.PI_ORACLE_REAL_TEST_PROVIDER;
-  delete childEnv.PI_ORACLE_REAL_TEST_MODEL;
-  delete childEnv.PI_ORACLE_REAL_TEST_MODEL_AGENT;
+  childEnv["PI_ORACLE_SMOKE_CRABBOX"] = fakeCrabbox;
+  childEnv["PI_ORACLE_SMOKE_UBUNTU_IMAGE"] = "invariants-override-image";
+  delete childEnv["PI_ORACLE_REAL_TEST_PROVIDER"];
+  delete childEnv["PI_ORACLE_REAL_TEST_MODEL"];
+  delete childEnv["PI_ORACLE_REAL_TEST_MODEL_AGENT"];
   if (modelAgent) {
-    childEnv.PI_ORACLE_REAL_TEST_MODEL_AGENT = "1";
+    childEnv["PI_ORACLE_REAL_TEST_MODEL_AGENT"] = "1";
   }
   if (provider !== undefined && provider !== "") {
-    childEnv.PI_ORACLE_REAL_TEST_PROVIDER = provider;
+    childEnv["PI_ORACLE_REAL_TEST_PROVIDER"] = provider;
   }
   if (model !== undefined && model !== "") {
-    childEnv.PI_ORACLE_REAL_TEST_MODEL = model;
+    childEnv["PI_ORACLE_REAL_TEST_MODEL"] = model;
   }
   const result = spawnSync(
     process.execPath,
@@ -377,23 +455,23 @@ function testLeaseStopFailureSurfacesAndRescansEvidence() {
     return;
   }
   const dir = mkdtempSync(join(tmpdir(), "pi-oracle-stop-invariants-"));
-  const savedStopFailure = process.env.FAKE_STOP_FAILURE;
-  const savedStopSecret = process.env.FAKE_STOP_SECRET;
+  const savedStopFailure = process.env["FAKE_STOP_FAILURE"];
+  const savedStopSecret = process.env["FAKE_STOP_SECRET"];
   try {
     checkStopFailure(dir);
-    delete process.env.FAKE_STOP_FAILURE;
+    delete process.env["FAKE_STOP_FAILURE"];
     checkCleanStop(dir);
     checkStopSecret(dir);
   } finally {
     if (savedStopFailure === undefined) {
-      delete process.env.FAKE_STOP_FAILURE;
+      delete process.env["FAKE_STOP_FAILURE"];
     } else {
-      process.env.FAKE_STOP_FAILURE = savedStopFailure;
+      process.env["FAKE_STOP_FAILURE"] = savedStopFailure;
     }
     if (savedStopSecret === undefined) {
-      delete process.env.FAKE_STOP_SECRET;
+      delete process.env["FAKE_STOP_SECRET"];
     } else {
-      process.env.FAKE_STOP_SECRET = savedStopSecret;
+      process.env["FAKE_STOP_SECRET"] = savedStopSecret;
     }
     rmSync(dir, { recursive: true, force: true });
   }
@@ -404,7 +482,7 @@ function checkStopFailure(dir) {
   // Failing stop with a secret in stop stderr: the failure must surface in
   // the overall result, per-suite assertions, and the appended stop evidence
   // must be rescanned for secrets after it exists.
-  process.env.FAKE_STOP_FAILURE = "1";
+  process.env["FAKE_STOP_FAILURE"] = "1";
   const failure = runFakeLeaseSuites({ dir, modelAgent: false });
   assert.equal(failure.ok, false, "a failing lease stop must fail the overall multi-suite result");
   const { suite, leaseCleanup } = failure;
@@ -506,7 +584,7 @@ function checkCleanStop(dir) {
 function checkStopSecret(dir) {
   // Clean stop (exit 0) that still emits a secret: the aggregate result must
   // fail with the persisted evidence, not just rewrite artifacts on disk.
-  process.env.FAKE_STOP_SECRET = "1";
+  process.env["FAKE_STOP_SECRET"] = "1";
   const cleanStopSecret = runFakeLeaseSuites({ dir, modelAgent: false });
   assert.equal(
     cleanStopSecret.ok,
@@ -611,7 +689,7 @@ function testRealSmokeExpensiveAgentPathsAreOptIn() {
       /export PI_ORACLE_REAL_TEST_MODEL_AGENT=''/,
       "default real smoke must render the model-agent toggle off",
     );
-    process.env.PI_ORACLE_REAL_TEST_MODEL_AGENT = "1";
+    process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"] = "1";
     const on = buildRealExtensionCommand("ubuntu", {});
     assert.match(
       on,
@@ -621,18 +699,122 @@ function testRealSmokeExpensiveAgentPathsAreOptIn() {
   });
 }
 
+function testDoctorStrictOkAndAnthropicOAuth() {
+  if (process.platform === "win32") {
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "pi-oracle-doctor-strict-"));
+  try {
+    const crabbox = join(dir, "crabbox");
+    writeFileSync(
+      crabbox,
+      `#!/bin/sh
+case "$1" in
+  --version) echo 0.84.0 ;;
+  providers) echo local-container ;;
+  doctor) echo '{"ok":"false"}' ;;
+  run) echo tools-ok ;;
+  *) exit 9 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    writeFileSync(join(dir, "docker"), "#!/bin/sh\necho stub-docker\n", { mode: 0o700 });
+    const envWithOAuth = { ...process.env };
+    delete envWithOAuth["ANTHROPIC_API_KEY"];
+    envWithOAuth["ANTHROPIC_OAUTH_TOKEN"] = "oauth-placeholder";
+    envWithOAuth["PI_ORACLE_REAL_TEST_MODEL_AGENT"] = "1";
+    envWithOAuth["PI_ORACLE_REAL_TEST_PROVIDER"] = "anthropic";
+    envWithOAuth["PI_ORACLE_SMOKE_CRABBOX"] = crabbox;
+    envWithOAuth["PATH"] = `${dir}:${String(process.env["PATH"])}`;
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import config from "./platform-smoke.config.mjs";
+      import { runDoctor } from "./scripts/platform-smoke/doctor.mjs";
+      await runDoctor({ ...config, requiredTargets: ["ubuntu"], artifactRoot: process.argv[1] });
+    `,
+        join(dir, "artifacts"),
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: envWithOAuth,
+      },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, "string ok:'false' must fail doctor");
+    assert.match(result.stderr, /could not parse local-container Crabbox doctor JSON/);
+    assert.match(
+      result.stdout,
+      /ANTHROPIC_OAUTH_TOKEN = \(present, redacted\)/,
+      "doctor must accept ANTHROPIC_OAUTH_TOKEN without ANTHROPIC_API_KEY",
+    );
+    assert.doesNotMatch(result.stderr, /ANTHROPIC_API_KEY.*missing/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function testCrabboxTimeoutReturnsNonZeroEvenWhenSigtermTrapped() {
+  if (process.platform === "win32") {
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "pi-oracle-timeout-invariants-"));
+  try {
+    const crabbox = join(dir, "crabbox");
+    writeFileSync(
+      crabbox,
+      `#!/bin/sh
+trap 'exit 0' TERM
+sleep 10
+`,
+      { mode: 0o700 },
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import assert from "node:assert/strict";
+      import { execCrabbox } from "./scripts/platform-smoke/crabbox-runner.mjs";
+      const res = await execCrabbox(["run"], { timeout: 150 });
+      assert.equal(res.timedOut, true, "timed out run must report timedOut=true");
+      assert.equal(res.code, 124, "timed out run must exit 124 even if SIGTERM is trapped with 0");
+    `,
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, PI_ORACLE_SMOKE_CRABBOX: crabbox },
+      },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 testHelpTextIncludesTargetsAndExamples();
 testTargetSelection();
 testEmptyTargetSelectionRejected();
 testTargetToolProbeReportsCrabboxFailure();
 testPackedInstallCommandRendering();
 testRealExtensionPackedInstallRendering();
+testDockerfilePinsAndConfigConsistency();
 testManifestFailure();
 testTargetBaseArgsEnvOverrides();
 testLeaseStopFailureSurfacesAndRescansEvidence();
 testSourceSmokeExplicitlyDebugOnly();
 testCanonicalWorkflowConfig();
 testRealSmokeExpensiveAgentPathsAreOptIn();
+testDoctorStrictOkAndAnthropicOAuth();
+testCrabboxTimeoutReturnsNonZeroEvenWhenSigtermTrapped();
 withEnv(
   {
     PI_ORACLE_REAL_TEST_PROVIDER: "openrouter",

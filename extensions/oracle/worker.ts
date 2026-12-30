@@ -1,14 +1,17 @@
 import { on } from "node:events";
-import { existsSync, realpathSync, watch } from "node:fs";
-import { appendFile, readFile, rm, watch as watchDir } from "node:fs/promises";
+import { realpathSync, watch } from "node:fs";
+import { appendFile, mkdir, readFile, rm, watch as watchDir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { inspect } from "node:util";
+import * as v from "valibot";
 import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
 import { BrowserSession } from "./browser.ts";
 import { getOracleJobsDir, getOracleStatePath, getProviderSpec } from "./config.ts";
 import {
   acquireExclusiveProcessLock,
+  getAdmissionLockPath,
   getJobJsonPath,
   getWorkerLockPath,
   isJobCancelRequested,
@@ -23,15 +26,19 @@ import {
   writeTextAtomic,
   type OracleJob,
   type OracleJobPhase,
-  type ProcessLockInfo,
 } from "./jobs.ts";
+import { artifactsSchema } from "./job-store.ts";
 import { chatgptDriver } from "./providers/chatgpt.ts";
 import { grokDriver } from "./providers/grok.ts";
 import type { ProviderDriver, ProviderRunResult } from "./providers/types.ts";
 
-async function appendLog(logPath: string, line: string): Promise<void> {
+async function appendLog(logPath: string, line: string, flush = false): Promise<void> {
   const stamp = new Date().toISOString();
-  await appendFile(logPath, `[${stamp}] ${line}\n`, { mode: 0o600 }).catch(() => undefined);
+  try {
+    await appendFile(logPath, `[${stamp}] ${line}\n`, { mode: 0o600, flush });
+  } catch (error) {
+    console.error(`[${stamp}] ${line}\nCould not write Oracle worker log ${logPath}:`, error);
+  }
 }
 
 function isEarlierJob(a: OracleJob, b: OracleJob): boolean {
@@ -129,7 +136,7 @@ async function claimCapacitySlot(
   start: () => Promise<void>,
 ): Promise<void> {
   const jobsRoot = getOracleJobsDir();
-  const lockPath = join(jobsRoot, "admission.lock");
+  const lockPath = getAdmissionLockPath();
   const tryStart = async () => {
     signal.throwIfAborted();
     if (isJobCancelRequested(jobDir)) {
@@ -174,6 +181,16 @@ function isDriver(value: unknown): value is ProviderDriver {
     typeof value.run === "function"
   );
 }
+
+const parseProviderResult = v.parser(
+  v.object({
+    responseText: v.string(),
+    chatUrl: v.exactOptional(v.string()),
+    conversationId: v.optional(v.string()),
+    artifacts: artifactsSchema,
+    artifactWarnings: v.exactOptional(v.array(v.string())),
+  }),
+);
 
 async function loadProviderDriver(
   provider: OracleJob["provider"],
@@ -255,15 +272,17 @@ function watchCancellation(jobDir: string, watchJobDir = watchDir) {
     }
     startCancelFallback();
   };
-  if (cancelWatcher && !controller.signal.aborted) {
-    monitor(cancelWatcher).catch(startCancelFallback);
-  }
+  const monitoring =
+    cancelWatcher && !controller.signal.aborted
+      ? monitor(cancelWatcher).catch(startCancelFallback)
+      : undefined;
   return {
     signal: controller.signal,
     checkCancelMarker,
-    stopWatching() {
+    async stopWatching() {
       cancelWatchController.abort();
       stopCancelFallback();
+      await monitoring;
     },
     removeSignalHandlers() {
       process.off("SIGTERM", abort);
@@ -274,7 +293,8 @@ function watchCancellation(jobDir: string, watchJobDir = watchDir) {
 
 function openSession(job: OracleJob, skipAuthStateCheck?: boolean): BrowserSession {
   const spec = getProviderSpec(job.provider);
-  if (skipAuthStateCheck !== true && !hasProviderAuthState(job.provider)) {
+  const hasState = hasProviderAuthState(job.provider);
+  if (skipAuthStateCheck !== true && !hasState) {
     throw new Error(
       `No saved ${spec.label} authentication found. Run /oracle-auth ${job.provider} first.`,
     );
@@ -284,7 +304,7 @@ function openSession(job: OracleJob, skipAuthStateCheck?: boolean): BrowserSessi
   const meta = readProviderAuthMeta(job.provider);
   const userAgent = job.browserConfig.userAgent ?? meta?.userAgent;
   return new BrowserSession(`oracle-${job.id.slice(0, 12)}`, {
-    statePath: existsSync(statePath) ? statePath : undefined,
+    statePath: hasState ? statePath : undefined,
     headed: job.browserConfig.runMode === "headed",
     userAgent,
     executablePath: job.browserConfig.executablePath,
@@ -325,7 +345,7 @@ function failureDetails(error: unknown, cancelled: boolean) {
     return { status: "cancelled", message: "Cancelled by user.", line: "Cancelled." } as const;
   }
   const message = errorMessage(error);
-  const detail = error instanceof Error ? (error.stack ?? error.message) : message;
+  const detail = error instanceof Error ? inspect(error) : message;
   return { status: "failed", message, line: `Failed: ${detail}` } as const;
 }
 
@@ -348,22 +368,24 @@ export async function runWorkerJob(
     return readJobFromDir(jobDir) ?? initial;
   }
 
-  const latestBeforeClaim = readJobFromDir(jobDir) ?? initial;
-  if (isTerminalStatus(latestBeforeClaim.status)) {
+  try {
+    const latestBeforeClaim = readJobFromDir(jobDir) ?? initial;
+    if (isTerminalStatus(latestBeforeClaim.status)) {
+      return latestBeforeClaim;
+    }
+    return await runClaimedJob(jobDir, latestBeforeClaim, lock, options);
+  } finally {
     await releaseExclusiveProcessLock(lockPath, lock.nonce);
-    return latestBeforeClaim;
   }
-  return runClaimedJob(jobDir, latestBeforeClaim, lockPath, lock, options);
 }
 
 async function runClaimedJob(
   jobDir: string,
   latestBeforeClaim: OracleJob,
-  lockPath: string,
-  lock: ProcessLockInfo,
+  lock: { nonce: string; startToken: string },
   options: RunWorkerOptions,
 ): Promise<OracleJob> {
-  const launchNonce = process.env.PI_ORACLE_WORKER_NONCE?.trim() ?? "";
+  const launchNonce = process.env["PI_ORACLE_WORKER_NONCE"]?.trim() ?? "";
   const nonce = launchNonce === "" ? lock.nonce : launchNonce;
   let job: OracleJob = {
     ...latestBeforeClaim,
@@ -384,7 +406,7 @@ async function runClaimedJob(
   const warnings: string[] = [];
 
   let session: BrowserSession | undefined;
-  try {
+  const run = async (): Promise<ProviderRunResult> => {
     await persist({
       workerPid: process.pid,
       workerStartToken: lock.startToken,
@@ -408,11 +430,11 @@ async function runClaimedJob(
     const prompt = await readFile(job.promptPath, "utf8");
     const driver =
       options.driver ??
-      (await loadProviderDriver(job.provider, process.env.PI_ORACLE_DRIVER_MODULE));
+      (await loadProviderDriver(job.provider, process.env["PI_ORACLE_DRIVER_MODULE"]));
     signal.throwIfAborted();
     session = openSession(job, options.skipAuthStateCheck);
 
-    const result = await driver.run({
+    const rawResult: unknown = await driver.run({
       job,
       session,
       prompt,
@@ -433,59 +455,90 @@ async function runClaimedJob(
         await log(`Conversation -> ${info.chatUrl}`);
       },
       onArchiveUploaded: async () => {
-        if (typeof job.archivePath !== "string" || job.archivePath === "") {
+        const path = job.archivePath;
+        if (typeof path !== "string" || path === "") {
           return;
         }
+        let deleted = false;
         try {
-          await rm(job.archivePath, { force: true });
-          if (existsSync(job.archivePath)) {
-            throw new Error(`Archive still exists after unlink: ${job.archivePath}`);
-          }
-          await persist({ archiveDeletedAfterUpload: true });
-          await log("Uploaded archive deleted from local disk.");
+          await rm(path, { force: true });
+          deleted = true;
         } catch (error) {
-          const msg = `Failed to delete uploaded archive ${job.archivePath}: ${errorMessage(error)}`;
-          warnings.push(msg);
-          await persist({ archiveDeletedAfterUpload: false });
-          await log(`Warning: ${msg}`);
+          const failure = new Error(`Failed to delete uploaded archive ${path}.`, { cause: error });
+          warnings.push(`${failure.message} ${errorMessage(error)}`);
+          await log(`Warning: ${inspect(failure)}`);
+        }
+        try {
+          await persist({ archiveDeletedAfterUpload: deleted });
+        } catch (error) {
+          throw new Error("Could not persist uploaded archive cleanup status.", { cause: error });
+        }
+        if (deleted) {
+          await log("Uploaded archive deleted from local disk.");
         }
       },
       log,
     });
 
+    const result = parseProviderResult(rawResult);
     checkCancelMarker();
     signal.throwIfAborted();
     await writeTextAtomic(job.responsePath, `${result.responseText.trim()}\n`);
-    await persist(completionPatch(job, result, warnings));
-    await log(
-      `Completed cleanly (${result.responseText.length} chars, ${result.artifacts.length} artifacts).`,
-    );
-    return job;
-  } catch (error) {
-    const { status, message, line } = failureDetails(
-      error,
-      signal.aborted || isJobCancelRequested(jobDir),
-    );
-    const now = new Date().toISOString();
-    await log(line);
-    await removeRetainedArchive(job);
-    await persist({
-      status,
-      phase: status,
-      completedAt: now,
-      error: message,
-    });
+    return result;
+  };
+
+  try {
+    let outcome: { ok: true; result: ProviderRunResult } | { ok: false; error: unknown };
+    try {
+      outcome = { ok: true, result: await run() };
+    } catch (error) {
+      outcome = { ok: false, error };
+    }
+
+    try {
+      await session?.close();
+    } catch (error) {
+      const failure = new Error("Failed to close the Oracle browser session.", { cause: error });
+      await log(inspect(failure));
+      if (outcome.ok) {
+        outcome = { ok: false, error: failure };
+      }
+    } finally {
+      await cancellation.stopWatching();
+    }
+
+    // Terminal publication allows another process to clean this directory immediately.
+    // The browser, cancellation monitor, and all log writes must finish first.
+    const cancelled = signal.aborted || isJobCancelRequested(jobDir);
+    if (outcome.ok && !cancelled) {
+      const { result } = outcome;
+      await appendLog(
+        job.workerLogPath,
+        `Completed cleanly (${result.responseText.length} chars, ${result.artifacts.length} artifacts).`,
+        true,
+      );
+      await persist(completionPatch(job, result, warnings));
+    } else {
+      const { status, message, line } = failureDetails(
+        outcome.ok ? signal.reason : outcome.error,
+        cancelled,
+      );
+      try {
+        await removeRetainedArchive(job);
+      } catch (error) {
+        await log(inspect(error));
+      }
+      await appendLog(job.workerLogPath, line, true);
+      await persist({
+        status,
+        phase: status,
+        completedAt: new Date().toISOString(),
+        error: message,
+      });
+    }
     return job;
   } finally {
-    cancellation.stopWatching();
-    try {
-      if (session) {
-        await session.close().catch(() => undefined);
-      }
-      await releaseExclusiveProcessLock(lockPath, lock.nonce);
-    } finally {
-      cancellation.removeSignalHandlers();
-    }
+    cancellation.removeSignalHandlers();
   }
 }
 
@@ -502,14 +555,32 @@ function isDirectEntry(scriptPath: string | undefined): scriptPath is string {
 
 if (isDirectEntry(process.argv[1])) {
   const targetJobDir = process.argv[2];
-  if (targetJobDir === undefined || targetJobDir === "") {
-    console.error(`Usage: node ${basename(process.argv[1])} <job-dir>`);
+  const launchFlag = process.argv[3];
+  if (
+    targetJobDir === undefined ||
+    targetJobDir === "" ||
+    process.argv.length > 4 ||
+    (launchFlag !== undefined && launchFlag !== "--wait-for-launch")
+  ) {
+    console.error(`Usage: node ${basename(process.argv[1])} <job-dir> [--wait-for-launch]`);
     process.exit(2);
   }
-  if (process.argv[3] === "--wait-for-launch") {
+  if (launchFlag === "--wait-for-launch") {
     const launched = await new Promise<boolean>((resolveLaunch) => {
-      process.once("message", (message) => resolveLaunch(message === "start"));
-      process.once("disconnect", () => resolveLaunch(false));
+      const onMessage = (message: unknown) => {
+        process.off("disconnect", onDisconnect);
+        resolveLaunch(message === "start");
+      };
+      const onDisconnect = () => {
+        process.off("message", onMessage);
+        resolveLaunch(false);
+      };
+      if (!process.connected) {
+        resolveLaunch(false);
+        return;
+      }
+      process.once("message", onMessage);
+      process.once("disconnect", onDisconnect);
     });
     if (!launched) {
       process.exit(1);
@@ -519,9 +590,14 @@ if (isDirectEntry(process.argv[1])) {
     const finalJob = await runWorkerJob(resolve(targetJobDir));
     process.exit(finalJob.status === "complete" ? 0 : 1);
   } catch (error) {
-    await appendFile(
-      join(resolve(targetJobDir), "logs", "worker.log"),
-      `[${new Date().toISOString()}] Fatal worker error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
-    ).finally(() => process.exit(1));
+    const message = `Fatal Oracle worker error: ${inspect(error)}`;
+    try {
+      const logsDir = join(resolve(targetJobDir), "logs");
+      await mkdir(logsDir, { recursive: true, mode: 0o700 });
+      await appendLog(join(logsDir, "worker.log"), message, true);
+    } catch {
+      console.error(message);
+    }
+    process.exitCode = 1;
   }
 }

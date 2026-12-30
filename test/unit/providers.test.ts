@@ -22,13 +22,16 @@ import {
   classifyPageReadiness,
   detectUploadErrorText,
   extractChatGptConversation,
-  isGrokStopLabel,
   isSendAccepted,
   isTurnComplete,
   sanitizeArtifactName,
   waitUntil,
 } from "../../extensions/oracle/providers/common.ts";
-import { GROK_MODE_LABEL, grokDriver } from "../../extensions/oracle/providers/grok.ts";
+import {
+  GROK_MODE_LABEL,
+  grokDriver,
+  isGrokStopLabel,
+} from "../../extensions/oracle/providers/grok.ts";
 
 await test("provider conversation URL helpers parse ChatGPT and strip Grok ?rid= query noise", () => {
   assert.deepEqual(
@@ -378,19 +381,31 @@ await test(
   "provider drivers read completed turns through real Chromium DOM",
   { timeout: 60_000 },
   async (t) => {
+    await using cleanup = new AsyncDisposableStack();
     const root = await mkdtemp(join(tmpdir(), "oracle-dom-"));
+    cleanup.defer(() => rm(root, { recursive: true, force: true }));
     const homeDir = join(root, "home");
     const dataDir = join(root, "data");
     const sockDir = await mkdtemp(join(process.platform === "win32" ? tmpdir() : "/tmp", "ora-d-"));
+    cleanup.defer(() => rm(sockDir, { recursive: true, force: true }));
     await mkdir(homeDir, { recursive: true });
     await mkdir(dataDir, { recursive: true });
 
     const oldEnv = {
-      HOME: process.env.HOME,
-      USERPROFILE: process.env.USERPROFILE,
-      PI_ORACLE_DATA_DIR: process.env.PI_ORACLE_DATA_DIR,
-      AGENT_BROWSER_SOCKET_DIR: process.env.AGENT_BROWSER_SOCKET_DIR,
+      HOME: process.env["HOME"],
+      USERPROFILE: process.env["USERPROFILE"],
+      PI_ORACLE_DATA_DIR: process.env["PI_ORACLE_DATA_DIR"],
+      AGENT_BROWSER_SOCKET_DIR: process.env["AGENT_BROWSER_SOCKET_DIR"],
     };
+    cleanup.defer(() => {
+      for (const [k, v] of Object.entries(oldEnv)) {
+        if (v === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = v;
+        }
+      }
+    });
     Object.assign(process.env, {
       HOME: homeDir,
       USERPROFILE: homeDir,
@@ -411,18 +426,7 @@ await test(
       }
     }
     const session = new FixtureSession(`oracle-fixture-${randomUUID().slice(0, 8)}`);
-    t.after(async () => {
-      await session.close();
-      for (const [k, v] of Object.entries(oldEnv)) {
-        if (v === undefined) {
-          delete process.env[k];
-        } else {
-          process.env[k] = v;
-        }
-      }
-      await rm(sockDir, { recursive: true, force: true });
-      await rm(root, { recursive: true, force: true });
-    });
+    cleanup.defer(() => session.close());
     try {
       await session.open("");
     } catch (error) {
@@ -523,17 +527,17 @@ await test(
 );
 
 await test("ChatGPT and Grok drivers preserve completed response with warnings when artifact capture throws", async (t) => {
-  const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
-  process.env.PI_ORACLE_AGENT_BROWSER_BIN = "/usr/bin/true";
-  resetAgentBrowserCommandCache();
+  const prevBin = process.env["PI_ORACLE_AGENT_BROWSER_BIN"];
   t.after(() => {
     if (prevBin === undefined) {
-      delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+      delete process.env["PI_ORACLE_AGENT_BROWSER_BIN"];
     } else {
-      process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+      process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = prevBin;
     }
     resetAgentBrowserCommandCache();
   });
+  process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = "/usr/bin/true";
+  resetAgentBrowserCommandCache();
 
   const baseJob = (provider: "chatgpt" | "grok", chatUrl: string): OracleJob => ({
     id: "job-artifact-fallback",

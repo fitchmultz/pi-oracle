@@ -2,12 +2,15 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
+import { Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as v from "valibot";
 import { isTransientNavigationError } from "../auth.ts";
 import { runAgentBrowser, type BrowserSession } from "../browser.ts";
-import { getProviderSpec, type OracleProvider } from "../config.ts";
-import type { Conversation, DownloadedArtifact } from "./types.ts";
+import { getProviderSpec, hasErrorCode, type OracleProvider } from "../config.ts";
+import type { DownloadedArtifact } from "../job-store.ts";
+import type { Conversation } from "./types.ts";
 
 export const parsePage = v.parser(
   v.object({
@@ -45,7 +48,7 @@ export const DEFAULT_UI_WAIT_MS = 25_000;
 export const CHATGPT_UPLOAD_TIMEOUT_MS = 600_000;
 export const GROK_UPLOAD_TIMEOUT_MS = 300_000;
 
-export interface WaitUntilOptions {
+interface WaitUntilOptions {
   timeoutMs: number;
   pollMs: number;
   signal?: AbortSignal;
@@ -148,16 +151,7 @@ export const READ_TURN_MARKDOWN_JS = String.raw`(container, selector) => {
     .join("\n\n");
 }`;
 
-/** Single source of truth for Grok's stop-button matcher (used by both grok.ts page eval and unit tests). */
-export const GROK_STOP_LABEL_PATTERN =
-  "^stop$|\\bstop\\s+(?:model\\s+response|generating|response|streaming)\\b";
-const GROK_STOP_LABEL_RE = new RegExp(GROK_STOP_LABEL_PATTERN, "i");
-
-export function isGrokStopLabel(label: string): boolean {
-  return GROK_STOP_LABEL_RE.test(label.trim());
-}
-
-export type PageReadinessState = "ready" | "login_required" | "challenge" | "outage" | "loading";
+type PageReadinessState = "ready" | "login_required" | "challenge" | "outage" | "loading";
 
 const CHALLENGE_RE =
   /verify you are human|just a moment\.\.\.|checking your browser|cloudflare|security check|human verification|complete the captcha/i;
@@ -214,16 +208,47 @@ export function detectUploadErrorText(info: {
   return undefined;
 }
 
-export async function sha256File(filePath: string): Promise<{ bytes: number; sha256: string }> {
-  const info = await stat(filePath);
+async function sha256File(
+  filePath: string,
+  signal: AbortSignal,
+): Promise<{ bytes: number; sha256: string }> {
+  signal.throwIfAborted();
   const hash = createHash("sha256");
-  await new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", resolve);
+  let bytes = 0;
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.length;
+      hash.update(chunk);
+      callback();
+    },
   });
-  return { bytes: info.size, sha256: hash.digest("hex") };
+  await pipeline(createReadStream(filePath), sink, { signal });
+  return { bytes, sha256: hash.digest("hex") };
+}
+
+export async function inspectDownloadedArtifact(
+  path: string,
+  name: string,
+  signal: AbortSignal,
+): Promise<{ artifact: DownloadedArtifact } | { warning: string }> {
+  signal.throwIfAborted();
+  try {
+    if (!(await stat(path)).isFile()) {
+      return { warning: `Download did not create a regular file for "${name}".` };
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (hasErrorCode(error, "ENOENT")) {
+      return { warning: `Download command completed without writing "${name}".` };
+    }
+    return { warning: `Could not inspect downloaded artifact "${name}": ${String(error)}` };
+  }
+  try {
+    return { artifact: { name, path, ...(await sha256File(path, signal)) } };
+  } catch (error) {
+    signal.throwIfAborted();
+    return { warning: `Could not hash downloaded artifact "${name}": ${String(error)}` };
+  }
 }
 
 export function sanitizeArtifactName(
