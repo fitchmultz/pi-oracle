@@ -15,7 +15,12 @@ const THIRD_PARTY_SHA_USES_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s@]+)?
 const DOCKER_USES_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/;
 const IMAGE_DIGEST_RE = /^(?:docker:\/\/)?[^\s@]+@sha256:[0-9a-f]{64}$/;
 const PACKAGE_MANAGER_NPM_RE = /^npm@(\d+\.\d+\.\d+)$/;
-const BLOCK_SCALAR_HEADER_RE = /^([|>])([+-]?)([1-9]?)([+-]?)(?:\s+#.*)?$/;
+const BLOCK_SCALAR_HEADER_RE = /^[|>][+-]?([1-9]?)[+-]?(?:\s+#.*)?$/;
+const NODE_PROPERTY_RE = /^(?:&[^\s,[\]{}]+|!<[^>\s]+>|!(?!<)[^\s,[\]{}]*)/;
+const FLOW_COLLECTION_RE = /^[{[]/;
+const FLOW_VALUE_RE = /^[{["']/;
+const INDIRECT_YAML_MSG =
+  "YAML aliases and merge keys are unsupported and cannot bypass pin verification";
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELL_TOKEN_RE =
   /'([^']*)'|"((?:\\.|[^"\\])*)"|(&&|\|\||[|;()\n])|([ \t]+)|((?:\\.|[^\s"'&|;()])+)/g;
@@ -32,7 +37,7 @@ const NPM_VALUE_FLAGS = new Set(
 /**
  * @typedef {{ file: string, line: number, message: string }} Violation
  * @typedef {{ kind: "scalar", value: string, line: number }} YamlScalar
- * @typedef {{ key: string, keyLine: number, value: YamlNode }} YamlMapEntry
+ * @typedef {{ key: string, value: YamlNode }} YamlMapEntry
  * @typedef {{ kind: "map", entries: YamlMapEntry[], line: number }} YamlMap
  * @typedef {{ kind: "seq", items: YamlNode[], line: number }} YamlSeq
  * @typedef {YamlScalar | YamlMap | YamlSeq} YamlNode
@@ -85,45 +90,39 @@ const isSeqLine = (line, col) =>
 const isCommentAt = (line, idx) => line[idx] === "#" && (idx === 0 || isWs(line[idx - 1]));
 /** @param {string} text */
 const stripComment = (text) => text.replace(/(?:^|[ \t])#.*$/, "").trim();
-
-/** @param {string} line @param {FlowCursor} cur @param {"'" | '"'} quote */
-function readQuotedChar(line, cur, quote) {
-  const ch = line[cur.col] ?? "";
-  if (quote === "'" && ch === "'") {
-    const escaped = line[cur.col + 1] === "'";
-    cur.col += escaped ? 2 : 1;
-    return escaped ? { done: false, text: "'" } : { done: true, text: "" };
+/** @param {number} line @returns {YamlScalar} */
+const emptyScalar = (line) => ({ kind: "scalar", value: "", line });
+/** @param {string} key @param {number} line */
+function checkYamlKey(key, line) {
+  if (key === "<<") {
+    throw new YamlParseError(INDIRECT_YAML_MSG, line);
   }
-  if (quote === '"' && ch === "\\" && cur.col + 1 < line.length) {
-    const next = line[cur.col + 1] ?? "";
-    cur.col += 2;
-    return { done: false, text: DOUBLE_ESCAPES[next] ?? next };
-  }
-  cur.col += 1;
-  return quote === '"' && ch === '"' ? { done: true, text: "" } : { done: false, text: ch };
+  return key;
 }
 /** @param {FlowCursor} cur @returns {YamlScalar} */
 function parseQuotedScalar(cur) {
   const startLine = cur.line + 1;
-  const quote = cur.lines[cur.line]?.[cur.col];
-  if (quote !== "'" && quote !== '"') {
-    throw new YamlParseError("Expected quoted scalar", startLine);
-  }
-  cur.col += 1;
+  const quote = cur.lines[cur.line]?.[cur.col++];
   let value = "";
   while (cur.line < cur.lines.length) {
     const line = cur.lines[cur.line] ?? "";
-    if (cur.col >= line.length) {
+    const ch = line[cur.col++];
+    if (ch === undefined) {
       cur.line += 1;
       cur.col = 0;
       value += " ";
-      continue;
+    } else if (ch === quote) {
+      if (quote !== "'" || line[cur.col] !== "'") {
+        return { kind: "scalar", value, line: startLine };
+      }
+      cur.col += 1;
+      value += ch;
+    } else if (quote === '"' && ch === "\\" && cur.col < line.length) {
+      const next = line[cur.col++] ?? "";
+      value += DOUBLE_ESCAPES[next] ?? next;
+    } else {
+      value += ch;
     }
-    const step = readQuotedChar(line, cur, quote);
-    if (step.done) {
-      return { kind: "scalar", value, line: startLine };
-    }
-    value += step.text;
   }
   throw new YamlParseError("Unterminated quoted YAML scalar", startLine);
 }
@@ -137,6 +136,28 @@ function skipFlowWs(cur) {
     }
     cur.line += 1;
     cur.col = 0;
+  }
+}
+/** @param {FlowCursor} cur @param {boolean} flow */
+function skipNodeProperties(cur, flow) {
+  while (true) {
+    if (flow) {
+      skipFlowWs(cur);
+    }
+    const line = cur.lines[cur.line] ?? "";
+    cur.col = skipWs(line, cur.col);
+    const prop = NODE_PROPERTY_RE.exec(line.slice(cur.col))?.[0];
+    if (prop === undefined) {
+      break;
+    }
+    cur.col += prop.length;
+  }
+  const line = cur.lines[cur.line] ?? "";
+  if (line[cur.col] === "*") {
+    throw new YamlParseError(INDIRECT_YAML_MSG, cur.line + 1);
+  }
+  if (line[cur.col] === "?" && (line[cur.col + 1] === undefined || isWs(line[cur.col + 1]))) {
+    throw new YamlParseError("Explicit YAML mapping keys are unsupported", cur.line + 1);
   }
 }
 /** @param {string} line @param {number} idx @param {boolean} isKey */
@@ -156,33 +177,28 @@ function parseFlowPlain(cur, isKey) {
   while (cur.line < cur.lines.length) {
     const line = cur.lines[cur.line] ?? "";
     const startCol = cur.col;
-    let stopped = false;
-    while (cur.col < line.length && !isCommentAt(line, cur.col)) {
-      if (isFlowStop(line, cur.col, isKey)) {
-        stopped = true;
-        break;
-      }
+    while (
+      cur.col < line.length &&
+      !isCommentAt(line, cur.col) &&
+      !isFlowStop(line, cur.col, isKey)
+    ) {
       cur.col += 1;
     }
     const part = line.slice(startCol, cur.col).trim();
     if (part !== "") {
       parts.push(part);
     }
-    if (stopped) {
+    if (isFlowStop(line, cur.col, isKey)) {
       break;
     }
     cur.line += 1;
-    const nextLine = cur.lines[cur.line] ?? "";
-    cur.col = skipWs(nextLine, 0);
-    if (isFlowStop(nextLine, cur.col, isKey)) {
-      break;
-    }
+    cur.col = 0;
   }
   return { kind: "scalar", value: parts.join(" "), line: startLine };
 }
 /**
  * @template T
- * @param {FlowCursor} cur @param {"}" | "]"} closeCh @param {string} label @param {(ch: string) => T} readItem
+ * @param {FlowCursor} cur @param {"}" | "]"} closeCh @param {string} label @param {() => T} readItem
  * @returns {{ items: T[], line: number }}
  */
 function parseFlowList(cur, closeCh, label, readItem) {
@@ -200,83 +216,64 @@ function parseFlowList(cur, closeCh, label, readItem) {
       cur.col += 1;
       return { items, line };
     }
-    items.push(readItem(ch));
+    items.push(readItem());
     skipFlowWs(cur);
     const sepCh = cur.lines[cur.line]?.[cur.col];
-    if (sepCh === "," || sepCh === closeCh) {
+    if (sepCh === ",") {
       cur.col += 1;
-      if (sepCh === closeCh) {
-        return { items, line };
-      }
-      continue;
+    } else if (sepCh !== closeCh) {
+      throw new YamlParseError(`Expected ',' or '${closeCh}' in ${label}`, cur.line + 1);
     }
-    throw new YamlParseError(`Expected ',' or '${closeCh}' in ${label}`, cur.line + 1);
   }
 }
 /** @param {FlowCursor} cur @returns {YamlMap} */
 function parseFlowMap(cur) {
-  const { items: entries, line } = parseFlowList(cur, "}", "flow mapping", (ch) => {
+  const { items: entries, line } = parseFlowList(cur, "}", "flow mapping", () => {
+    skipNodeProperties(cur, true);
     const keyLine = cur.line + 1;
+    const ch = cur.lines[cur.line]?.[cur.col];
     const keyNode = ch === '"' || ch === "'" ? parseQuotedScalar(cur) : parseFlowPlain(cur, true);
+    const key = checkYamlKey(keyNode.value, keyLine);
     skipFlowWs(cur);
-    /** @type {YamlNode} */
-    let value = { kind: "scalar", value: "", line: keyLine };
     if (cur.lines[cur.line]?.[cur.col] === ":") {
       cur.col += 1;
-      skipFlowWs(cur);
-      const valCh = cur.lines[cur.line]?.[cur.col];
-      if (valCh !== "," && valCh !== "}") {
-        value = parseFlowValue(cur);
-      }
+      return { key, value: parseFlowValue(cur) };
     }
-    return { key: keyNode.value, keyLine, value };
+    return { key, value: emptyScalar(keyLine) };
   });
   return { kind: "map", entries, line };
 }
-/** @param {FlowCursor} cur @returns {YamlSeq} */
-function parseFlowSeq(cur) {
-  const { items, line } = parseFlowList(cur, "]", "flow sequence", () => parseFlowValue(cur));
-  return { kind: "seq", items, line };
-}
 /** @param {FlowCursor} cur @returns {YamlNode} */
 function parseFlowValue(cur) {
-  skipFlowWs(cur);
+  skipNodeProperties(cur, true);
   const ch = cur.lines[cur.line]?.[cur.col];
   if (ch === "{") {
     return parseFlowMap(cur);
   }
   if (ch === "[") {
-    return parseFlowSeq(cur);
+    return { kind: "seq", ...parseFlowList(cur, "]", "flow sequence", () => parseFlowValue(cur)) };
   }
   return ch === '"' || ch === "'" ? parseQuotedScalar(cur) : parseFlowPlain(cur, false);
 }
-/** @param {string} line @param {number} startCol @returns {{ key: string, restCol: number } | null} */
-function splitBlockKeyValue(line, startCol) {
+/** @param {FlowCursor} cur @returns {{ key: string, restCol: number } | null} */
+function splitBlockKeyValue(cur) {
+  const { col: startCol } = cur;
+  const line = cur.lines[cur.line] ?? "";
+  const keyLine = cur.line + 1;
   const first = line[startCol];
   if (first === '"' || first === "'") {
-    const cur = { lines: [line], line: 0, col: startCol };
-    try {
-      const keyScalar = parseQuotedScalar(cur);
-      const colonCol = skipWs(line, cur.col);
-      const after = line[colonCol + 1];
-      return line[colonCol] === ":" && (after === undefined || isWs(after))
-        ? { key: keyScalar.value, restCol: colonCol + 1 }
-        : null;
-    } catch {
-      return null;
-    }
+    const quoted = { ...cur };
+    const key = parseQuotedScalar(quoted).value;
+    const delimiter =
+      quoted.line === cur.line ? /^[ \t]*:(?=$|[ \t])/.exec(line.slice(quoted.col)) : null;
+    return delimiter === null
+      ? null
+      : { key: checkYamlKey(key, keyLine), restCol: quoted.col + delimiter[0].length };
   }
-  for (let i = startCol; i < line.length; i += 1) {
-    if (i > startCol && isCommentAt(line, i)) {
-      return null;
-    }
-    const next = line[i + 1];
-    if (line[i] === ":" && (next === undefined || isWs(next))) {
-      const key = line.slice(startCol, i).trim();
-      return key === "" ? null : { key, restCol: i + 1 };
-    }
-  }
-  return null;
+  const plain = /^(.+?):(?=$|[ \t])/.exec(stripComment(line.slice(startCol)));
+  return plain === null
+    ? null
+    : { key: checkYamlKey((plain[1] ?? "").trim(), keyLine), restCol: startCol + plain[0].length };
 }
 /** @param {BlockState} state */
 function skipIgnorableLines(state) {
@@ -295,34 +292,20 @@ function skipIgnorableLines(state) {
   }
   return false;
 }
-/** @param {string[]} lines @param {"|" | ">"} style @param {string} chomp */
-function joinBlockScalar(lines, style, chomp) {
-  let end = lines.length;
-  if (chomp !== "+") {
-    while (end > 0 && lines[end - 1] === "") {
-      end -= 1;
-    }
+/** @param {BlockState} state @param {number} col @param {number} parentIndent @returns {YamlScalar | null} */
+function tryParseBlockScalar(state, col, parentIndent) {
+  const line = state.line + 1;
+  const match = BLOCK_SCALAR_HEADER_RE.exec((state.lines[state.line] ?? "").slice(col).trim());
+  if (match === null) {
+    return null;
   }
-  const kept = lines.slice(0, end);
-  let body = style === "|" ? kept.join("\n") : "";
-  if (style === ">") {
-    for (let i = 0; i < kept.length; i += 1) {
-      const cur = kept[i] ?? "";
-      body = i === 0 ? cur : `${body}${cur === "" || kept[i - 1] === "" ? "\n" : " "}${cur}`;
-    }
-  }
-  return chomp === "-" || kept.length === 0 ? body : `${body}\n`;
-}
-/** @param {BlockState} state @param {number} parentIndent @param {number | null} initialIndent */
-function collectBlockScalarLines(state, parentIndent, initialIndent) {
-  let blockIndent = initialIndent;
+  const digit = Number(match[1]);
+  let blockIndent = digit > 0 ? parentIndent + digit : null;
   /** @type {string[]} */
   const collected = [];
-  while (state.line < state.lines.length) {
+  for (state.line += 1; state.line < state.lines.length; state.line += 1) {
     const raw = state.lines[state.line] ?? "";
     if (raw.trim() === "") {
-      collected.push("");
-      state.line += 1;
       continue;
     }
     const ind = leadingSpaces(raw);
@@ -331,152 +314,115 @@ function collectBlockScalarLines(state, parentIndent, initialIndent) {
       break;
     }
     collected.push(raw.slice(blockIndent));
-    state.line += 1;
   }
-  return collected;
+  // Pins are trimmed and cannot contain whitespace, so folding and chomping cannot change the verdict.
+  return { kind: "scalar", value: collected.join("\n"), line };
 }
-/** @param {BlockState} state @param {number} lineIdx @param {number} col @param {number} parentIndent @returns {YamlScalar | null} */
-function tryParseBlockScalar(state, lineIdx, col, parentIndent) {
-  const match = BLOCK_SCALAR_HEADER_RE.exec((state.lines[lineIdx] ?? "").slice(col).trim());
-  if (match === null) {
-    return null;
-  }
-  const style = match[1] === ">" ? ">" : "|";
-  const chomp = (match[2] ?? "") !== "" ? (match[2] ?? "") : (match[4] ?? "");
-  const digit = match[3] ?? "";
-  const explicitIndent = digit !== "" ? parentIndent + Number.parseInt(digit, 10) : null;
-  state.line = lineIdx + 1;
-  const collected = collectBlockScalarLines(state, parentIndent, explicitIndent);
-  return { kind: "scalar", value: joinBlockScalar(collected, style, chomp), line: lineIdx + 1 };
-}
-/** @param {BlockState} state @param {number} lineIdx @param {number} parentIndent @returns {YamlNode} */
-function parseNestedAfterColon(state, lineIdx, parentIndent) {
-  state.line = lineIdx + 1;
+/** @param {BlockState} state @param {number} parentIndent @param {boolean} allowIndentlessSequence @returns {YamlNode} */
+function parseNestedValue(state, parentIndent, allowIndentlessSequence) {
+  const line = ++state.line;
   if (!skipIgnorableLines(state)) {
-    return { kind: "scalar", value: "", line: lineIdx + 1 };
+    return emptyScalar(line);
   }
-  const nextLine = state.lines[state.line] ?? "";
-  const nextIndent = leadingSpaces(nextLine);
-  if (nextIndent > parentIndent) {
-    return parseBlockNode(state, nextIndent);
-  }
-  return nextIndent === parentIndent && isSeqLine(nextLine, nextIndent)
-    ? parseBlockSeq(state, nextIndent)
-    : { kind: "scalar", value: "", line: lineIdx + 1 };
+  const next = state.lines[state.line] ?? "";
+  const indent = leadingSpaces(next);
+  return indent > parentIndent ||
+    (allowIndentlessSequence && indent === parentIndent && isSeqLine(next, indent))
+    ? parseInlineValue(state, indent, indent, true)
+    : emptyScalar(line);
 }
-/** @param {BlockState} state @param {number} lineIdx @param {number} valCol @param {number} parentIndent @returns {YamlScalar} */
-function parsePlainBlockScalar(state, lineIdx, valCol, parentIndent) {
-  let value = stripComment((state.lines[lineIdx] ?? "").slice(valCol));
-  state.line = lineIdx + 1;
-  while (state.line < state.lines.length) {
+/** @param {BlockState} state @param {number} col @param {number} indent @returns {YamlScalar} */
+function parsePlainBlockScalar(state, col, indent) {
+  let value = stripComment((state.lines[state.line] ?? "").slice(col));
+  const line = ++state.line;
+  for (; state.line < state.lines.length; state.line += 1) {
     const next = state.lines[state.line] ?? "";
-    const trimmed = next.trim();
-    if (trimmed === "" || trimmed.startsWith("#") || leadingSpaces(next) <= parentIndent) {
+    const part = stripComment(next);
+    if (part === "" || leadingSpaces(next) <= indent) {
       break;
     }
-    value = `${value} ${stripComment(trimmed)}`;
-    state.line += 1;
+    value += ` ${part}`;
   }
-  return { kind: "scalar", value, line: lineIdx + 1 };
+  return { kind: "scalar", value, line };
 }
-/** @param {BlockState} state @param {number} lineIdx @param {number} col @param {number} parentIndent @returns {YamlNode} */
-function parseInlineValue(state, lineIdx, col, parentIndent) {
-  const line = state.lines[lineIdx] ?? "";
-  const valCol = skipWs(line, col);
-  const ch = line[valCol];
-  if (ch === undefined || ch === "#") {
-    return parseNestedAfterColon(state, lineIdx, parentIndent);
+/** @param {BlockState} state @param {FlowCursor} cur @param {number} col @returns {YamlNode | null} */
+function parseBlockCollection(state, cur, col) {
+  const line = cur.lines[cur.line] ?? "";
+  if (isSeqLine(line, cur.col)) {
+    return parseBlockSeq(state, col, cur.col);
   }
-  if (ch === "{" || ch === "[" || ch === '"' || ch === "'") {
-    const cur = { lines: state.lines, line: lineIdx, col: valCol };
+  return FLOW_COLLECTION_RE.test(line.slice(cur.col)) ? null : tryParseBlockMap(state, cur, col);
+}
+/** @param {BlockState} state @param {number} col @param {number} indent @param {boolean} [allowBlock] @returns {YamlNode} */
+function parseInlineValue(state, col, indent, allowBlock = false) {
+  const cur = { ...state, col };
+  skipNodeProperties(cur, false);
+  const rest = (cur.lines[cur.line] ?? "").slice(cur.col);
+  const ch = rest[0];
+  if (ch === undefined || ch === "#") {
+    return parseNestedValue(state, allowBlock && col === indent ? indent - 1 : indent, !allowBlock);
+  }
+  if (allowBlock) {
+    const node = parseBlockCollection(state, cur, col);
+    if (node !== null) {
+      return node;
+    }
+  }
+  if (FLOW_VALUE_RE.test(rest)) {
     const node = parseFlowValue(cur);
+    if (stripComment((cur.lines[cur.line] ?? "").slice(cur.col)) !== "") {
+      throw new YamlParseError("Unexpected content after YAML value", cur.line + 1);
+    }
     state.line = cur.line + 1;
     return node;
   }
-  const block =
-    ch === "|" || ch === ">" ? tryParseBlockScalar(state, lineIdx, valCol, parentIndent) : null;
-  return block ?? parsePlainBlockScalar(state, lineIdx, valCol, parentIndent);
+  return (
+    tryParseBlockScalar(state, cur.col, indent) ?? parsePlainBlockScalar(state, cur.col, indent)
+  );
 }
-/** @param {BlockState} state @param {number} indent @param {YamlMapEntry} [firstEntry] @returns {YamlMap} */
-function parseBlockMap(state, indent, firstEntry) {
-  const startLine = firstEntry !== undefined ? firstEntry.keyLine : state.line + 1;
+/** @param {BlockState} state @param {FlowCursor} first @param {number} indent @returns {YamlMap | null} */
+function tryParseBlockMap(state, first, indent) {
+  const startLine = state.line + 1;
   /** @type {YamlMapEntry[]} */
-  const entries = firstEntry !== undefined ? [firstEntry] : [];
-  while (skipIgnorableLines(state)) {
-    const lineIdx = state.line;
-    const line = state.lines[lineIdx] ?? "";
-    if (leadingSpaces(line) !== indent || isSeqLine(line, indent)) {
-      break;
-    }
-    const kv = splitBlockKeyValue(line, indent);
+  const entries = [];
+  let cur = first;
+  while (true) {
+    const kv = splitBlockKeyValue(cur);
     if (kv === null) {
       break;
     }
-    const value = parseInlineValue(state, lineIdx, kv.restCol, indent);
-    entries.push({ key: kv.key, keyLine: lineIdx + 1, value });
+    entries.push({ key: kv.key, value: parseInlineValue(state, kv.restCol, indent) });
+    if (!skipIgnorableLines(state)) {
+      break;
+    }
+    const line = state.lines[state.line] ?? "";
+    if (leadingSpaces(line) !== indent || isSeqLine(line, indent)) {
+      break;
+    }
+    cur = { ...state, col: indent };
+    skipNodeProperties(cur, false);
   }
-  return { kind: "map", entries, line: startLine };
+  return entries.length === 0 ? null : { kind: "map", entries, line: startLine };
 }
-/** @param {BlockState} state @param {number} lineIdx @param {number} dashIndent @returns {YamlNode} */
-function parseSeqItem(state, lineIdx, dashIndent) {
-  const line = state.lines[lineIdx] ?? "";
-  const col = skipWs(line, dashIndent + 1);
-  const ch = line[col];
-  if (ch === undefined || ch === "#") {
-    state.line = lineIdx + 1;
-    const nextInd = skipIgnorableLines(state) ? leadingSpaces(state.lines[state.line] ?? "") : -1;
-    return nextInd > dashIndent
-      ? parseBlockNode(state, nextInd)
-      : { kind: "scalar", value: "", line: lineIdx + 1 };
-  }
-  if (ch === "{" || ch === "[") {
-    const cur = { lines: state.lines, line: lineIdx, col };
-    const node = parseFlowValue(cur);
-    state.line = cur.line + 1;
-    return node;
-  }
-  if (isSeqLine(line, col)) {
-    return { kind: "seq", items: [parseSeqItem(state, lineIdx, col)], line: lineIdx + 1 };
-  }
-  const kv = splitBlockKeyValue(line, col);
-  if (kv !== null) {
-    const value = parseInlineValue(state, lineIdx, kv.restCol, col);
-    return parseBlockMap(state, col, { key: kv.key, keyLine: lineIdx + 1, value });
-  }
-  return parseInlineValue(state, lineIdx, col, dashIndent);
+/** @param {BlockState} state @param {number} dashCol @param {number} indent */
+function parseSeqItem(state, dashCol, indent) {
+  return parseInlineValue(state, skipWs(state.lines[state.line] ?? "", dashCol + 1), indent, true);
 }
-/** @param {BlockState} state @param {number} indent @returns {YamlSeq} */
-function parseBlockSeq(state, indent) {
+/** @param {BlockState} state @param {number} indent @param {number} [firstDash] @returns {YamlSeq} */
+function parseBlockSeq(state, indent, firstDash = indent) {
   const startLine = state.line + 1;
   /** @type {YamlNode[]} */
-  const items = [];
+  const items = [parseSeqItem(state, firstDash, indent)];
   while (skipIgnorableLines(state)) {
     const lineIdx = state.line;
     const line = state.lines[lineIdx] ?? "";
     if (leadingSpaces(line) !== indent || !isSeqLine(line, indent)) {
       break;
     }
-    items.push(parseSeqItem(state, lineIdx, indent));
+    items.push(parseSeqItem(state, indent, indent));
   }
   return { kind: "seq", items, line: startLine };
 }
-/** @param {BlockState} state @param {number} indent @returns {YamlNode} */
-function parseBlockNode(state, indent) {
-  const line = state.lines[state.line] ?? "";
-  if (line[indent] === "{" || line[indent] === "[") {
-    const cur = { lines: state.lines, line: state.line, col: indent };
-    const node = parseFlowValue(cur);
-    state.line = cur.line + 1;
-    return node;
-  }
-  if (isSeqLine(line, indent)) {
-    return parseBlockSeq(state, indent);
-  }
-  return splitBlockKeyValue(line, indent) !== null
-    ? parseBlockMap(state, indent)
-    : parseInlineValue(state, state.line, indent, indent);
-}
-
 /** @param {string} uses @param {boolean} allowMain @returns {string | null} */
 function validateUsesValue(uses, allowMain) {
   if (uses === "") {
@@ -500,7 +446,7 @@ function validateUsesValue(uses, allowMain) {
 /** @param {string} file @param {YamlMapEntry} entry @param {boolean} allowMain @param {Violation[]} out */
 function checkUsesEntry(file, entry, allowMain, out) {
   if (entry.value.kind !== "scalar") {
-    fail(out, file, entry.keyLine, "uses value must be a string scalar");
+    fail(out, file, entry.value.line, "uses value must be a string scalar");
     return;
   }
   const error = validateUsesValue(entry.value.value.trim(), allowMain);
@@ -509,62 +455,66 @@ function checkUsesEntry(file, entry, allowMain, out) {
   }
 }
 
-/** @param {string} file @param {string} label @param {YamlNode} node @param {number} line @param {Violation[]} out */
-function checkContainerNode(file, label, node, line, out) {
-  if (node.kind === "scalar") {
-    const val = node.value.trim();
-    if (!IMAGE_DIGEST_RE.test(val)) {
-      fail(out, file, node.line, `${label} "${val}" ${SHA256_MSG}`);
-    }
+/** @param {string} file @param {string} label @param {YamlNode} node @param {Violation[]} out */
+function checkContainerNode(file, label, node, out) {
+  if (node.kind === "seq") {
+    fail(out, file, node.line, `${label} must be a pinned image string or mapping`);
     return;
   }
-  if (node.kind !== "map") {
-    fail(out, file, line, `${label} must be a pinned image string or mapping`);
-    return;
-  }
-  const images = node.entries.filter((e) => e.key === "image");
+  const images =
+    node.kind === "map"
+      ? node.entries.filter((e) => e.key === "image").map((e) => e.value)
+      : [node];
   if (images.length === 0) {
-    fail(out, file, line, `${label} mapping must declare a pinned image`);
+    fail(out, file, node.line, `${label} mapping must declare a pinned image`);
     return;
   }
-  for (const img of images) {
-    if (img.value.kind !== "scalar") {
-      fail(out, file, img.keyLine, `${label}.image must be a string scalar`);
-    } else if (!IMAGE_DIGEST_RE.test(img.value.value.trim())) {
-      fail(out, file, img.value.line, `container image "${img.value.value.trim()}" ${SHA256_MSG}`);
+  const refLabel = node.kind === "map" ? "container image" : label;
+  for (const image of images) {
+    if (image.kind !== "scalar") {
+      fail(out, file, image.line, `${label}.image must be a string scalar`);
+    } else if (!IMAGE_DIGEST_RE.test(image.value.trim())) {
+      fail(out, file, image.line, `${refLabel} "${image.value.trim()}" ${SHA256_MSG}`);
     }
   }
+}
+
+/** @param {string} file @param {YamlNode} node @param {string} label @param {Violation[]} out */
+function mappingEntries(file, node, label, out) {
+  if (node.kind === "map") {
+    return node.entries;
+  }
+  fail(out, file, node.line, `${label} must be a YAML mapping`);
+  return [];
 }
 
 /** @param {string} file @param {YamlNode} stepsNode @param {Violation[]} out */
 function checkJobSteps(file, stepsNode, out) {
   if (stepsNode.kind !== "seq") {
+    fail(out, file, stepsNode.line, "steps must be a YAML sequence");
     return;
   }
   for (const step of stepsNode.items) {
-    if (step.kind !== "map") {
-      continue;
-    }
-    for (const u of step.entries) {
-      if (u.key === "uses") {
-        checkUsesEntry(file, u, false, out);
-      }
+    for (const u of mappingEntries(file, step, "step", out).filter(
+      (entry) => entry.key === "uses",
+    )) {
+      checkUsesEntry(file, u, false, out);
     }
   }
 }
 
-/** @param {string} file @param {YamlMap} jobMap @param {Violation[]} out */
-function checkWorkflowJob(file, jobMap, out) {
-  for (const entry of jobMap.entries) {
+/** @param {string} file @param {YamlMapEntry} job @param {Violation[]} out */
+function checkWorkflowJob(file, job, out) {
+  for (const entry of mappingEntries(file, job.value, `job "${job.key}"`, out)) {
     if (entry.key === "uses") {
       checkUsesEntry(file, entry, true, out);
     } else if (entry.key === "steps") {
       checkJobSteps(file, entry.value, out);
     } else if (entry.key === "container") {
-      checkContainerNode(file, "container", entry.value, entry.keyLine, out);
-    } else if (entry.key === "services" && entry.value.kind === "map") {
-      for (const svc of entry.value.entries) {
-        checkContainerNode(file, `service "${svc.key}"`, svc.value, svc.keyLine, out);
+      checkContainerNode(file, "container", entry.value, out);
+    } else if (entry.key === "services") {
+      for (const svc of mappingEntries(file, entry.value, "services", out)) {
+        checkContainerNode(file, `service "${svc.key}"`, svc.value, out);
       }
     }
   }
@@ -577,9 +527,12 @@ function checkWorkflowFile(root, filePath, out) {
   /** @type {YamlNode | null} */
   let doc;
   try {
-    doc = skipIgnorableLines(state)
-      ? parseBlockNode(state, leadingSpaces(state.lines[state.line] ?? ""))
-      : null;
+    const hasContent = skipIgnorableLines(state);
+    const indent = leadingSpaces(state.lines[state.line] ?? "");
+    doc = hasContent ? parseInlineValue(state, indent, indent, true) : null;
+    if (skipIgnorableLines(state)) {
+      throw new YamlParseError("Unexpected content after workflow document", state.line + 1);
+    }
   } catch (error) {
     const line = error instanceof YamlParseError ? error.line : 1;
     fail(
@@ -591,16 +544,16 @@ function checkWorkflowFile(root, filePath, out) {
     return;
   }
   if (doc === null || doc.kind !== "map") {
-    fail(out, file, 1, "workflow root must be a YAML mapping");
+    fail(out, file, doc?.line ?? 1, "workflow root must be a YAML mapping");
     return;
   }
-  for (const jobsEntry of doc.entries.filter((e) => e.key === "jobs")) {
-    if (jobsEntry.value.kind === "map") {
-      for (const jobEntry of jobsEntry.value.entries) {
-        if (jobEntry.value.kind === "map") {
-          checkWorkflowJob(file, jobEntry.value, out);
-        }
-      }
+  const jobs = doc.entries.filter((entry) => entry.key === "jobs");
+  if (jobs.length === 0) {
+    fail(out, file, doc.line, "workflow must declare jobs");
+  }
+  for (const entry of jobs) {
+    for (const job of mappingEntries(file, entry.value, "jobs", out)) {
+      checkWorkflowJob(file, job, out);
     }
   }
 }

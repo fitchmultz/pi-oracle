@@ -97,6 +97,62 @@ await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile 
       expectedError: /40-character lowercase hex commit SHA/,
     },
     {
+      name: "checks unpinned actions under anchored jobs",
+      overrides: {
+        workflow: "jobs: &jobs\n  build:\n    steps:\n      - uses: actions/checkout@v7\n",
+      },
+      expectedError: /\.github\/workflows\/ci\.yml:4: .*"actions\/checkout@v7".*commit SHA/,
+    },
+    {
+      name: "checks unpinned actions under anchored steps and uses",
+      overrides: {
+        workflow:
+          "jobs:\n  build:\n    steps: &steps # note\n      - uses: &u actions/checkout@v7\n",
+      },
+      expectedError: /\.github\/workflows\/ci\.yml:4: .*"actions\/checkout@v7".*commit SHA/,
+    },
+    {
+      name: "checks unpinned tagged images in anchored flow containers",
+      overrides: {
+        workflow:
+          "jobs:\n  build:\n    container: &c { image: !<tag:yaml.org,2002:str> node:26 }\n",
+      },
+      expectedError: /\.github\/workflows\/ci\.yml:3: container image "node:26" must be pinned/,
+    },
+    {
+      name: "passes pinned jobs with block and inline node properties",
+      overrides: {
+        workflow: DEFAULT_WORKFLOW.replace("jobs:", "jobs: !!map &jobs")
+          .replace("steps:", "steps: &steps !!seq")
+          .replace("- uses:", "- &step\n        uses: &u !!str")
+          .replace("  build:", '  build:\n    env: { TEXT: "*note" }'),
+      },
+    },
+    {
+      name: "rejects jobs alias",
+      overrides: { workflow: "saved: &jobs { build: {} }\njobs: *jobs\n" },
+      expectedError: /\.github\/workflows\/ci\.yml:2: .*aliases.*cannot bypass pin verification/,
+    },
+    {
+      name: "rejects aliases in nested flow mappings",
+      overrides: { workflow: "jobs: { build: { env: { REUSE: *env } } }\n" },
+      expectedError: /\.github\/workflows\/ci\.yml:1: .*aliases.*cannot bypass pin verification/,
+    },
+    {
+      name: "rejects block merge keys in jobs",
+      overrides: {
+        workflow: "jobs:\n  build:\n    <<: { steps: [{ uses: actions/checkout@v7 }] }\n",
+      },
+      expectedError: /\.github\/workflows\/ci\.yml:3: .*merge keys.*cannot bypass pin verification/,
+    },
+    {
+      name: "rejects flow merge keys in steps",
+      overrides: {
+        workflow: "jobs: { build: { steps: [{ <<: { uses: actions/checkout@v7 } }] } }\n",
+      },
+      expectedError: /\.github\/workflows\/ci\.yml:1: .*merge keys.*cannot bypass pin verification/,
+    },
+    {
       name: "rejects unpinned action in flow-style steps",
       overrides: {
         workflow: "name: ci\njobs:\n  build:\n    steps: [{ uses: actions/checkout@v7 }]\n",
@@ -216,6 +272,48 @@ await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile 
     assert.equal(repoResult.status, 0, repoResult.stderr);
     assert.equal(repoResult.stderr, "");
   });
+});
+
+await test("scripts/check-pins.mjs rejects unsupported workflow shapes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-pins-shapes-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cases = [
+    ["[name, ci]", /:1: workflow root must be a YAML mapping/],
+    ["name: ci", /:1: workflow must declare jobs/],
+    ["name: ci\njobs: scalar", /:2: jobs must be a YAML mapping/],
+    ["jobs:\n  build: scalar", /:2: job "build" must be a YAML mapping/],
+    ["jobs: { build: { uses: {} } }", /:1: uses value must be a string scalar/],
+    ["jobs:\n  build:\n    steps: {}", /:3: steps must be a YAML sequence/],
+    ["jobs:\n  build:\n    steps:\n      - scalar", /:4: step must be a YAML mapping/],
+    ["jobs: { build: { steps: [{ uses: [] }] } }", /:1: uses value must be a string scalar/],
+    [
+      "jobs: { build: { container: [] } }",
+      /:1: container must be a pinned image string or mapping/,
+    ],
+    ["jobs: { build: { container: {} } }", /:1: container mapping must declare a pinned image/],
+    [
+      "jobs: { build: { container: { image: [] } } }",
+      /:1: container\.image must be a string scalar/,
+    ],
+    ["jobs: { build: { services: [] } }", /:1: services must be a YAML mapping/],
+    [
+      "jobs: { build: { services: { db: [] } } }",
+      /:1: service "db" must be a pinned image string or mapping/,
+    ],
+    [
+      "jobs: { build: { services: { db: { image: [] } } } }",
+      /:1: service "db"\.image must be a string scalar/,
+    ],
+  ] as const;
+
+  for (const [workflow, expectedError] of cases) {
+    await t.test(workflow, async () => {
+      await writePinFixture(root, { workflow: `${workflow}\n` });
+      const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, expectedError);
+    });
+  }
 });
 
 interface QualificationFixturePaths {
