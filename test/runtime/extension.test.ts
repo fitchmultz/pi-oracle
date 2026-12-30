@@ -656,21 +656,39 @@ await test("extension registers tools, commands, completions, prompt guidance, c
             clearTimeout(abortTimer);
           }
 
-          const releaseStarted = performance.now();
-          const [afterRelease] = await Promise.all([
-            submit.execute("c8e-lock-release", {
-              prompt: "Proceeds once admission lock releases",
-              followUpJobId: jobId,
-            }),
-            sleep(60).then(() => releaseExclusiveProcessLock(lockPath, heldLock.nonce)),
-          ]);
+          const pendingSubmit = submit.execute("c8e-lock-release", {
+            prompt: "Proceeds once admission lock releases",
+            followUpJobId: jobId,
+          });
+          const pendingState = await Promise.race([pendingSubmit, sleep(60, "still-waiting")]);
+          assert.equal(
+            pendingState,
+            "still-waiting",
+            "expected submission to remain pending while admission.lock is held",
+          );
+          await releaseExclusiveProcessLock(lockPath, heldLock.nonce);
+          const afterRelease = await pendingSubmit;
           assert.notEqual(afterRelease.isError, true);
-          assert.ok(performance.now() - releaseStarted >= 40, "expected wait until lock release");
           const resumedId = submittedJobId(afterRelease);
           await cancelJob(resumedId);
           await cleanJobDir(resumedId);
         } finally {
           await releaseExclusiveProcessLock(lockPath, heldLock.nonce);
+        }
+
+        await writeFile(lockPath, "{not-valid-json");
+        try {
+          const unreadable = await submit.execute("c8f-lock-unreadable", {
+            prompt: "Should fail explicitly on unreadable admission lock",
+            followUpJobId: jobId,
+          });
+          assert.equal(unreadable.isError, true);
+          const payload = output(unreadable);
+          assert.equal(payload["code"], "dispatch_failed");
+          assert.match(String(payload["message"]), /unreadable or malformed/i);
+          assert.equal(existsSync(lockPath), true, "unreadable lock must not be deleted");
+        } finally {
+          await rm(lockPath, { force: true });
         }
       },
     );

@@ -32,6 +32,7 @@ export * from "./job-store.ts";
 export {
   acquireExclusiveProcessLock,
   getProcessIdentity,
+  isLockUnreadable,
   isTrackedProcessAlive,
   releaseExclusiveProcessLock,
   type ProcessLockInfo,

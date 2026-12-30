@@ -195,6 +195,10 @@ function readLock(path: string): LockReadResult {
   return { state: "ok", pid, startToken, nonce };
 }
 
+export function isLockUnreadable(path: string): boolean {
+  return readLock(path).state === "unreadable";
+}
+
 export async function isLockHeld(path: string): Promise<boolean> {
   const owner = readLock(path);
   if (owner.state !== "ok") {

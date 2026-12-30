@@ -35,6 +35,7 @@ import {
   getAdmissionLockPath,
   getJobDir,
   isJobWorkerAlive,
+  isLockUnreadable,
   isTerminalStatus,
   listJobs,
   releaseExclusiveProcessLock,
@@ -486,11 +487,18 @@ function archiveFailure(error: unknown, signal: AbortSignal | undefined) {
 async function acquireAdmissionLock(lockPath: string, signal: AbortSignal | undefined) {
   // Dead lock holders are reclaimed deterministically inside acquireExclusiveProcessLock;
   // live contention waits cleanly until the lock clears or the caller aborts.
+  const reclaimPath = `${lockPath}.reclaim`;
   while (true) {
     signal?.throwIfAborted();
     const lock = await acquireExclusiveProcessLock(lockPath);
     if (lock) {
       return lock;
+    }
+    if (isLockUnreadable(lockPath)) {
+      throw new Error(`Oracle submission lock ${lockPath} is unreadable or malformed.`);
+    }
+    if (isLockUnreadable(reclaimPath)) {
+      throw new Error(`Oracle submission lock ${reclaimPath} is unreadable or malformed.`);
     }
     await sleep(ADMISSION_LOCK_RETRY_MS, undefined, { signal });
   }
