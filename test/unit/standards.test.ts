@@ -167,6 +167,21 @@ await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile 
       expectedError: /40-character lowercase hex commit SHA/,
     },
     {
+      name: "decodes Unicode-escaped quoted uses key and rejects unpinned action",
+      overrides: {
+        workflow:
+          'name: ci\njobs:\n  build:\n    steps:\n      - "\\u0075ses": actions/checkout@v7\n',
+      },
+      expectedError: /40-character lowercase hex commit SHA/,
+    },
+    {
+      name: "rejects unsupported YAML escape sequences in quoted scalars",
+      overrides: {
+        workflow: 'name: ci\njobs:\n  build:\n    steps:\n      - "\\qses": actions/checkout@v7\n',
+      },
+      expectedError: /Unsupported YAML escape sequence/,
+    },
+    {
       name: "rejects non-waived @main external action",
       overrides: {
         workflow:

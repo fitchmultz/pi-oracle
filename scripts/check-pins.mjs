@@ -27,7 +27,23 @@ const SHELL_TOKEN_RE =
 const SHA256_MSG = "must be pinned with @sha256:<64 lowercase hex chars>";
 const SHELL_BINS = new Set(["sh", "bash", "/bin/sh", "/bin/bash"]);
 /** @type {Record<string, string>} */
-const DOUBLE_ESCAPES = { n: "\n", r: "\r", t: "\t", "\\": "\\", '"': '"', "/": "/" };
+const DOUBLE_ESCAPES = Object.assign(
+  { 0: "\0", a: "\u0007", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r" },
+  {
+    e: "\u001b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    N: "\u0085",
+    _: "\u00a0",
+    L: "\u2028",
+    P: "\u2029",
+  },
+);
+/** @type {Record<string, number>} */
+const HEX_ESCAPE_LEN = { x: 2, u: 4, U: 8 };
+const HEX_RE = /^[0-9a-fA-F]+$/;
 const NPM_VALUE_FLAGS = new Set(
   "--prefix -C --cache --registry --userconfig --globalconfig --location --loglevel --tag --workspace -w".split(
     " ",
@@ -99,6 +115,36 @@ function checkYamlKey(key, line) {
   }
   return key;
 }
+/** @param {FlowCursor} cur @param {string} line @param {number} lineNum @returns {string} */
+function decodeDoubleEscape(cur, line, lineNum) {
+  if (cur.col >= line.length) {
+    if (cur.line + 1 >= cur.lines.length) {
+      throw new YamlParseError("Unterminated YAML escape sequence", lineNum);
+    }
+    cur.line += 1;
+    cur.col = skipWs(cur.lines[cur.line] ?? "", 0);
+    return "";
+  }
+  const next = line[cur.col++] ?? "";
+  const simple = DOUBLE_ESCAPES[next];
+  if (simple !== undefined) {
+    return simple;
+  }
+  const hexLen = HEX_ESCAPE_LEN[next];
+  if (hexLen !== undefined) {
+    const hex = line.slice(cur.col, cur.col + hexLen);
+    if (hex.length !== hexLen || !HEX_RE.test(hex)) {
+      throw new YamlParseError(`Invalid YAML \\${next} escape sequence`, lineNum);
+    }
+    const codePoint = Number.parseInt(hex, 16);
+    if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+      throw new YamlParseError(`Invalid YAML Unicode code point \\${next}${hex}`, lineNum);
+    }
+    cur.col += hexLen;
+    return String.fromCodePoint(codePoint);
+  }
+  throw new YamlParseError(`Unsupported YAML escape sequence "\\${next}"`, lineNum);
+}
 /** @param {FlowCursor} cur @returns {YamlScalar} */
 function parseQuotedScalar(cur) {
   const startLine = cur.line + 1;
@@ -117,9 +163,8 @@ function parseQuotedScalar(cur) {
       }
       cur.col += 1;
       value += ch;
-    } else if (quote === '"' && ch === "\\" && cur.col < line.length) {
-      const next = line[cur.col++] ?? "";
-      value += DOUBLE_ESCAPES[next] ?? next;
+    } else if (quote === '"' && ch === "\\") {
+      value += decodeDoubleEscape(cur, line, cur.line + 1);
     } else {
       value += ch;
     }
