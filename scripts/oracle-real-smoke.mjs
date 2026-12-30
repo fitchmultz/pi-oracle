@@ -16,19 +16,70 @@ import {
   mkdtempSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import config from "../platform-smoke.config.mjs";
 
 const DEFAULT_PROVIDER = config.realSmoke.defaultProvider;
 const DEFAULT_MODEL = config.realSmoke.defaultModel;
 const DEFAULT_TIMEOUT_MS = 180_000;
+const COMMAND_PROBE_TIMEOUT_MS = 15_000;
 const EXPECTED_PI_VERSION =
-  process.env.PI_COMPAT_EXPECTED_VERSION ??
+  process.env["PI_COMPAT_EXPECTED_VERSION"] ??
   (await import("../package.json", { with: { type: "json" } })).default.devDependencies[
     "@earendil-works/pi-coding-agent"
   ];
 const PACKAGE_NAME = "pi-oracle";
+const USE_PROCESS_GROUP = process.platform !== "win32";
+const REAP_SIGKILL_MS = 3_000;
+
+/** @typedef {{ child: import("node:child_process").ChildProcess, exited: Promise<void> }} TrackedChild */
+/** @type {Set<TrackedChild>} */
+const activeChildren = new Set();
+let interrupted = false;
+
+function isInterrupted() {
+  return interrupted;
+}
+
+/** @param {string} filePath @param {unknown} value */
+function writeJson(filePath, value) {
+  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** @param {import("node:child_process").ChildProcess} child @param {NodeJS.Signals} signal */
+function safeKill(child, signal) {
+  if (USE_PROCESS_GROUP && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall through to direct child signal if the process group already exited.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Child may have already exited.
+  }
+}
+
+/** @param {import("node:child_process").ChildProcess} child @returns {TrackedChild} */
+function trackChild(child) {
+  /** @type {Promise<void>} */
+  const exited = new Promise((resolveExit) => {
+    const onDone = () => {
+      activeChildren.delete(tracked);
+      resolveExit(undefined);
+    };
+    child.once("close", onDone);
+    child.once("error", onDone);
+  });
+  /** @type {TrackedChild} */
+  const tracked = { child, exited };
+  activeChildren.add(tracked);
+  return tracked;
+}
 
 /**
  * @typedef {{ provider: string, model: string }} Model
@@ -58,6 +109,12 @@ Environment:
   PI_ORACLE_REAL_TEST_KEEP_TMP   keep temporary fixture directory when set to 1/true/yes
   PI_ORACLE_REAL_TEST_MODEL_AGENT run oracle_submit through a credentialed model-agent turn instead of the safe loader command (off by default)
   PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK run a credentialed symlink rejection check (direct script only; off by default)
+
+Exit codes:
+  0    Success
+  1    Invalid arguments, failed preflight check, or failed smoke assertion
+  130  Interrupted by SIGINT
+  143  Terminated by SIGTERM
 `);
 }
 
@@ -70,9 +127,7 @@ function parseArgs(argv) {
     if (arg === "--mode" && next !== undefined && next !== "") {
       args.mode = next;
       i += 1;
-      continue;
-    }
-    if (arg === "--help" || arg === "-h") {
+    } else if (arg === "--help" || arg === "-h") {
       args.command = "help";
     } else {
       throw new Error(`unknown argument: ${String(arg)}`);
@@ -95,10 +150,7 @@ function truthy(value) {
   return ["1", "true", "yes", "on"].includes((value ?? "").toLowerCase());
 }
 
-/**
- * @param {string | number | undefined} value
- * @param {string} label
- */
+/** @param {string | number | undefined} value @param {string} label */
 function positiveTimeoutMs(value, label) {
   const timeoutMs = Number(value ?? DEFAULT_TIMEOUT_MS);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -107,10 +159,7 @@ function positiveTimeoutMs(value, label) {
   return timeoutMs;
 }
 
-/**
- * @param {string} command
- * @param {string[]} args
- */
+/** @param {string} command @param {string[]} args */
 function invocation(command, args) {
   const selectedCli = command === piCommand() ? env("PI_HOST_CLI") : undefined;
   return selectedCli === undefined
@@ -118,33 +167,46 @@ function invocation(command, args) {
     : { command: process.execPath, args: [selectedCli, ...args] };
 }
 
-/**
- * @param {string} command
- * @returns {Promise<boolean>}
- */
+/** @param {string} command @returns {Promise<boolean>} */
 function commandExists(command) {
+  if (interrupted) {
+    return Promise.resolve(false);
+  }
   return new Promise((resolvePromise) => {
     const cli = invocation(command, ["--version"]);
-    const child = spawn(cli.command, cli.args, {
-      stdio: "ignore",
-    });
-    child.on("error", () => resolvePromise(false));
-    child.on("exit", (code) => resolvePromise(code === 0 || code === 1));
+    let settled = false;
+    const child = spawn(cli.command, cli.args, { stdio: "ignore", detached: USE_PROCESS_GROUP });
+    trackChild(child);
+    /** @param {boolean} result */
+    const finish = (result) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(result);
+    };
+    const timer = setTimeout(() => {
+      safeKill(child, "SIGKILL");
+      finish(false);
+    }, COMMAND_PROBE_TIMEOUT_MS);
+    child.on("error", () => finish(false));
+    child.on("exit", (code) => finish(code === 0));
   });
 }
 
 /** @param {string} provider */
-function apiKeyNameForProvider(provider) {
+function authEnvNamesForProvider(provider) {
   /** @type {Record<string, readonly string[]>} */
   const keys = config.realSmoke.authEnvByProvider;
   // The remaining keys are checked locally but not forwarded to Crabbox.
-  /** @type {Record<string, string>} */
+  /** @type {Record<string, readonly string[]>} */
   const localKeys = {
-    opencode: "OPENCODE_API_KEY",
-    cloudflare: "CLOUDFLARE_API_KEY",
-    xiaomi: "XIAOMI_API_KEY",
+    opencode: ["OPENCODE_API_KEY"],
+    cloudflare: ["CLOUDFLARE_API_KEY"],
+    xiaomi: ["XIAOMI_API_KEY"],
   };
-  return keys[provider]?.[0] ?? localKeys[provider];
+  return keys[provider] ?? localKeys[provider] ?? [];
 }
 
 function smokeProvider() {
@@ -178,25 +240,22 @@ async function doctor() {
   const model = env("PI_ORACLE_REAL_TEST_MODEL") ?? DEFAULT_MODEL;
   const failures = await checkCommands();
   const warnings = [];
-  const keyName = apiKeyNameForProvider(provider);
+  const authEnvNames = authEnvNamesForProvider(provider);
   if (truthy(env("PI_ORACLE_REAL_TEST_MODEL_AGENT"))) {
-    if (keyName === undefined) {
+    if (authEnvNames.length === 0) {
       warnings.push(
         `No known API-key env mapping for provider ${provider}; pi may still work if that provider is configured another way.`,
       );
-    } else if (env(keyName) === undefined) {
-      failures.push(`${keyName} is not set for provider ${provider}`);
+    } else if (!authEnvNames.some((name) => env(name) !== undefined)) {
+      failures.push(`${authEnvNames.join(" or ")} is not set for provider ${provider}`);
     }
   }
-
-  console.log("Oracle real smoke doctor");
-  console.log(`  provider: ${provider}`);
-  console.log(`  model: ${model}`);
+  const artifactRoot = resolve(env("PI_ORACLE_REAL_TEST_ARTIFACT_ROOT") ?? ".artifacts/real-smoke");
   console.log(
-    `  artifact root: ${resolve(env("PI_ORACLE_REAL_TEST_ARTIFACT_ROOT") ?? ".artifacts/real-smoke")}`,
+    `Oracle real smoke doctor\n  provider: ${provider}\n  model: ${model}\n  artifact root: ${artifactRoot}`,
   );
   for (const warning of warnings) {
-    console.log(`  ⚠ ${warning}`);
+    console.error(`  ⚠ ${warning}`);
   }
   if (failures.length > 0) {
     for (const failure of failures) {
@@ -208,28 +267,50 @@ async function doctor() {
   console.log("  ✓ ready");
 }
 
-/**
- * @param {string} command
- * @param {string[]} args
- * @param {CommandOptions} options
- * @returns {Promise<CommandResult>}
- */
+/** @param {string} command @param {string[]} args @param {CommandOptions} options @returns {Promise<CommandResult>} */
 function runCommand(command, args, options) {
   const timeoutMs = positiveTimeoutMs(options.timeoutMs, "command timeout");
+  if (interrupted) {
+    return Promise.resolve({
+      code: null,
+      signal: "SIGTERM",
+      timedOut: false,
+      stoppedAfterCondition: false,
+      stdout: "",
+      stderr: "",
+    });
+  }
   return new Promise((resolvePromise) => {
     const cli = invocation(command, args);
     const child = spawn(cli.command, cli.args, {
       cwd: options.cwd,
       env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: USE_PROCESS_GROUP,
     });
+    trackChild(child);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let stoppedAfterCondition = false;
+    let stopping = false;
+    /** @type {NodeJS.Timeout | undefined} */
+    let killTimer;
     const stopChild = () => {
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
+      if (stopping) {
+        return;
+      }
+      stopping = true;
+      clearInterval(conditionTimer);
+      safeKill(child, "SIGTERM");
+      killTimer = setTimeout(() => safeKill(child, "SIGKILL"), 2_000);
+      killTimer.unref();
+    };
+    const clearTimers = () => {
+      clearTimeout(timer);
+      clearInterval(conditionTimer);
+      clearTimeout(killTimer);
+      killTimer = undefined;
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -244,24 +325,21 @@ function runCommand(command, args, options) {
               stopChild();
             }
           } catch {
-            // Keep the command running; the caller validates artifacts after exit.
+            // Keep running; caller validates artifacts after exit.
           }
         }, 500)
       : undefined;
     conditionTimer?.unref();
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (/** @type {string} */ chunk) => {
-      stdout += chunk;
+    child.stdout.on("data", (/** @type {string} */ c) => {
+      stdout += c;
     });
-    child.stderr.on("data", (/** @type {string} */ chunk) => {
-      stderr += chunk;
+    child.stderr.on("data", (/** @type {string} */ c) => {
+      stderr += c;
     });
     child.on("error", (error) => {
-      clearTimeout(timer);
-      if (conditionTimer) {
-        clearInterval(conditionTimer);
-      }
+      clearTimers();
       resolvePromise({
         code: 1,
         signal: undefined,
@@ -272,36 +350,25 @@ function runCommand(command, args, options) {
       });
     });
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      if (conditionTimer) {
-        clearInterval(conditionTimer);
-      }
+      clearTimers();
       resolvePromise({ code, signal, timedOut, stoppedAfterCondition, stdout, stderr });
     });
   });
 }
 
-/**
- * @param {string} dir
- * @param {string} name
- * @param {CommandResult} result
- */
+/** @param {string} dir @param {string} name @param {CommandResult} result */
 function writeRunResult(dir, name, result) {
   writeFileSync(join(dir, `${name}.stdout.txt`), result.stdout);
   writeFileSync(join(dir, `${name}.stderr.txt`), result.stderr);
-  writeFileSync(
-    join(dir, `${name}.exit.json`),
-    `${JSON.stringify({ code: result.code, signal: result.signal, timedOut: result.timedOut, stoppedAfterCondition: result.stoppedAfterCondition }, null, 2)}\n`,
-  );
+  writeJson(join(dir, `${name}.exit.json`), {
+    code: result.code,
+    signal: result.signal,
+    timedOut: result.timedOut,
+    stoppedAfterCondition: result.stoppedAfterCondition,
+  });
 }
 
-/**
- * @param {string} dir
- * @param {string} name
- * @param {string} command
- * @param {string[]} args
- * @param {CommandOptions} options
- */
+/** @param {string} dir @param {string} name @param {string} command @param {string[]} args @param {CommandOptions} options */
 async function mustRun(dir, name, command, args, options) {
   const result = await runCommand(command, args, options);
   writeRunResult(dir, name, result);
@@ -321,41 +388,31 @@ function latestJobDir(jobsDir) {
   if (!existsSync(jobsDir)) {
     return;
   }
-  let names;
   try {
-    names = readdirSync(jobsDir);
+    return readdirSync(jobsDir)
+      .filter((name) => name.startsWith("oracle-"))
+      .map((name) => join(jobsDir, name))
+      .sort()
+      .at(-1);
   } catch {
     return;
   }
-  const candidates = names
-    .filter((name) => name.startsWith("oracle-"))
-    .map((name) => join(jobsDir, name));
-  candidates.sort();
-  return candidates.at(-1);
 }
 
-/**
- * @param {unknown} value
- * @param {string} fallback
- */
+/** @param {unknown} value @param {string} fallback */
 function diagnosticField(value, fallback) {
-  // Preserve the original interpolation of malformed job fields in smoke artifacts.
   const text = String(value);
   return value === undefined || value === null ? fallback : text;
 }
 
 /** @param {string | undefined} jobDir */
 function readSmokeJob(jobDir) {
-  if (jobDir === undefined) {
-    return;
-  }
-  const jobJsonPath = join(jobDir, "job.json");
-  if (!existsSync(jobJsonPath)) {
+  if (jobDir === undefined || !existsSync(join(jobDir, "job.json"))) {
     return;
   }
   try {
     /** @type {unknown} */
-    const job = JSON.parse(readFileSync(jobJsonPath, "utf8"));
+    const job = JSON.parse(readFileSync(join(jobDir, "job.json"), "utf8"));
     if (typeof job !== "object" || job === null) {
       return;
     }
@@ -374,14 +431,10 @@ async function tarList(archivePath) {
   const { unpackTar } = await import("modern-tar");
   const raw = readFileSync(archivePath);
   const tarBytes = archivePath.endsWith(".tar.gz") ? gunzipSync(raw) : zstdDecompressSync(raw);
-  const entries = await unpackTar(tarBytes);
-  return entries.map((entry) => entry.header.name).filter(Boolean);
+  return (await unpackTar(tarBytes)).map((entry) => entry.header.name).filter(Boolean);
 }
 
-/**
- * @param {string[]} entries
- * @param {string} path
- */
+/** @param {string[]} entries @param {string} path */
 function entryExists(entries, path) {
   return entries.some((entry) => entry === path || entry.startsWith(`${path}/`));
 }
@@ -390,10 +443,7 @@ function piCommand() {
   return env("PI_HOST_CLI") ?? "pi";
 }
 
-/**
- * @param {Model & { runDir: string }} options
- * @returns {Promise<Project>}
- */
+/** @param {Model & { runDir: string }} options @returns {Promise<Project>} */
 async function preparePackedProject({ runDir, provider, model }) {
   const installDir = join(runDir, "packed-install");
   const packDir = join(installDir, "pack");
@@ -401,6 +451,7 @@ async function preparePackedProject({ runDir, provider, model }) {
   mkdirSync(packDir, { recursive: true });
   mkdirSync(piProject, { recursive: true });
   const npm = "npm";
+  const hostRun = { cwd: process.cwd(), env: process.env, timeoutMs: 120_000 };
 
   let tarballPath;
   const retainedTarball = env("PI_ORACLE_RELEASE_TARBALL");
@@ -414,16 +465,13 @@ async function preparePackedProject({ runDir, provider, model }) {
     }
     console.log(`ORACLE_RELEASE_CANDIDATE_SHA256=${hash}`);
   } else {
+    await mustRun(installDir, "build-worker", npm, ["run", "build:worker"], hostRun);
     const pack = await mustRun(
       installDir,
       "npm-pack",
       npm,
-      ["pack", "--silent", "--pack-destination", packDir],
-      {
-        cwd: process.cwd(),
-        env: process.env,
-        timeoutMs: 120_000,
-      },
+      ["pack", "--ignore-scripts", "--silent", "--pack-destination", packDir],
+      hostRun,
     );
     const tarballName = pack.stdout
       .split(/\r?\n/)
@@ -436,30 +484,29 @@ async function preparePackedProject({ runDir, provider, model }) {
   }
   writeFileSync(join(installDir, "packed-tarball.txt"), `${tarballPath}\n`);
 
-  await mustRun(installDir, "npm-init", npm, ["init", "-y"], {
-    cwd: piProject,
-    env: process.env,
-    timeoutMs: 60_000,
-  });
-  await mustRun(installDir, "packed-node-install", npm, ["install", "--no-save", tarballPath], {
-    cwd: piProject,
-    env: process.env,
-    timeoutMs: 120_000,
-  });
+  const projectEnv = { cwd: piProject, env: process.env, timeoutMs: 120_000 };
+  await mustRun(installDir, "npm-init", npm, ["init", "-y"], { ...projectEnv, timeoutMs: 60_000 });
+  await mustRun(
+    installDir,
+    "packed-node-install",
+    npm,
+    ["install", "--ignore-scripts", "--no-save", tarballPath],
+    projectEnv,
+  );
+  /** @type {NodeJS.ProcessEnv} */
+  const offlineEnv = { ...process.env, PI_OFFLINE: "1" };
+  delete offlineEnv["PI_ORACLE_DATA_DIR"];
+  delete offlineEnv["PI_ORACLE_JOBS_DIR"];
+  const piRun = { cwd: piProject, env: offlineEnv, timeoutMs: 120_000 };
   await mustRun(
     installDir,
     "pi-install",
     piCommand(),
     ["install", "-l", `./node_modules/${PACKAGE_NAME}`, "--approve"],
-    {
-      cwd: piProject,
-      env: { ...process.env, PI_OFFLINE: "1" },
-      timeoutMs: 120_000,
-    },
+    piRun,
   );
   const piList = await mustRun(installDir, "pi-list", piCommand(), ["list", "--approve"], {
-    cwd: piProject,
-    env: { ...process.env, PI_OFFLINE: "1" },
+    ...piRun,
     timeoutMs: 60_000,
   });
   if (
@@ -470,16 +517,18 @@ async function preparePackedProject({ runDir, provider, model }) {
   }
 
   writeFileSync(join(piProject, "README.md"), `# ${PACKAGE_NAME} packed real smoke fixture\n`);
-  mkdirSync(join(piProject, ".artifacts", "ignored"), { recursive: true });
-  writeFileSync(join(piProject, ".artifacts", "ignored", "artifact.txt"), "ignore me\n");
-  mkdirSync(join(piProject, ".crabbox", "ignored"), { recursive: true });
-  writeFileSync(join(piProject, ".crabbox", "ignored", "capture.txt"), "ignore me\n");
-  mkdirSync(join(piProject, ".pi"), { recursive: true });
-  writeFileSync(join(piProject, ".pi", "workspace-notes.txt"), "ignore me\n");
-  mkdirSync(join(piProject, ".oracle-context"), { recursive: true });
-  writeFileSync(join(piProject, ".oracle-context", "context.md"), "ignore me\n");
-  writeFileSync(join(piProject, ".scratchpad.md"), "ignore me\n");
-
+  for (const parts of [
+    [".artifacts", "ignored", "artifact.txt"],
+    [".crabbox", "ignored", "capture.txt"],
+    [".pi", "workspace-notes.txt"],
+    [".oracle-context", "context.md"],
+    [".scratchpad.md"],
+  ]) {
+    if (parts.length > 1) {
+      mkdirSync(join(piProject, ...parts.slice(0, -1)), { recursive: true });
+    }
+    writeFileSync(join(piProject, ...parts), "ignore me\n");
+  }
   return {
     mode: "packed",
     cwd: piProject,
@@ -490,19 +539,15 @@ async function preparePackedProject({ runDir, provider, model }) {
   };
 }
 
-/**
- * @param {Model} options
- * @returns {Project}
- */
+/** @param {Model} options @returns {Project} */
 function prepareSourceProject({ provider, model }) {
-  const extensionPath = resolve("extensions/oracle/index.ts");
   return {
     mode: "source",
     cwd: process.cwd(),
     installDir: undefined,
     provider,
     model,
-    extensionPath,
+    extensionPath: resolve("extensions/oracle/index.ts"),
   };
 }
 
@@ -511,6 +556,31 @@ function existingArchivePath(archivePath) {
   return typeof archivePath === "string" && archivePath !== "" && existsSync(archivePath)
     ? archivePath
     : undefined;
+}
+
+/** @param {string} agentDir @param {string} jobsDir @returns {NodeJS.ProcessEnv} */
+function isolatedSmokeEnv(agentDir, jobsDir) {
+  /** @type {NodeJS.ProcessEnv} */
+  const childEnv = { ...process.env };
+  delete childEnv["PI_ORACLE_DATA_DIR"];
+  delete childEnv["PI_ORACLE_JOBS_DIR"];
+  childEnv["PI_CODING_AGENT_DIR"] = agentDir;
+  childEnv["PI_ORACLE_JOBS_DIR"] = jobsDir;
+  return childEnv;
+}
+
+/** @param {string} label @param {string} outDir @param {string} name @param {CommandResult} result @param {number} timeoutMs @param {boolean} allowCondition */
+function assertPiRunOk(label, outDir, name, result, timeoutMs, allowCondition) {
+  writeRunResult(outDir, name, result);
+  if (result.timedOut) {
+    throw new Error(`${label} timed out after ${timeoutMs}ms`);
+  }
+  if (!(allowCondition && result.stoppedAfterCondition) && result.code !== 0) {
+    throw new Error(
+      `${label} exited ${String(result.code)}; see ${join(outDir, `${name}.stderr.txt`)}`,
+    );
+  }
+  return result;
 }
 
 /** @param {Fixture} fixture */
@@ -524,34 +594,22 @@ async function runPiLoaderStatus({ prepared, agentDir, sessionDir, jobsDir, outD
     prepared.mode === "packed" ? "--approve" : "--no-approve",
     "--session-dir",
     sessionDir,
+    ...(prepared.mode === "source" ? ["--no-extensions", "-e", prepared.extensionPath] : []),
+    "/oracle-status",
   ];
-  if (prepared.mode === "source") {
-    args.push("--no-extensions", "-e", prepared.extensionPath);
-  }
-  args.push("/oracle-status");
-  writeFileSync(
-    join(outDir, "command.json"),
-    `${JSON.stringify({ command: piCommand(), args, cwd: prepared.cwd, mode: prepared.mode, extensionPath: prepared.extensionPath }, null, 2)}\n`,
-  );
+  writeJson(join(outDir, "command.json"), {
+    command: piCommand(),
+    args,
+    cwd: prepared.cwd,
+    mode: prepared.mode,
+    extensionPath: prepared.extensionPath,
+  });
   const result = await runCommand(piCommand(), args, {
     cwd: prepared.cwd,
-    env: {
-      ...process.env,
-      PI_CODING_AGENT_DIR: agentDir,
-      PI_ORACLE_JOBS_DIR: jobsDir,
-    },
+    env: isolatedSmokeEnv(agentDir, jobsDir),
     timeoutMs,
   });
-  writeRunResult(outDir, "pi-loader", result);
-  if (result.timedOut) {
-    throw new Error(`Pi loader smoke timed out after ${timeoutMs}ms`);
-  }
-  if (result.code !== 0) {
-    throw new Error(
-      `Pi loader smoke exited ${String(result.code)}; see ${join(outDir, "pi-loader.stderr.txt")}`,
-    );
-  }
-  return result;
+  return assertPiRunOk("Pi loader smoke", outDir, "pi-loader", result, timeoutMs, false);
 }
 
 /** @param {Fixture & { prompt: string, label: string, stopAfterJobArchive?: boolean }} options */
@@ -578,38 +636,27 @@ async function runPiAgent({
     sessionDir,
     "--tools",
     "oracle_submit",
+    ...(prepared.mode === "source" ? ["--no-extensions", "-e", prepared.extensionPath] : []),
+    prompt,
   ];
-  if (prepared.mode === "source") {
-    args.push("--no-extensions", "-e", prepared.extensionPath);
-  }
-  args.push(prompt);
-
-  writeFileSync(
-    join(outDir, "command.json"),
-    `${JSON.stringify({ command: piCommand(), args, cwd: prepared.cwd, mode: prepared.mode, extensionPath: prepared.extensionPath, provider: prepared.provider, model: prepared.model }, null, 2)}\n`,
-  );
+  writeJson(join(outDir, "command.json"), {
+    command: piCommand(),
+    args,
+    cwd: prepared.cwd,
+    mode: prepared.mode,
+    extensionPath: prepared.extensionPath,
+    provider: prepared.provider,
+    model: prepared.model,
+  });
   const result = await runCommand(piCommand(), args, {
     cwd: prepared.cwd,
-    env: {
-      ...process.env,
-      PI_CODING_AGENT_DIR: agentDir,
-      PI_ORACLE_JOBS_DIR: jobsDir,
-    },
+    env: isolatedSmokeEnv(agentDir, jobsDir),
     timeoutMs,
     until: stopAfterJobArchive
       ? () => existingArchivePath(readSmokeJob(latestJobDir(jobsDir))?.archivePath) !== undefined
       : undefined,
   });
-  writeRunResult(outDir, "pi-agent", result);
-  if (result.timedOut) {
-    throw new Error(`${label} pi agent timed out after ${timeoutMs}ms`);
-  }
-  if (!result.stoppedAfterCondition && result.code !== 0) {
-    throw new Error(
-      `${label} pi agent exited ${String(result.code)}; see ${join(outDir, "pi-agent.stderr.txt")}`,
-    );
-  }
-  return result;
+  return assertPiRunOk(`${label} pi agent`, outDir, "pi-agent", result, timeoutMs, true);
 }
 
 /** @param {string} runDir */
@@ -627,13 +674,7 @@ async function checkPiVersion(runDir) {
   }
 }
 
-/**
- * @param {string} runDir
- * @param {Project} prepared
- * @param {number} timeoutMs
- * @param {1 | 2} index
- * @returns {Fixture}
- */
+/** @param {string} runDir @param {Project} prepared @param {number} timeoutMs @param {1 | 2} index @returns {Fixture} */
 function prepareFixture(runDir, prepared, timeoutMs, index) {
   const outDir = join(runDir, index === 1 ? "whole-repo-submit" : "symlink-escape");
   const agentDir = join(runDir, `agent${index}`);
@@ -647,12 +688,7 @@ function prepareFixture(runDir, prepared, timeoutMs, index) {
   return { prepared, agentDir, sessionDir, jobsDir, outDir, timeoutMs };
 }
 
-/**
- * @param {string} outDir
- * @param {string | undefined} jobDir
- * @param {CommandResult} result
- * @param {SmokeAssert} assert
- */
+/** @param {string} outDir @param {string | undefined} jobDir @param {CommandResult} result @param {SmokeAssert} assert */
 async function checkJobArchive(outDir, jobDir, result, assert) {
   const { archivePath, provider, tier } = readSmokeJob(jobDir) ?? {};
   writeFileSync(join(outDir, "job-dir.txt"), `${jobDir ?? ""}\n`);
@@ -690,10 +726,7 @@ async function checkJobArchive(outDir, jobDir, result, assert) {
   }
 }
 
-/**
- * @param {Fixture} fixture
- * @param {SmokeAssert} assert
- */
+/** @param {Fixture} fixture @param {SmokeAssert} assert */
 async function checkWholeRepo(fixture, assert) {
   const modelAgent = truthy(env("PI_ORACLE_REAL_TEST_MODEL_AGENT"));
   const result = modelAgent
@@ -731,17 +764,34 @@ async function checkWholeRepo(fixture, assert) {
   }
 }
 
-/**
- * @param {Fixture} fixture
- * @param {string} tmpRoot
- * @param {SmokeAssert} assert
- */
+/** @param {string} sessionDir */
+function readSessionEvidence(sessionDir) {
+  if (!existsSync(sessionDir)) {
+    return "";
+  }
+  return readdirSync(sessionDir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .map((name) => readFileSync(join(sessionDir, name), "utf8"))
+    .join("\n");
+}
+
+/** @param {Fixture} fixture @param {string} tmpRoot @param {SmokeAssert} assert */
 async function checkSymlinkEscape(fixture, tmpRoot, assert) {
   const outside = join(tmpRoot, "outside");
   mkdirSync(outside, { recursive: true });
   writeFileSync(join(outside, "secret.txt"), "secret\n");
-  const prepared =
-    fixture.prepared.mode === "source" ? { ...fixture.prepared, cwd: tmpRoot } : fixture.prepared;
+  let prepared = fixture.prepared;
+  if (fixture.prepared.mode === "source") {
+    const projectDir = join(tmpRoot, "project");
+    mkdirSync(projectDir, { recursive: true });
+    prepared = { ...fixture.prepared, cwd: projectDir };
+  }
+  const relOutside = relative(prepared.cwd, outside);
+  assert(
+    "symlink-target-outside-project",
+    relOutside.startsWith("..") || isAbsolute(relOutside),
+    `symlink target ${outside} must live outside project root ${prepared.cwd}`,
+  );
   const linkPath = join(prepared.cwd, "linked-outside");
   try {
     symlinkSync(outside, linkPath);
@@ -751,19 +801,26 @@ async function checkSymlinkEscape(fixture, tmpRoot, assert) {
       { cause: error },
     );
   }
-  const result = await runPiAgent({
-    ...fixture,
-    prepared,
-    label: "symlink-escape",
-    prompt:
-      'Call oracle_submit directly with prompt "Real smoke symlink escape rejection test." files ["linked-outside/secret.txt"] with provider "chatgpt" and tier "instant". Do not use bash, read, edit, write, or any tool except oracle_submit. The expected result is rejection because the file resolves outside the project. After the tool returns or errors, answer with one concise sentence starting with REAL_SMOKE_SYMLINK_DONE.',
-  });
+  let result;
+  try {
+    result = await runPiAgent({
+      ...fixture,
+      prepared,
+      label: "symlink-escape",
+      prompt:
+        'Call oracle_submit directly with prompt "Real smoke symlink escape rejection test." files ["linked-outside/secret.txt"] with provider "chatgpt" and tier "instant". Do not use bash, read, edit, write, or any tool except oracle_submit. After the tool returns or errors, report the exact tool error verbatim and end with REAL_SMOKE_SYMLINK_DONE.',
+    });
+  } finally {
+    rmSync(linkPath, { force: true });
+  }
   const jobDir = latestJobDir(fixture.jobsDir);
   writeFileSync(join(fixture.outDir, "job-dir.txt"), `${jobDir ?? ""}\n`);
-  const output = `${result.stdout}\n${result.stderr}`;
+  const sessionText = readSessionEvidence(fixture.sessionDir);
+  const evidence = `${sessionText}\n${result.stdout}\n${result.stderr}`;
   assert(
     "symlink-rejected",
-    output.includes("escapes project root") || output.includes("archive_failed"),
+    /(?:Symlink|Archive input|Directory) escapes project root/.test(evidence) ||
+      evidence.includes("archive_failed"),
     "symlink escape test output did not show the actual oracle_submit rejection evidence",
   );
   assert(
@@ -771,6 +828,27 @@ async function checkSymlinkEscape(fixture, tmpRoot, assert) {
     jobDir === undefined,
     "symlink escape rejection should not create an oracle job",
   );
+}
+
+async function reapActiveChildren() {
+  const children = [...activeChildren];
+  if (children.length === 0) {
+    return;
+  }
+  for (const { child } of children) {
+    safeKill(child, "SIGTERM");
+  }
+  const killTimer = setTimeout(() => {
+    for (const { child } of children) {
+      safeKill(child, "SIGKILL");
+    }
+  }, REAP_SIGKILL_MS);
+  killTimer.unref();
+  try {
+    await Promise.allSettled(children.map(({ exited }) => exited));
+  } finally {
+    clearTimeout(killTimer);
+  }
 }
 
 /** @param {string} mode */
@@ -781,16 +859,56 @@ async function run(mode) {
     env("PI_ORACLE_REAL_TEST_TIMEOUT_MS"),
     "PI_ORACLE_REAL_TEST_TIMEOUT_MS",
   );
-  const artifactRoot = resolve(env("PI_ORACLE_REAL_TEST_ARTIFACT_ROOT") ?? ".artifacts/real-smoke");
   const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const runDir = join(artifactRoot, runId);
+  const runDir = join(
+    resolve(env("PI_ORACLE_REAL_TEST_ARTIFACT_ROOT") ?? ".artifacts/real-smoke"),
+    runId,
+  );
   /** @type {{ id: string, ok: boolean, error?: string }[]} */
   const assertions = [];
-
   mkdirSync(runDir, { recursive: true });
-  await checkPiVersion(runDir);
-  const tmpRoot = mkdtempSync(join(tmpdir(), "pi-oracle-real-smoke-"));
-
+  /** @type {string | undefined} */
+  let tmpRoot;
+  let cleanedUp = false;
+  /** @type {Promise<void> | null} */
+  let terminationPromise = null;
+  const getTerminationPromise = () => terminationPromise;
+  const cleanupTmp = () => {
+    if (cleanedUp) {
+      return;
+    }
+    cleanedUp = true;
+    if (tmpRoot !== undefined && !truthy(env("PI_ORACLE_REAL_TEST_KEEP_TMP"))) {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  };
+  /** @param {number} exitCode */
+  const handleSignal = (exitCode) => {
+    if (interrupted) {
+      return;
+    }
+    interrupted = true;
+    process.exitCode = exitCode;
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    const finish = async () => {
+      try {
+        await reapActiveChildren();
+      } finally {
+        cleanupTmp();
+      }
+      process.exit(exitCode);
+    };
+    terminationPromise = finish();
+    terminationPromise.catch(() => {
+      cleanupTmp();
+      process.exit(exitCode);
+    });
+  };
+  const onSigInt = () => handleSignal(130);
+  const onSigTerm = () => handleSignal(143);
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
   /** @type {SmokeAssert} */
   function assert(id, condition, message) {
     assertions.push({ id, ok: condition, ...(condition ? {} : { error: message }) });
@@ -798,43 +916,65 @@ async function run(mode) {
       throw new Error(message);
     }
   }
-
   try {
+    await checkPiVersion(runDir);
+    if (isInterrupted()) {
+      return;
+    }
+    tmpRoot = mkdtempSync(join(tmpdir(), "pi-oracle-real-smoke-"));
     const prepared =
       mode === "packed"
         ? await preparePackedProject({ runDir, provider, model })
         : prepareSourceProject({ provider, model });
+    if (isInterrupted()) {
+      return;
+    }
     console.log(`Oracle real smoke mode=${prepared.mode} extension=${prepared.extensionPath}`);
-    writeFileSync(
-      join(runDir, "run.json"),
-      `${JSON.stringify({ runId, mode: prepared.mode, provider, model, extensionPath: prepared.extensionPath, timeoutMs, startedAt: new Date().toISOString() }, null, 2)}\n`,
-    );
-
+    writeJson(join(runDir, "run.json"), {
+      runId,
+      mode: prepared.mode,
+      provider,
+      model,
+      extensionPath: prepared.extensionPath,
+      timeoutMs,
+      startedAt: new Date().toISOString(),
+    });
     await checkWholeRepo(prepareFixture(runDir, prepared, timeoutMs, 1), assert);
-    if (truthy(env("PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK"))) {
+    if (!isInterrupted() && truthy(env("PI_ORACLE_REAL_TEST_NEGATIVE_SYMLINK"))) {
       await checkSymlinkEscape(prepareFixture(runDir, prepared, timeoutMs, 2), tmpRoot, assert);
     }
-
-    writeFileSync(
-      join(runDir, "assertions.json"),
-      `${JSON.stringify({ ok: true, assertions, completedAt: new Date().toISOString() }, null, 2)}\n`,
-    );
+    if (isInterrupted()) {
+      return;
+    }
+    writeJson(join(runDir, "assertions.json"), {
+      ok: true,
+      assertions,
+      completedAt: new Date().toISOString(),
+    });
     console.log(`Oracle real smoke passed: ${runDir}`);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const detail = error instanceof Error ? (error.stack ?? message) : message;
-    assertions.push({ id: "run-error", ok: false, error: message });
-    writeFileSync(
-      join(runDir, "assertions.json"),
-      `${JSON.stringify({ ok: false, assertions, completedAt: new Date().toISOString() }, null, 2)}\n`,
-    );
-    writeFileSync(join(runDir, "failures.md"), `# Oracle real smoke failed\n\n${detail}\n`);
-    console.error(`Oracle real smoke failed: ${message}`);
-    console.error(`Artifacts: ${runDir}`);
-    process.exitCode = 1;
+    if (!isInterrupted()) {
+      const message = error instanceof Error ? error.message : String(error);
+      const detail = error instanceof Error ? (error.stack ?? message) : message;
+      assertions.push({ id: "run-error", ok: false, error: message });
+      writeJson(join(runDir, "assertions.json"), {
+        ok: false,
+        assertions,
+        completedAt: new Date().toISOString(),
+      });
+      writeFileSync(join(runDir, "failures.md"), `# Oracle real smoke failed\n\n${detail}\n`);
+      console.error(`Oracle real smoke failed: ${message}\nArtifacts: ${runDir}`);
+      process.exitCode = 1;
+    }
   } finally {
-    if (!truthy(env("PI_ORACLE_REAL_TEST_KEEP_TMP"))) {
-      rmSync(tmpRoot, { recursive: true, force: true });
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    const pendingTermination = getTerminationPromise();
+    if (pendingTermination !== null) {
+      await pendingTermination;
+    } else {
+      await reapActiveChildren();
+      cleanupTmp();
     }
   }
 }

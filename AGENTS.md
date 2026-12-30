@@ -1,6 +1,8 @@
 # pi-oracle
 
-Follow the [agent engineering baseline](https://fitchhub.com/standards/agent-baseline.md) and [Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md). See the [adoption record](docs/code-quality.md) for pinned editions and check coverage.
+Follow the [agent engineering baseline](https://fitchhub.com/standards/agent-baseline.md) and [Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md). The [standards record](.fitchhub/standards-record.json) pins adopted editions and records standing waivers. See [engineering checks](docs/code-quality.md) for check usage.
+
+Before writing new code, search the repository for existing functions that already do what you need, and call them instead of writing your own.
 
 ## Overview
 
@@ -29,7 +31,9 @@ Apple Silicon macOS and Linux are actively tested. Windows (`win32`) is supporte
 
 ## Verification
 
-- Static checks: `npm run format:check`, `npm run lint` and `npm run typecheck`. Use `npm run format` to apply Oxfmt.
+- Static checks: `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm run check:size`, and `npm run check:waivers`. Use `npm run format` to apply Oxfmt.
+- Workflow checks: `scripts/lint-workflows.sh` runs `actionlint`, ShellCheck on tracked `.sh` scripts, and `scripts/check-pins.mjs`.
 - Docs: `npm run test:core` checks the README contract. No live sign-in for documentation changes.
 - All changes: `npm run verify:oracle` (also `npm test` or `npm run check:compat`) builds the worker and checks types, tests, smoke scripts and packed contents.
-- Provider or auth changes: verify isolated Pi sessions end to end with ChatGPT (`instant`) and Grok (`fast`). Use `npm run smoke:real:doctor` before `npm run smoke:real:packed`. Platform checks use `npm run smoke:platform:all`.
+- Packed-install smoke: run `npm run smoke:real:doctor` before `npm run smoke:real:packed`. By default, the packed smoke checks that Pi loads the installed package and runs `/oracle-status`; it does not sign in or complete a provider request.
+- Provider or auth changes: sign in interactively and verify an end-to-end provider run in an isolated Pi session for both ChatGPT (`instant`) and Grok (`fast`). Platform checks use `npm run smoke:platform:all`.

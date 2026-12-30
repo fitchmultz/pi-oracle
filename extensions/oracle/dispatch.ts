@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -29,11 +30,14 @@ import {
   type OracleProvider,
 } from "./config.ts";
 import {
+  acquireExclusiveProcessLock,
   createJobRecord,
+  getAdmissionLockPath,
   getJobDir,
   isJobWorkerAlive,
   isTerminalStatus,
   listJobs,
+  releaseExclusiveProcessLock,
   resolveJobByIdOrPrefix,
   spawnDetachedWorker,
   type CreateJobInput,
@@ -53,6 +57,7 @@ import {
 
 const BUNDLED_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.mjs", import.meta.url));
 const SOURCE_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
+const ADMISSION_LOCK_TIMEOUT_MS = 15_000;
 
 export function resolveWorkerScriptPath(
   sourcePath = SOURCE_WORKER_SCRIPT_PATH,
@@ -289,6 +294,18 @@ function resolveTarget(
   config: OracleConfig,
 ): Target | TargetIssue {
   const { provider, followUpJobId, chatGptConversationId } = params;
+  if (hasText(followUpJobId) && hasText(chatGptConversationId)) {
+    const message = "Specify either followUpJobId or chatGptConversationId, not both.";
+    return {
+      preflight: {
+        ready: false,
+        blocker: message,
+        nextStep:
+          "Use the Oracle job ID for a prior Oracle run, or the ChatGPT conversation ID for a browser conversation.",
+      },
+      submit: { code: "conflicting_follow_up_targets", message },
+    };
+  }
   if (
     typeof provider === "string" &&
     provider.trim().toLowerCase() === "grok" &&
@@ -466,6 +483,27 @@ function archiveFailure(error: unknown, signal: AbortSignal | undefined) {
   return failure({ code: "archive_failed", message: errorMessage(error) });
 }
 
+async function acquireAdmissionLock(lockPath: string, signal: AbortSignal | undefined) {
+  const deadline = performance.now() + ADMISSION_LOCK_TIMEOUT_MS;
+  do {
+    signal?.throwIfAborted();
+    const lock = await acquireExclusiveProcessLock(lockPath);
+    const remaining = deadline - performance.now();
+    if (lock) {
+      if (remaining > 0) {
+        return lock;
+      }
+      await releaseExclusiveProcessLock(lockPath, lock.nonce);
+      break;
+    }
+    if (remaining <= 0) {
+      break;
+    }
+    await sleep(Math.min(25, remaining), undefined, { signal });
+  } while (performance.now() < deadline);
+  throw new Error(`Timed out waiting for Oracle submission lock ${lockPath}.`);
+}
+
 async function dispatch(
   input: CreateJobInput,
   jobDir: string,
@@ -476,11 +514,27 @@ async function dispatch(
   let job: OracleJob;
   let spawned: Awaited<ReturnType<typeof spawnDetachedWorker>>;
   try {
-    ({ job } = await createJobRecord({
-      ...input,
-      sessionId: ctx.sessionManager.getSessionId(),
-      sessionFile: ctx.sessionManager.getSessionFile(),
-    }));
+    const lockPath = getAdmissionLockPath();
+    const lock = await acquireAdmissionLock(lockPath, signal);
+    try {
+      signal?.throwIfAborted();
+      const admission = await checkQueueAdmission(
+        input.config,
+        input.archivePath !== undefined,
+        input.archiveBytes,
+      );
+      if (admission) {
+        await removeJobDir(jobDir);
+        return failure(admission);
+      }
+      ({ job } = await createJobRecord({
+        ...input,
+        sessionId: ctx.sessionManager.getSessionId(),
+        sessionFile: ctx.sessionManager.getSessionFile(),
+      }));
+    } finally {
+      await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    }
     if (isAborted(signal)) {
       await removeJobDir(jobDir);
       return abortedResponse();
@@ -578,7 +632,9 @@ export function registerDispatchTools(
         );
       }
       return new Text(
-        theme.fg("error", "✗ Not ready: ") + theme.fg("muted", d?.blocker ?? "check details"),
+        theme.fg("error", "✗ Not ready: ") +
+          theme.fg("muted", d?.blocker ?? "check details") +
+          (hasText(d?.nextStep) ? `\n${theme.fg("muted", d.nextStep)}` : ""),
         0,
         0,
       );
@@ -636,11 +692,6 @@ export function registerDispatchTools(
       if (isAborted(signal)) {
         await removeJobDir(jobDir);
         return abortedResponse();
-      }
-      const postAdmission = await checkQueueAdmission(config, createsArchive, input.archiveBytes);
-      if (postAdmission) {
-        await removeJobDir(jobDir);
-        return failure(postAdmission);
       }
       return dispatch(input, jobDir, ctx, signal, track);
     },

@@ -1,7 +1,5 @@
 import type { BrowserSession } from "../browser.ts";
-import type { DownloadedArtifact, OracleJob, OracleJobPhase } from "../jobs.ts";
-
-export type { DownloadedArtifact };
+import type { DownloadedArtifact, OracleJob, OracleJobPhase } from "../job-store.ts";
 
 export interface Conversation {
   chatUrl: string;

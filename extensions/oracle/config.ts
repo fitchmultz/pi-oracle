@@ -1,8 +1,19 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 const CONFIG_DIR_NAME = ".pi";
+export const MAX_TIMER_MS = 2_147_483_647;
+
+/** The configuration tree contains only JSON-like objects, arrays, and primitives. */
+function deepFreeze<T extends object>(value: T): T {
+  for (const child of Object.values(value) as unknown[]) {
+    if (child !== null && typeof child === "object") {
+      deepFreeze(child);
+    }
+  }
+  return Object.freeze(value);
+}
 
 export function expandHomePath(value: string, home: string): string {
   if (value === "~") {
@@ -16,7 +27,7 @@ export function expandHomePath(value: string, home: string): string {
 
 /** Matches Pi's agent directory without importing host peers into the standalone worker. */
 function getAgentDir(): string {
-  const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
+  const fromEnv = process.env["PI_CODING_AGENT_DIR"]?.trim();
   if (fromEnv !== undefined && fromEnv !== "") {
     return resolve(expandHomePath(fromEnv, homedir()));
   }
@@ -44,7 +55,7 @@ export interface ProviderSpec {
   maxArchiveBytes: number;
 }
 
-export const PROVIDER_SPECS: Readonly<Record<OracleProvider, ProviderSpec>> = Object.freeze({
+export const PROVIDER_SPECS: Readonly<Record<OracleProvider, ProviderSpec>> = deepFreeze({
   chatgpt: {
     provider: "chatgpt",
     label: "ChatGPT",
@@ -94,7 +105,7 @@ export interface OracleConfig {
   };
 }
 
-export const DEFAULT_ORACLE_CONFIG: OracleConfig = {
+export const DEFAULT_ORACLE_CONFIG: OracleConfig = deepFreeze({
   defaults: {
     provider: "chatgpt",
     chatgptTier: "pro",
@@ -121,7 +132,7 @@ export const DEFAULT_ORACLE_CONFIG: OracleConfig = {
     completeJobRetentionMs: 14 * 24 * 60 * 60 * 1000,
     failedJobRetentionMs: 30 * 24 * 60 * 60 * 1000,
   },
-};
+});
 
 export function normalizeProvider(value: unknown, fallback?: OracleProvider): OracleProvider {
   if (value === undefined) {
@@ -181,7 +192,7 @@ export function getProviderSpec(provider: OracleProvider): ProviderSpec {
 }
 
 export function getOracleDataDir(agentDir?: string): string {
-  const override = process.env.PI_ORACLE_DATA_DIR?.trim();
+  const override = process.env["PI_ORACLE_DATA_DIR"]?.trim();
   if (override !== undefined && override !== "") {
     return resolve(override);
   }
@@ -201,7 +212,7 @@ export function getOracleStateMetaPath(provider: OracleProvider, agentDir?: stri
 }
 
 export function getOracleJobsDir(agentDir?: string): string {
-  const override = process.env.PI_ORACLE_JOBS_DIR?.trim();
+  const override = process.env["PI_ORACLE_JOBS_DIR"]?.trim();
   if (override !== undefined && override !== "") {
     return resolve(override);
   }
@@ -212,16 +223,30 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+export function hasErrorCode(error: unknown, code: string): boolean {
+  return isRecord(error) && error["code"] === code;
+}
+
 function readJsonObject(filePath: string): Record<string, unknown> | undefined {
-  if (!existsSync(filePath)) {
-    return undefined;
+  let text: string;
+  try {
+    text = readFileSync(filePath, "utf8");
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return undefined;
+    }
+    throw new Error(`Could not read Oracle config ${filePath}.`, { cause: error });
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    parsed = JSON.parse(text);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid JSON in Oracle config ${filePath}: ${message}`, { cause: error });
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
+    throw new Error(`Invalid JSON in Oracle config ${filePath}: ${error.message}`, {
+      cause: error,
+    });
   }
   if (!isRecord(parsed)) {
     throw new Error(`Oracle config ${filePath} must contain a JSON object.`);
@@ -230,14 +255,22 @@ function readJsonObject(filePath: string): Record<string, unknown> | undefined {
 }
 
 function positiveInt(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`${field} must be a positive integer.`);
   }
   return value;
 }
 
+function timerMs(value: unknown, field: string): number {
+  const ms = positiveInt(value, field);
+  if (ms > MAX_TIMER_MS) {
+    throw new Error(`${field} must not exceed ${MAX_TIMER_MS} ms.`);
+  }
+  return ms;
+}
+
 function nonNegativeInt(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new Error(`${field} must be a non-negative integer.`);
   }
   return value;
@@ -265,17 +298,17 @@ function applySafeOverrides(
 ): void {
   const { defaults, worker, artifacts, cleanup } = config;
   const model = section(raw, "defaults", source);
-  defaults.provider = normalizeProvider(model.provider, defaults.provider);
-  defaults.chatgptTier = normalizeChatGptTier(model.chatgptTier, defaults.chatgptTier);
-  defaults.grokMode = normalizeGrokMode(model.grokMode, defaults.grokMode);
+  defaults.provider = normalizeProvider(model["provider"], defaults.provider);
+  defaults.chatgptTier = normalizeChatGptTier(model["chatgptTier"], defaults.chatgptTier);
+  defaults.grokMode = normalizeGrokMode(model["grokMode"], defaults.grokMode);
 
   const timing = section(raw, "worker", source);
-  if (timing.pollMs !== undefined) {
-    worker.pollMs = positiveInt(timing.pollMs, `${source}: worker.pollMs`);
+  if (timing["pollMs"] !== undefined) {
+    worker.pollMs = timerMs(timing["pollMs"], `${source}: worker.pollMs`);
   }
-  if (timing.completionTimeoutMs !== undefined) {
-    worker.completionTimeoutMs = positiveInt(
-      timing.completionTimeoutMs,
+  if (timing["completionTimeoutMs"] !== undefined) {
+    worker.completionTimeoutMs = timerMs(
+      timing["completionTimeoutMs"],
       `${source}: worker.completionTimeoutMs`,
     );
   }
@@ -289,15 +322,15 @@ function applySafeOverrides(
   }
 
   const retention = section(raw, "cleanup", source);
-  if (retention.completeJobRetentionMs !== undefined) {
+  if (retention["completeJobRetentionMs"] !== undefined) {
     cleanup.completeJobRetentionMs = nonNegativeInt(
-      retention.completeJobRetentionMs,
+      retention["completeJobRetentionMs"],
       `${source}: cleanup.completeJobRetentionMs`,
     );
   }
-  if (retention.failedJobRetentionMs !== undefined) {
+  if (retention["failedJobRetentionMs"] !== undefined) {
     cleanup.failedJobRetentionMs = nonNegativeInt(
-      retention.failedJobRetentionMs,
+      retention["failedJobRetentionMs"],
       `${source}: cleanup.failedJobRetentionMs`,
     );
   }
@@ -324,40 +357,40 @@ function applyBrowserOverrides(
 ): void {
   const { browser } = config;
   const settings = section(raw, "browser", source);
-  if (settings.runMode !== undefined) {
-    if (settings.runMode !== "headless" && settings.runMode !== "headed") {
+  if (settings["runMode"] !== undefined) {
+    if (settings["runMode"] !== "headless" && settings["runMode"] !== "headed") {
       throw new Error(`${source}: browser.runMode must be "headless" or "headed".`);
     }
-    browser.runMode = settings.runMode;
+    browser.runMode = settings["runMode"];
   }
-  if (settings.maxConcurrentJobs !== undefined) {
+  if (settings["maxConcurrentJobs"] !== undefined) {
     browser.maxConcurrentJobs = positiveInt(
-      settings.maxConcurrentJobs,
+      settings["maxConcurrentJobs"],
       `${source}: browser.maxConcurrentJobs`,
     );
   }
-  if (settings.idleTimeout !== undefined) {
+  if (settings["idleTimeout"] !== undefined) {
     browser.idleTimeout = browserString(
-      settings.idleTimeout,
+      settings["idleTimeout"],
       `${source}: browser.idleTimeout must be a non-empty string (e.g. "2m" or "0").`,
     );
   }
-  if (settings.executablePath !== undefined) {
+  if (settings["executablePath"] !== undefined) {
     const message = `${source}: browser.executablePath must be an absolute path.`;
-    const path = browserString(settings.executablePath, message);
+    const path = browserString(settings["executablePath"], message);
     if (!isAbsolute(path)) {
       throw new Error(message);
     }
     browser.executablePath = path;
   }
-  if (settings.userAgent !== undefined) {
+  if (settings["userAgent"] !== undefined) {
     browser.userAgent = browserString(
-      settings.userAgent,
+      settings["userAgent"],
       `${source}: browser.userAgent must be a non-empty string.`,
     );
   }
-  if (settings.args !== undefined) {
-    browser.args = browserArgs(settings.args, source);
+  if (settings["args"] !== undefined) {
+    browser.args = browserArgs(settings["args"], source);
   }
 }
 
@@ -369,11 +402,11 @@ function applyPrivilegedOverrides(
   applyBrowserOverrides(config, raw, source);
   const { auth } = config;
   const settings = section(raw, "auth", source);
-  if (settings.pollMs !== undefined) {
-    auth.pollMs = positiveInt(settings.pollMs, `${source}: auth.pollMs`);
+  if (settings["pollMs"] !== undefined) {
+    auth.pollMs = timerMs(settings["pollMs"], `${source}: auth.pollMs`);
   }
-  if (settings.timeoutMs !== undefined) {
-    auth.timeoutMs = positiveInt(settings.timeoutMs, `${source}: auth.timeoutMs`);
+  if (settings["timeoutMs"] !== undefined) {
+    auth.timeoutMs = timerMs(settings["timeoutMs"], `${source}: auth.timeoutMs`);
   }
 }
 

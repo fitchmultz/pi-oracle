@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -11,6 +11,7 @@ import {
   getOracleStateMetaPath,
   getOracleStatePath,
   getProviderSpec,
+  hasErrorCode,
   isRecord,
   type OracleConfig,
   type OracleProvider,
@@ -21,15 +22,16 @@ import {
   releaseExclusiveProcessLock,
   writeJsonAtomic,
 } from "./jobs.ts";
+import { syncDirectory, syncFile } from "./persistence.ts";
 
-export interface ProviderAuthMeta {
+interface ProviderAuthMeta {
   provider: OracleProvider;
   authenticatedAt: string;
   userAgent?: string | undefined;
   accountHint?: string | undefined;
 }
 
-export interface ProviderAuthProbe {
+interface ProviderAuthProbe {
   authenticated: boolean;
   userAgent?: string;
   accountHint?: string;
@@ -41,18 +43,18 @@ export function authProbeFields(value: unknown): ProviderAuthProbe {
     return { authenticated: false };
   }
   return {
-    authenticated: value.authenticated === true,
-    ...(typeof value.userAgent === "string" ? { userAgent: value.userAgent } : {}),
-    ...(typeof value.accountHint === "string" ? { accountHint: value.accountHint } : {}),
-    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+    authenticated: value["authenticated"] === true,
+    ...(typeof value["userAgent"] === "string" ? { userAgent: value["userAgent"] } : {}),
+    ...(typeof value["accountHint"] === "string" ? { accountHint: value["accountHint"] } : {}),
+    ...(typeof value["reason"] === "string" ? { reason: value["reason"] } : {}),
   };
 }
 
-export interface AuthenticateResult extends ProviderAuthMeta {
+interface AuthenticateResult extends ProviderAuthMeta {
   statePath: string;
 }
 
-export interface AuthenticateOptions {
+interface AuthenticateOptions {
   agentDir?: string;
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
@@ -68,13 +70,14 @@ export function isTransientNavigationError(error: unknown): boolean {
 
 export function hasProviderAuthState(provider: OracleProvider, agentDir?: string): boolean {
   const statePath = getOracleStatePath(provider, agentDir);
-  if (!existsSync(statePath)) {
-    return false;
-  }
   try {
-    return statSync(statePath).size > 2;
-  } catch {
-    return false;
+    const stats = statSync(statePath);
+    return stats.isFile() && stats.size > 2;
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return false;
+    }
+    throw new Error(`Could not inspect ${provider} auth state at ${statePath}.`, { cause: error });
   }
 }
 
@@ -83,30 +86,40 @@ export function readProviderAuthMeta(
   agentDir?: string,
 ): ProviderAuthMeta | undefined {
   const metaPath = getOracleStateMetaPath(provider, agentDir);
-  if (!existsSync(metaPath)) {
-    return undefined;
-  }
+  let text: string;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(metaPath, "utf8"));
-    if (
-      !isRecord(parsed) ||
-      parsed.provider !== provider ||
-      typeof parsed.authenticatedAt !== "string"
-    ) {
+    text = readFileSync(metaPath, "utf8");
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
       return undefined;
     }
-    return {
-      provider,
-      authenticatedAt: parsed.authenticatedAt,
-      userAgent: trimmedString(parsed.userAgent),
-      accountHint: trimmedString(parsed.accountHint),
-    };
-  } catch {
+    throw new Error(`Could not read ${provider} auth metadata at ${metaPath}.`, { cause: error });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
     return undefined;
   }
+  if (
+    !isRecord(parsed) ||
+    parsed["provider"] !== provider ||
+    typeof parsed["authenticatedAt"] !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    provider,
+    authenticatedAt: parsed["authenticatedAt"],
+    userAgent: trimmedString(parsed["userAgent"]),
+    accountHint: trimmedString(parsed["accountHint"]),
+  };
 }
 
-export function getAuthProfileDir(provider: OracleProvider, agentDir?: string): string {
+function getAuthProfileDir(provider: OracleProvider, agentDir?: string): string {
   return join(getOracleDataDir(agentDir), "profiles", provider);
 }
 
@@ -210,22 +223,23 @@ async function waitForProviderAuth(
     if (signal?.aborted === true) {
       throw new Error(`${spec.label} authentication cancelled.`);
     }
+    let probe: ProviderAuthProbe | undefined;
     try {
       const raw = await probeProviderAuthInPage(session, spec.provider, signal);
-      if (!isRecord(raw) || typeof raw.authenticated !== "boolean") {
+      if (!isRecord(raw) || typeof raw["authenticated"] !== "boolean") {
         throw new Error("Invalid authentication result from agent-browser.");
       }
-      const probe = authProbeFields(raw);
-      if (probe.authenticated) {
-        return probe;
-      }
-      if (prompt) {
-        const notify = prompt;
-        prompt = undefined;
-        notify(`Waiting for ${spec.label} sign-in in the open browser window...`);
-      }
+      probe = authProbeFields(raw);
     } catch (error) {
       handleProbeError(error, spec.label, signal);
+    }
+    if (probe?.authenticated === true) {
+      return probe;
+    }
+    if (probe && prompt) {
+      const notify = prompt;
+      prompt = undefined;
+      notify(`Waiting for ${spec.label} sign-in in the open browser window...`);
     }
     await sleep(auth.pollMs, undefined, { signal });
   }
@@ -254,6 +268,8 @@ export async function authenticateProvider(
   }
 
   let session: BrowserSession | undefined;
+  let failed = false;
+  let persisted = false;
   try {
     await ensureChromeInstalled({ signal });
     const effectiveProfileDir = resolveAuthProfileDir(profileDir);
@@ -282,7 +298,9 @@ export async function authenticateProvider(
     try {
       await session.stateSave(tempState, { signal });
       await chmod(tempState, 0o600);
+      await syncFile(tempState);
       await rename(tempState, statePath);
+      await syncDirectory(dirname(statePath));
     } catch (error) {
       await rm(tempState, { force: true }).catch(() => undefined);
       throw error;
@@ -297,12 +315,20 @@ export async function authenticateProvider(
       accountHint: verifiedProbe.accountHint,
     };
     await writeJsonAtomic(metaPath, meta);
+    persisted = true;
 
     return { ...meta, statePath };
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     try {
-      if (session) {
-        await session.close().catch(() => undefined);
+      if (failed || persisted) {
+        await session?.close().catch((error: unknown) => {
+          console.error(`Could not close ${spec.label} authentication browser:`, error);
+        });
+      } else {
+        await session?.close();
       }
     } finally {
       await releaseExclusiveProcessLock(lockPath, lock.nonce);

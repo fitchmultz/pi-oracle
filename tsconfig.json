@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
-    "target": "ES2024",
-    "lib": ["ES2024", "ESNext.Disposable"],
+    "target": "ES2025",
+    "lib": ["ES2025", "ESNext.Disposable"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
@@ -13,6 +13,9 @@
     "noImplicitOverride": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "allowUnusedLabels": false,
+    "allowUnreachableCode": false,
     "noUncheckedSideEffectImports": true,
     "forceConsistentCasingInFileNames": true,
     "noCheck": false,
@@ -21,6 +24,7 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true,
+    "isolatedDeclarations": false,
     "skipLibCheck": true,
     "types": ["node"],
     "paths": {
@@ -29,5 +33,11 @@
       ]
     }
   },
-  "include": ["extensions/**/*.ts", "test/**/*.ts", "scripts/**/*.mjs", "platform-smoke.config.mjs"]
+  "include": [
+    "extensions/**/*.ts",
+    "test/**/*.ts",
+    "scripts/**/*.mjs",
+    "tools/**/*.mjs",
+    "platform-smoke.config.mjs"
+  ]
 }

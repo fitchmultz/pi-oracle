@@ -15,7 +15,7 @@ function ok(label) {
 }
 /** @param {string} label */
 function warn(label) {
-  console.log(`  ⚠ ${label}`);
+  console.error(`  ⚠ ${label}`);
 }
 /** @param {string} label */
 function fail(label) {
@@ -98,11 +98,11 @@ function requiredRealSmokeAuthEnv(config) {
   if (!(config.requiredSuites ?? []).includes("real-extension")) {
     return [];
   }
-  if (!truthy(process.env.PI_ORACLE_REAL_TEST_MODEL_AGENT)) {
+  if (!truthy(process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"])) {
     return [];
   }
   const provider =
-    nonempty(process.env.PI_ORACLE_REAL_TEST_PROVIDER) ?? config.realSmoke?.defaultProvider;
+    nonempty(process.env["PI_ORACLE_REAL_TEST_PROVIDER"]) ?? config.realSmoke?.defaultProvider;
   return provider === undefined ? [] : (config.realSmoke?.authEnvByProvider?.[provider] ?? []);
 }
 
@@ -136,14 +136,13 @@ function runCrabboxDoctor(cbox, label, args, timeout = 120_000) {
     return;
   }
   const parsed = parseJson(output);
-  const valid = Boolean(parsed);
-  if (!valid) {
+  if (!isRecord(parsed) || typeof parsed["ok"] !== "boolean") {
     fail(`could not parse ${label} Crabbox doctor JSON`);
-  } else if (isRecord(parsed) && Boolean(parsed.ok)) {
+  } else if (parsed["ok"]) {
     ok(`${label} provider OK`);
   } else {
     /** @type {unknown} */
-    const error = isRecord(parsed) ? (parsed.error ?? "not ok") : "not ok";
+    const error = parsed["error"] ?? "not ok";
     fail(`${label} doctor failed: ${String(error)}`);
   }
 }
@@ -195,7 +194,13 @@ function verifyPackageExclusions() {
     /^\.platform-smoke-runs(?:\/|$)/,
     /\.tgz$/,
   ];
-  const output = shell("npm pack --dry-run --json", { timeout: 120_000 });
+  const output = silent("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+    timeout: 120_000,
+  });
+  if (output === null || output === "") {
+    fail("npm pack --dry-run --json failed");
+    return;
+  }
   const parsed = parseJson(output);
   // npm 11 returns an array; npm 12 keys the same records by package name.
   /** @type {unknown} */
@@ -205,21 +210,20 @@ function verifyPackageExclusions() {
   } else if (isRecord(parsed)) {
     [pack] = Object.values(parsed);
   }
-  const entries = isRecord(pack) ? pack.files : undefined;
-  const hasFiles = Boolean(entries);
-  if (!hasFiles) {
-    warn("could not inspect npm pack file list");
+  const entries = isRecord(pack) ? pack["files"] : undefined;
+  if (!Array.isArray(entries) || entries.length === 0) {
+    fail("npm pack --dry-run --json returned missing or malformed file list");
     return;
   }
-  if (!Array.isArray(entries)) {
-    throw new TypeError("pack.files.map is not a function");
-  }
-  const files = entries.map((/** @type {unknown} */ file) => {
-    if (file === null) {
-      throw new TypeError("Cannot read properties of null (reading 'path')");
+  /** @type {string[]} */
+  const files = [];
+  for (const entry of entries) {
+    if (!isRecord(entry) || typeof entry["path"] !== "string" || entry["path"] === "") {
+      fail("npm pack --dry-run --json returned a malformed file entry");
+      return;
     }
-    return String(isRecord(file) ? file.path : undefined);
-  });
+    files.push(entry["path"]);
+  }
   const forbidden = files.filter((file) => forbiddenPatterns.some((pattern) => pattern.test(file)));
   if (forbidden.length > 0) {
     fail(`forbidden files in package: ${forbidden.join(", ")}`);
@@ -402,13 +406,15 @@ function checkAuth(config) {
   const requiredAuth = requiredRealSmokeAuthEnv(config);
   if (requiredAuth.length === 0) {
     ok("no real-smoke auth env required by configured suites");
+    return;
   }
-  for (const name of requiredAuth) {
-    if (env(name) !== "") {
+  const present = requiredAuth.filter((name) => env(name) !== "");
+  if (present.length > 0) {
+    for (const name of present) {
       ok(`${name} = (present, redacted)`);
-    } else {
-      fail(`${name} missing for required real-extension suite`);
     }
+  } else {
+    fail(`${requiredAuth.join(" or ")} missing for required real-extension suite`);
   }
 }
 
@@ -465,7 +471,7 @@ export async function runDoctor(config) {
   console.log(`\n=== Results: ${failures} failure(s) ===`);
   if (failures > 0) {
     process.exitCode = 1;
-    console.log("Fix the failures above before running the selected platform suites.");
+    console.error("Fix the failures above before running the selected platform suites.");
   } else {
     console.log(`Ready for platform suites on ${targets.join(", ")}.`);
   }

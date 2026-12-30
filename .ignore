@@ -1,0 +1,13 @@
+node_modules/
+extensions/oracle/worker.mjs
+.artifacts/
+.crabbox/
+.debug/
+.platform-smoke-runs/
+.pi/
+.cueloop/
+*.tgz
+.scratchpad.md
+progress.md
+review.md
+package-lock.json

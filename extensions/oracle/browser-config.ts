@@ -11,10 +11,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve, win32 } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expandHomePath, isRecord } from "./config.ts";
+import { windowsPowerShellPath } from "./process.ts";
 
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 
@@ -215,8 +216,8 @@ export function trimmedString(value: unknown): string | undefined {
 }
 
 function trustedConfigPath(env: NodeJS.ProcessEnv): string {
-  const explicitPath = trimmedString(env.AGENT_BROWSER_CONFIG);
-  const home = trimmedString(env.HOME) ?? trimmedString(env.USERPROFILE) ?? homedir();
+  const explicitPath = trimmedString(env["AGENT_BROWSER_CONFIG"]);
+  const home = trimmedString(env["HOME"]) ?? trimmedString(env["USERPROFILE"]) ?? homedir();
   return explicitPath ?? (home !== "" ? join(home, ".agent-browser", "config.json") : "");
 }
 
@@ -296,16 +297,16 @@ function trustedScalarEnv(
     }
   }
   if (
-    typeof filtered.idleTimeout === "string" &&
-    !isAgentBrowserIdleTimeout(env.AGENT_BROWSER_IDLE_TIMEOUT_MS)
+    typeof filtered["idleTimeout"] === "string" &&
+    !isAgentBrowserIdleTimeout(env["AGENT_BROWSER_IDLE_TIMEOUT_MS"])
   ) {
-    overrides.AGENT_BROWSER_IDLE_TIMEOUT_MS = filtered.idleTimeout;
+    overrides["AGENT_BROWSER_IDLE_TIMEOUT_MS"] = filtered["idleTimeout"];
   }
   if (
-    typeof filtered.smoothScrolling === "boolean" &&
-    env.AGENT_BROWSER_SMOOTH_SCROLLING === undefined
+    typeof filtered["smoothScrolling"] === "boolean" &&
+    env["AGENT_BROWSER_SMOOTH_SCROLLING"] === undefined
   ) {
-    overrides.AGENT_BROWSER_SMOOTH_SCROLLING = String(filtered.smoothScrolling);
+    overrides["AGENT_BROWSER_SMOOTH_SCROLLING"] = String(filtered["smoothScrolling"]);
   }
   for (const [key, envKey] of Object.entries(WINDOWS_TRUSTED_CONFIG_TRUE_ENV)) {
     if (filtered[key] === true) {
@@ -331,8 +332,8 @@ function trustedListEnv(
       overrides[envKey] = value.join(",");
     }
   }
-  if (Array.isArray(filtered.plugins) && env.AGENT_BROWSER_PLUGINS === undefined) {
-    overrides.AGENT_BROWSER_PLUGINS = JSON.stringify(filtered.plugins);
+  if (Array.isArray(filtered["plugins"]) && env["AGENT_BROWSER_PLUGINS"] === undefined) {
+    overrides["AGENT_BROWSER_PLUGINS"] = JSON.stringify(filtered["plugins"]);
   }
   return overrides;
 }
@@ -342,21 +343,24 @@ function trustedCaEnv(
   filtered: Readonly<Record<string, unknown>>,
 ): NodeJS.ProcessEnv {
   const overrides: NodeJS.ProcessEnv = {};
-  if (typeof filtered.useSystemCa === "boolean" && env.AGENT_BROWSER_USE_SYSTEM_CA === undefined) {
-    overrides.AGENT_BROWSER_USE_SYSTEM_CA = String(filtered.useSystemCa);
+  if (
+    typeof filtered["useSystemCa"] === "boolean" &&
+    env["AGENT_BROWSER_USE_SYSTEM_CA"] === undefined
+  ) {
+    overrides["AGENT_BROWSER_USE_SYSTEM_CA"] = String(filtered["useSystemCa"]);
   }
   // A real env CA setting overrides both config CA settings. Otherwise use config's CA
   // before its clearCaCert, as the CLI does.
-  const clear = env.AGENT_BROWSER_CLEAR_CA_CERT;
+  const clear = env["AGENT_BROWSER_CLEAR_CA_CERT"];
   if (
-    typeof filtered.caCert === "string" &&
-    env.AGENT_BROWSER_CA_CERT === undefined &&
+    typeof filtered["caCert"] === "string" &&
+    env["AGENT_BROWSER_CA_CERT"] === undefined &&
     (clear === undefined || ["0", "false", "no", ""].includes(clear.toLowerCase()))
   ) {
-    overrides.AGENT_BROWSER_CA_CERT = filtered.caCert;
+    overrides["AGENT_BROWSER_CA_CERT"] = filtered["caCert"];
   }
-  if (typeof filtered.clearCaCert === "boolean" && clear === undefined) {
-    overrides.AGENT_BROWSER_CLEAR_CA_CERT = String(filtered.clearCaCert);
+  if (typeof filtered["clearCaCert"] === "boolean" && clear === undefined) {
+    overrides["AGENT_BROWSER_CLEAR_CA_CERT"] = String(filtered["clearCaCert"]);
   }
   return overrides;
 }
@@ -370,29 +374,29 @@ function projectWindowsEnv(
     ...trustedScalarEnv(baseEnv, filtered),
     ...trustedListEnv(baseEnv, filtered),
   };
-  const quality = filtered.screenshotQuality;
+  const quality = filtered["screenshotQuality"];
   if (
     typeof quality === "number" &&
     Number.isInteger(quality) &&
     quality >= 0 &&
     quality <= 0xffffffff
   ) {
-    env.AGENT_BROWSER_SCREENSHOT_QUALITY ??= String(quality);
+    env["AGENT_BROWSER_SCREENSHOT_QUALITY"] ??= String(quality);
   }
-  const maxSessions = trustedMaxSessions(filtered.maxSessions);
-  if (maxSessions !== undefined && !isAgentBrowserMaxSessions(env.AGENT_BROWSER_MAX_SESSIONS)) {
-    env.AGENT_BROWSER_MAX_SESSIONS = maxSessions;
+  const maxSessions = trustedMaxSessions(filtered["maxSessions"]);
+  if (maxSessions !== undefined && !isAgentBrowserMaxSessions(env["AGENT_BROWSER_MAX_SESSIONS"])) {
+    env["AGENT_BROWSER_MAX_SESSIONS"] = maxSessions;
   }
   return Object.assign(env, trustedCaEnv(baseEnv, filtered));
 }
 
 function resolveSanitizedConfigDir(baseEnv: NodeJS.ProcessEnv): string {
-  const home = trimmedString(baseEnv.HOME) ?? homedir();
-  const dataOverride = trimmedString(baseEnv.PI_ORACLE_DATA_DIR);
+  const home = trimmedString(baseEnv["HOME"]) ?? homedir();
+  const dataOverride = trimmedString(baseEnv["PI_ORACLE_DATA_DIR"]);
   if (dataOverride !== undefined) {
     return join(resolve(expandHomePath(dataOverride, home)), "agent-browser-config");
   }
-  const agentDir = trimmedString(baseEnv.PI_CODING_AGENT_DIR);
+  const agentDir = trimmedString(baseEnv["PI_CODING_AGENT_DIR"]);
   const resolvedAgentDir =
     agentDir !== undefined ? resolve(expandHomePath(agentDir, home)) : join(home, ".pi", "agent");
   return join(resolvedAgentDir, "oracle", "agent-browser-config");
@@ -415,11 +419,11 @@ function isOwnedPrivateDir(dirPath: string): boolean {
 }
 
 export function hasTrustedAgentBrowserCaCert(baseEnv: NodeJS.ProcessEnv = process.env): boolean {
-  if (trimmedString(baseEnv.AGENT_BROWSER_CA_CERT) !== undefined) {
+  if (trimmedString(baseEnv["AGENT_BROWSER_CA_CERT"]) !== undefined) {
     return true;
   }
   const inspected = inspectTrustedAgentBrowserConfig(baseEnv);
-  const caCert = inspected?.filtered.caCert;
+  const caCert = inspected?.filtered["caCert"];
   return typeof caCert === "string" && caCert.trim().length > 0;
 }
 
@@ -534,19 +538,8 @@ export async function createPrivateHeaderConfig(
   const dispose = () => rmSync(dir, { recursive: true, force: true });
   try {
     if (process.platform === "win32") {
-      const systemRoot =
-        process.env.SystemRoot !== undefined && /^[A-Za-z]:[\\/]/u.test(process.env.SystemRoot)
-          ? process.env.SystemRoot
-          : "C:\\Windows";
-      const powershell = win32.join(
-        systemRoot,
-        "System32",
-        "WindowsPowerShell",
-        "v1.0",
-        "powershell.exe",
-      );
       await promisify(execFile)(
-        powershell,
+        windowsPowerShellPath(),
         [
           "-NoProfile",
           "-NonInteractive",
@@ -572,7 +565,11 @@ export async function createPrivateHeaderConfig(
     writeFileSync(path, JSON.stringify({ headers }), { mode: 0o600, flag: "wx" });
     return { path, dispose };
   } catch (error) {
-    dispose();
+    try {
+      dispose();
+    } catch (cleanupError) {
+      console.error("Could not remove Oracle browser header config:", cleanupError);
+    }
     throw error;
   }
 }
@@ -589,10 +586,10 @@ export function agentBrowserLaunchConfig(
   // while preserving trusted user settings from ~/.agent-browser/config.json (or AGENT_BROWSER_CONFIG).
   const inspected = inspectTrustedAgentBrowserConfig(env, stripCaCert);
   if (stripCaCert) {
-    delete env.AGENT_BROWSER_CA_CERT;
+    delete env["AGENT_BROWSER_CA_CERT"];
   }
   if (!inspected) {
-    env.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+    env["AGENT_BROWSER_CONFIG"] = AGENT_BROWSER_CONFIG_PATH;
     return { env, extraArgs: [] };
   }
   if (platform === "win32") {
@@ -600,18 +597,18 @@ export function agentBrowserLaunchConfig(
     // persistent sanitized config copy to disk. Forward mixed configs via env, repeatable
     // path flags, and (only for origin headers) a private per-invocation file.
     if (!inspected.removedKeys) {
-      env.AGENT_BROWSER_CONFIG = inspected.candidatePath;
+      env["AGENT_BROWSER_CONFIG"] = inspected.candidatePath;
       return { env, extraArgs: [] };
     }
     const projected = projectWindowsEnv(env, inspected.filtered);
-    projected.AGENT_BROWSER_CONFIG = AGENT_BROWSER_CONFIG_PATH;
+    projected["AGENT_BROWSER_CONFIG"] = AGENT_BROWSER_CONFIG_PATH;
     return {
       env: projected,
       extraArgs: projectWindowsPathArgs(projected, inspected.filtered),
-      headers: projectWindowsHeaders(args, inspected.filtered.headers),
+      headers: projectWindowsHeaders(args, inspected.filtered["headers"]),
     };
   }
-  env.AGENT_BROWSER_CONFIG = resolvePosixTrustedConfigPath(baseEnv, inspected);
+  env["AGENT_BROWSER_CONFIG"] = resolvePosixTrustedConfigPath(baseEnv, inspected);
   return { env, extraArgs: [] };
 }
 

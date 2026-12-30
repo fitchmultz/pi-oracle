@@ -1,90 +1,121 @@
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import * as v from "valibot";
 import {
   CHATGPT_TIERS,
   GROK_MODES,
+  MAX_TIMER_MS,
   ORACLE_PROVIDERS,
   getOracleJobsDir,
+  hasErrorCode,
   isRecord,
   type ChatGptTier,
   type GrokMode,
   type OracleConfig,
   type OracleProvider,
 } from "./config.ts";
-import { hasErrorCode } from "./process.ts";
+import { syncDirectory, writeNewSyncedFile } from "./persistence.ts";
+
+const nonNegativeInteger = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
+const positiveInteger = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
+const timerMs = v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(MAX_TIMER_MS));
+const timestamp = v.pipe(
+  v.string(),
+  v.isoTimestamp(),
+  v.check((text) => {
+    const date = text.slice(0, 10);
+    const midnight = new Date(`${date}T00:00:00.000Z`);
+    return (
+      Number.isFinite(Date.parse(text)) &&
+      Number.isFinite(midnight.getTime()) &&
+      midnight.toISOString().startsWith(date)
+    );
+  }),
+);
 
 const artifactSchema = v.object({
   name: v.string(),
   path: v.string(),
-  bytes: v.number(),
+  bytes: nonNegativeInteger,
   sha256: v.string(),
 });
 export type DownloadedArtifact = v.InferOutput<typeof artifactSchema>;
+export const artifactsSchema = v.array(artifactSchema);
 
 function isJobId(id: string): boolean {
   return id !== "" && !id.includes("..") && !/[/\\]/.test(id);
 }
 
-const jobSchema = v.object({
-  id: v.pipe(v.string(), v.check(isJobId)),
-  provider: v.picklist(ORACLE_PROVIDERS),
-  tier: v.optional(v.picklist(CHATGPT_TIERS)),
-  mode: v.optional(v.picklist(GROK_MODES)),
-  status: v.picklist(["queued", "running", "complete", "failed", "cancelled"]),
-  phase: v.picklist([
-    "queued",
-    "starting",
-    "verifying_auth",
-    "selecting_model",
-    "uploading",
-    "awaiting_response",
-    "downloading_artifacts",
-    "complete",
-    "failed",
-    "cancelled",
-  ]),
-  createdAt: v.string(),
-  startedAt: v.exactOptional(v.string()),
-  updatedAt: v.string(),
-  completedAt: v.exactOptional(v.string()),
-  cwd: v.string(),
-  sessionId: v.optional(v.string()),
-  sessionFile: v.optional(v.string()),
-  promptPath: v.string(),
-  archivePath: v.optional(v.string()),
-  archiveSha256: v.optional(v.string()),
-  archiveBytes: v.optional(v.number()),
-  archiveFileCount: v.optional(v.number()),
-  archiveDeletedAfterUpload: v.exactOptional(v.boolean()),
-  responsePath: v.string(),
-  artifactsDir: v.string(),
-  artifacts: v.array(artifactSchema),
-  artifactWarnings: v.optional(v.array(v.string())),
-  workerLogPath: v.string(),
-  workerPid: v.exactOptional(v.number()),
-  workerStartToken: v.optional(v.string()),
-  workerNonce: v.exactOptional(v.string()),
-  followUpToJobId: v.optional(v.string()),
-  chatUrl: v.optional(v.string()),
-  conversationId: v.optional(v.string()),
-  error: v.optional(v.string()),
-  artifactsCapture: v.boolean(),
-  browserConfig: v.object({
-    runMode: v.picklist(["headless", "headed"]),
-    maxConcurrentJobs: v.number(),
-    idleTimeout: v.string(),
-    executablePath: v.optional(v.string()),
-    userAgent: v.optional(v.string()),
-    args: v.array(v.string()),
+const terminalPhases = ["complete", "failed", "cancelled"] as const;
+
+const jobSchema = v.pipe(
+  v.object({
+    id: v.pipe(v.string(), v.check(isJobId)),
+    provider: v.picklist(ORACLE_PROVIDERS),
+    tier: v.optional(v.picklist(CHATGPT_TIERS)),
+    mode: v.optional(v.picklist(GROK_MODES)),
+    status: v.picklist(["queued", "running", "complete", "failed", "cancelled"]),
+    phase: v.picklist([
+      "queued",
+      "starting",
+      "verifying_auth",
+      "selecting_model",
+      "uploading",
+      "awaiting_response",
+      "downloading_artifacts",
+      ...terminalPhases,
+    ]),
+    createdAt: timestamp,
+    startedAt: v.exactOptional(timestamp),
+    updatedAt: timestamp,
+    completedAt: v.exactOptional(timestamp),
+    cwd: v.string(),
+    sessionId: v.optional(v.string()),
+    sessionFile: v.optional(v.string()),
+    promptPath: v.string(),
+    archivePath: v.optional(v.string()),
+    archiveSha256: v.optional(v.string()),
+    archiveBytes: v.optional(positiveInteger),
+    archiveFileCount: v.optional(nonNegativeInteger),
+    archiveDeletedAfterUpload: v.exactOptional(v.boolean()),
+    responsePath: v.string(),
+    artifactsDir: v.string(),
+    artifacts: artifactsSchema,
+    artifactWarnings: v.optional(v.array(v.string())),
+    workerLogPath: v.string(),
+    workerPid: v.exactOptional(
+      v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(2_147_483_647)),
+    ),
+    workerStartToken: v.optional(v.string()),
+    workerNonce: v.exactOptional(v.string()),
+    followUpToJobId: v.optional(v.string()),
+    chatUrl: v.optional(v.string()),
+    conversationId: v.optional(v.string()),
+    error: v.optional(v.string()),
+    artifactsCapture: v.boolean(),
+    browserConfig: v.object({
+      runMode: v.picklist(["headless", "headed"]),
+      maxConcurrentJobs: positiveInteger,
+      idleTimeout: v.string(),
+      executablePath: v.optional(v.string()),
+      userAgent: v.optional(v.string()),
+      args: v.array(v.string()),
+    }),
+    workerConfig: v.object({
+      pollMs: timerMs,
+      completionTimeoutMs: timerMs,
+    }),
   }),
-  workerConfig: v.object({
-    pollMs: v.number(),
-    completionTimeoutMs: v.number(),
-  }),
-});
+  v.check(
+    (job) =>
+      (job.provider === "chatgpt" ? job.mode === undefined : job.tier === undefined) &&
+      (job.status === "running"
+        ? job.phase !== "queued" && terminalPhases.every((phase) => job.phase !== phase)
+        : job.phase === job.status),
+  ),
+);
 export type OracleJob = v.InferOutput<typeof jobSchema>;
 export type OracleJobStatus = OracleJob["status"];
 export type OracleJobPhase = OracleJob["phase"];
@@ -102,14 +133,36 @@ export function getJobJsonPath(jobDir: string): string {
   return join(jobDir, "job.json");
 }
 
-export async function writeTextAtomic(filePath: string, text: string): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+export async function writeTextAtomic(
+  filePath: string,
+  text: string,
+  options: { noClobber?: boolean } = {},
+): Promise<void> {
+  const parent = dirname(filePath);
+  if (options.noClobber !== true) {
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+  }
+  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+  let claimed = false;
   try {
-    await writeFile(tempPath, text, { mode: 0o600 });
-    await rename(tempPath, filePath);
+    await writeNewSyncedFile(tempPath, text);
+    if (options.noClobber === true) {
+      await link(tempPath, filePath);
+      claimed = true;
+      await rm(tempPath);
+    } else {
+      await rename(tempPath, filePath);
+    }
+    await syncDirectory(parent);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
+    if (claimed) {
+      try {
+        await rm(filePath, { force: true });
+      } catch (cleanupError) {
+        console.error(`Could not roll back ${filePath}:`, cleanupError);
+      }
+    }
     throw error;
   }
 }
@@ -159,12 +212,15 @@ export function readJobRecord(jobDir: string): JobReadResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
     return { state: "invalid", reason: "invalid JSON" };
   }
   // Older records may use null for jobs without an uploaded archive.
-  if (isRecord(parsed) && parsed.archivePath === null) {
-    delete parsed.archivePath;
+  if (isRecord(parsed) && parsed["archivePath"] === null) {
+    delete parsed["archivePath"];
   }
   return v.is(jobSchema, parsed)
     ? { state: "ok", job: parsed }
@@ -180,7 +236,7 @@ export function readJob(jobId: string, agentDir?: string): OracleJob | undefined
   return readJobFromDir(getJobDir(jobId, agentDir));
 }
 
-export interface ListJobsOptions {
+interface ListJobsOptions {
   agentDir?: string | undefined;
   cwd?: string;
   sessionId?: string | undefined;
@@ -201,8 +257,11 @@ export function listJobs(options: ListJobsOptions = {}): OracleJob[] {
   let entries: string[];
   try {
     entries = readdirSync(jobsRoot);
-  } catch {
-    return [];
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return [];
+    }
+    throw new Error(`Could not list Oracle jobs in ${jobsRoot}.`, { cause: error });
   }
 
   const jobs: OracleJob[] = [];
@@ -234,7 +293,7 @@ export function listJobs(options: ListJobsOptions = {}): OracleJob[] {
   return jobs;
 }
 
-export type JobLookupError =
+type JobLookupError =
   | { code: "job_not_found"; message: string }
   | { code: "ambiguous_job_id"; message: string; candidateJobIds: string[] };
 
@@ -306,7 +365,7 @@ export async function createJobRecord(
   await mkdir(artifactsDir, { recursive: true, mode: 0o700 });
 
   const promptPath = join(jobDir, "prompt.md");
-  await writeFile(promptPath, input.prompt, { mode: 0o600 });
+  await writeTextAtomic(promptPath, input.prompt);
 
   const now = new Date().toISOString();
   const derivedConversationId = normalizeConversationKey(input.chatUrl, input.conversationId);
@@ -350,5 +409,6 @@ export async function createJobRecord(
   };
 
   await writeJsonAtomic(getJobJsonPath(jobDir), job);
+  await syncDirectory(dirname(jobDir));
   return { job, jobDir };
 }

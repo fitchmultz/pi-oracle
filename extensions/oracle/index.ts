@@ -111,11 +111,11 @@ async function recentJobs(jobs: OracleJob[], limit: number) {
 
 async function cancelActiveJob(job: OracleJob) {
   const current = await reconcileDeadWorker(job);
-  const cancelled = !isTerminalStatus(current.status);
-  const finalJob = cancelled ? await cancelJob(job.id) : current;
+  const finalJob = isTerminalStatus(current.status) ? current : await cancelJob(job.id);
+  const cancelled = finalJob.status === "cancelled" && !isTerminalStatus(current.status);
   const text = cancelled
     ? `Cancelled Oracle job ${finalJob.id} (status: ${finalJob.status}).`
-    : `Oracle job ${current.id} is not cancellable (already ${current.status}).`;
+    : `Oracle job ${finalJob.id} is not cancellable (already ${finalJob.status}).`;
   return { text, job: finalJob, cancelled };
 }
 
@@ -132,6 +132,7 @@ async function markTerminalJobRead(
 export default function oracleExtension(pi: ExtensionAPI): void {
   let watcher: JobWatcher | undefined;
   let activeCtx: ExtensionContext | undefined;
+  let pruning: Promise<unknown> | undefined;
 
   const updateFooterStatus = (activeCount: number) => {
     if (activeCtx?.hasUI !== true) {
@@ -148,8 +149,12 @@ export default function oracleExtension(pi: ExtensionAPI): void {
   };
 
   const resetWatcher = async (ctx: ExtensionContext, scannedJobs?: readonly OracleJob[]) => {
-    watcher?.dispose();
+    const previous = watcher;
     activeCtx = ctx;
+    await previous?.dispose();
+    if (activeCtx !== ctx) {
+      return;
+    }
     const sessionId = ctx.sessionManager.getSessionId();
     watcher = new JobWatcher({
       sessionId,
@@ -183,15 +188,20 @@ export default function oracleExtension(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     const config = getConfig(ctx);
     const scannedJobs = listJobs({ includeAllProjects: true });
-    void pruneExpiredJobs(config, undefined, scannedJobs).catch(() => undefined);
+    pruning = pruneExpiredJobs(config, undefined, scannedJobs).catch((error: unknown) => {
+      console.error("Could not prune expired Oracle jobs:", error);
+    });
     await resetWatcher(ctx, scannedJobs);
   });
 
-  pi.on("session_shutdown", () => {
-    watcher?.dispose();
+  pi.on("session_shutdown", async () => {
+    const draining = watcher?.dispose();
     watcher = undefined;
     updateFooterStatus(0);
     activeCtx = undefined;
+    const pendingPrune = pruning;
+    pruning = undefined;
+    await Promise.allSettled([draining, pendingPrune]);
   });
 
   // Fallback when prompt templates are disabled (--expand-prompt-templates=false).
@@ -278,7 +288,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       for (const job of jobs) {
         rows.push({ ...jobStatus(job), ...jobOutcome(job) });
       }
-      return reply(formatStatusReport(ctx.cwd, jobs, config), { jobs: rows });
+      return reply(formatStatusReport(ctx.cwd, jobs, config, limit), { jobs: rows });
     },
   });
 
