@@ -8,6 +8,8 @@
 - `npm run check:size` checks bytes and physical lines, including the byte limit for the platform smoke Dockerfile. `npm run check:waivers` validates the standards record, tracked scopes, and any removal probes.
 - [Pi compatibility](../.github/workflows/pi-compatibility.yml) installs checksum-verified linters for `npm run check:static`, which runs [scripts/lint-workflows.sh](../scripts/lint-workflows.sh) alongside the repository checks. `npm run check:runtime` checks types and exercises each Pi host.
 
+`npm run test:unit` includes the platform smoke harness tests. `npm run test:runtime` exercises the installed Pi host. Node runs files in parallel, each in its own process. To split a local run across workers, build the worker first with `npm run build:worker`, then run `node --test --test-shard=1/2 "test/**/*.test.{ts,mjs}"` on one worker and `--test-shard=2/2` on the other.
+
 [.npmrc](../.npmrc) disables install scripts. Run `npm run build:worker` before packing locally. Bare `npm pack` skips the build hook. `npm run pack:check` rebuilds and verifies package contents; `npm run release:check` also runs the [platform smoke tests](platform-smoke.md).
 
 ## Pi host types
