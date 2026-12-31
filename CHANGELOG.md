@@ -2,10 +2,27 @@
 
 ## Unreleased
 
+## 0.7.64 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+
 - Project cleanup settings no longer delete other projects’ recent jobs.
 - Cancelling a job during launch keeps it cancelled. If a worker exits unexpectedly, Oracle removes the leftover upload archive and reports any cleanup failure.
 - Jobs report unreadable admission locks instead of waiting indefinitely.
 - Browser input preserves prompts that start with command-line flags.
+
+<!-- npm-release:unreleased:end -->
+
+- fix: upgrade agent-browser to 0.45.1 and close macOS watcher startup race (#152) ([977a0eb](https://github.com/fitchmultz/pi-oracle/commit/977a0eb901fc35394433c137e36073f8046fac63))
+
+### What's Changed
+
+- fix: upgrade agent-browser to 0.45.1 and close macOS watcher startup race by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/152
+- chore: adopt FitchHub standards v1.8 and Oxlint/Oxfmt v6.4 by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/153
+- chore: use yaml/unbash/parseArgs, drop 15s lock cutoff, and update .github workspace import by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/154
+- Protect Oracle job handoffs and pin release automation to one reviewed revision by @fitchmultz in https://github.com/fitchmultz/pi-oracle/pull/156
+
+**Full Changelog**: https://github.com/fitchmultz/pi-oracle/compare/v0.7.63...v0.7.64
 
 ## 0.7.63 - 2026-12-28
 
