@@ -436,27 +436,33 @@ await test("shared automation checkouts use the same revision as the release wor
   }
 });
 
-await test("release qualification cannot switch the automation checkout via an owner expression", async (t) => {
+await test("release qualification checks the automation destination and unresolved repository inputs", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-checkout-owner-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writePinFixture(root);
   const file = join(root, ".github", "workflows", "npm-release.yml");
-  await writeFile(
-    file,
-    [
-      "jobs:",
-      "  qualification:",
-      "    steps:",
-      `      - uses: actions/checkout@${VALID_COMMIT_SHA}`,
-      "        with:",
-      "          Repository: ${{ github.repository_owner }}/.github",
-      "          Ref: main",
-      "          path: automation",
-    ].join("\n"),
-  );
-  const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /npm-release\.yml:7: .*automation checkout ref/);
+  for (const [repository, path] of [
+    ["${{ github.repository_owner }}/.github", "automation"],
+    ["${{ github.repository_owner }}/.github", "${{ env.CHECKOUT_DIR }}"],
+    ["another/repository", "./automation/"],
+  ] as const) {
+    await writeFile(
+      file,
+      [
+        "jobs:",
+        "  qualification:",
+        "    steps:",
+        `      - uses: actions/checkout@${VALID_COMMIT_SHA}`,
+        "        with:",
+        `          Repository: ${repository}`,
+        "          Ref: main",
+        `          path: ${path}`,
+      ].join("\n"),
+    );
+    const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /npm-release\.yml:7: .*automation checkout ref/);
+  }
 });
 
 await test("scripts/check-pins.mjs rejects split release automation pins across workflows", async (t) => {

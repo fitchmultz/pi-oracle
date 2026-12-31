@@ -111,13 +111,17 @@ function actionInput(inputs, key) {
 
 /** @param {string} file @param {YAMLMap} inputs */
 function suppliesAutomation(file, inputs) {
-  // Qualification executes automation/scripts even if the repository is an expression.
-  return (
-    scalarString(actionInput(inputs, "repository"))?.trim().toLowerCase() ===
-      "fitchmultz/.github" ||
-    (file === ".github/workflows/npm-release.yml" &&
-      scalarString(actionInput(inputs, "path"))?.trim() === "automation")
-  );
+  const repository = scalarString(actionInput(inputs, "repository"))?.trim() ?? "";
+  if (repository.toLowerCase() === "fitchmultz/.github") {
+    return true;
+  }
+  if (file !== ".github/workflows/npm-release.yml") {
+    return false;
+  }
+  // Checkout resolves the destination against the workspace. The release runs
+  // automation/scripts there, and an expression cannot establish a different repo.
+  const path = scalarString(actionInput(inputs, "path"))?.trim() ?? "";
+  return repository.includes("${{") || resolve(path) === resolve("automation");
 }
 
 /** @param {Violation[]} out @returns {UsesChecker} */
