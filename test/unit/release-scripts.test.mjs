@@ -12,27 +12,33 @@ await test("release verification and doctor gate both platforms; real smoke defa
   await writeFile(
     join(cwd, "package.json"),
     JSON.stringify({
-      scripts: { ...pkg.scripts, "verify:oracle": "node scripts/platform-smoke.mjs verify" },
+      scripts: { ...pkg.scripts, "verify:oracle": "node scripts/verify.mjs" },
     }),
   );
   const probe = `
     import { appendFileSync } from "node:fs";
-    const [step, ...args] = process.argv.slice(2);
+    import { basename } from "node:path";
+    const args = process.argv.slice(2);
     const target = args.indexOf("--target");
     if (target !== -1) args[target + 1] = args[target + 1].split(",").sort().join(",");
-    appendFileSync("steps", [step, ...args].join(" ") + "\\n");
+    const step = [basename(process.argv[1], ".mjs"), ...args].join(" ");
+    appendFileSync("steps", step + "\\n");
     if (step === process.env.FAIL_STEP) process.exitCode = 1;
   `;
-  for (const script of ["platform-smoke", "oracle-real-smoke"]) {
+  for (const script of ["verify", "platform-smoke", "oracle-real-smoke"]) {
     await writeFile(join(cwd, "scripts", `${script}.mjs`), probe);
   }
   /** @type {[string, string, string[]][]} */
   const cases = [
     ["release:check", "verify", ["verify"]],
-    ["release:check", "doctor", ["verify", "doctor"]],
-    ["release:check", "", ["verify", "doctor", "run --target macos,ubuntu"]],
-    ["smoke:real", "", ["run --mode packed"]],
-    ["smoke:real:source", "", ["run --mode source"]],
+    ["release:check", "platform-smoke doctor", ["verify", "platform-smoke doctor"]],
+    [
+      "release:check",
+      "",
+      ["verify", "platform-smoke doctor", "platform-smoke run --target macos,ubuntu"],
+    ],
+    ["smoke:real", "", ["oracle-real-smoke run --mode packed"]],
+    ["smoke:real:source", "", ["oracle-real-smoke run --mode source"]],
   ];
   for (const [script, fail, expected] of cases) {
     await writeFile(join(cwd, "steps"), "");
