@@ -17,6 +17,8 @@ const LOCAL_USES_RE = /^\.\/[^\s@]+$/;
 const SHA_USES_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s@]+)?@[0-9a-f]{40}$/;
 const RELEASE_AUTOMATION_USES_RE =
   /^fitchmultz\/\.github\/\.github\/(?:workflows\/(?:npm-release(?:-[\w-]+)?|pi-compatibility|resolve-hosts)\.ya?ml|actions\/[^\s@]+)@/i;
+const RELEASE_PLAN_REF_RE = /^\$\{\{\s*needs\.plan\.outputs\.automation-ref\s*\}\}$/;
+const COMPATIBILITY_REF_RE = /^\$\{\{\s*inputs\.automation-ref\s*\}\}$/;
 const DOCKER_USES_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/;
 const IMAGE_DIGEST_RE = /^(?:docker:\/\/)?[^\s@]+@sha256:[0-9a-f]{64}$/;
 const PACKAGE_MANAGER_NPM_RE = /^npm@(\d+\.\d+\.\d+)$/;
@@ -32,7 +34,7 @@ const NPM_VALUE_FLAGS = new Set(
 /**
  * @typedef {{ file: string, line: number, message: string }} Violation
  * @typedef {{ line: number, text: string }} DockerfileInstruction
- * @typedef {(file: string, lc: LineCounter, pair: Pair) => void} UsesChecker
+ * @typedef {(file: string, lc: LineCounter, pair: Pair, owner: unknown) => void} UsesChecker
  */
 
 /** @param {string[]} argv @returns {{ help: true } | { help: false, root: string }} */
@@ -102,11 +104,72 @@ function validateUsesValue(uses) {
   return `action/workflow "${uses}" must be pinned to a full 40-character lowercase hex commit SHA`;
 }
 
+/** @param {YAMLMap} inputs @param {string} key @returns {unknown} */
+function actionInput(inputs, key) {
+  return inputs.items.findLast((entry) => scalarString(entry.key)?.toLowerCase() === key)?.value;
+}
+
+/** @param {string} file @param {YAMLMap} inputs */
+function suppliesAutomation(file, inputs) {
+  const repository = scalarString(actionInput(inputs, "repository"))?.trim() ?? "";
+  if (repository.toLowerCase() === "fitchmultz/.github") {
+    return true;
+  }
+  if (file !== ".github/workflows/npm-release.yml") {
+    return false;
+  }
+  // Either input can select the code run from automation/scripts at release time.
+  const path = scalarString(actionInput(inputs, "path"))?.trim() ?? "";
+  return (
+    repository.includes("${{") || path.includes("${{") || resolve(path) === resolve("automation")
+  );
+}
+
 /** @param {Violation[]} out @returns {UsesChecker} */
 function createUsesChecker(out) {
   /** @type {{ sha: string, file: string, line: number } | undefined} */
   let automationPin;
-  return (file, lc, pair) => {
+  /** @param {string} file @param {number} line @param {string} sha */
+  const checkAutomationPin = (file, line, sha) => {
+    automationPin ??= { sha, file, line };
+    if (sha !== automationPin.sha) {
+      fail(
+        out,
+        file,
+        line,
+        `release automation pin "${sha}" does not match "${automationPin.sha}" at ${automationPin.file}:${automationPin.line}; update together`,
+      );
+    }
+  };
+  /** @param {string} file @param {LineCounter} lc @param {YAMLMap} inputs @param {boolean} checkout */
+  const checkRef = (file, lc, inputs, checkout) => {
+    if (checkout && !suppliesAutomation(file, inputs)) {
+      return;
+    }
+    const ref = actionInput(inputs, checkout ? "ref" : "automation-ref");
+    if (!checkout && ref === undefined) {
+      return;
+    }
+    const refLine = nodeLine(lc, ref, nodeLine(lc, inputs, 1));
+    // Checkout recognizes a commit SHA after trimming ASCII whitespace only.
+    const raw = scalarString(ref) ?? "";
+    const value = checkout ? raw.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "") : raw;
+    const source =
+      !checkout && file === ".github/workflows/pi-compatibility.yml"
+        ? COMPATIBILITY_REF_RE
+        : RELEASE_PLAN_REF_RE;
+    if (/^[0-9a-f]{40}$/.test(value)) {
+      checkAutomationPin(file, refLine, value);
+    } else if (!source.test(value)) {
+      fail(
+        out,
+        file,
+        refLine,
+        `release automation ${checkout ? "checkout ref" : "input"} must use the shared commit SHA or the resolved automation-ref`,
+      );
+    }
+  };
+  return (file, lc, pair, owner) => {
     const line = nodeLine(lc, pair.value, nodeLine(lc, pair.key, 1));
     const uses = scalarString(pair.value)?.trim();
     if (uses === undefined) {
@@ -118,17 +181,15 @@ function createUsesChecker(out) {
       fail(out, file, line, error);
       return;
     }
+    const checkout = /^actions\/checkout@/i.test(uses);
     if (RELEASE_AUTOMATION_USES_RE.test(uses)) {
-      const sha = uses.slice(uses.lastIndexOf("@") + 1);
-      automationPin ??= { sha, file, line };
-      if (sha !== automationPin.sha) {
-        fail(
-          out,
-          file,
-          line,
-          `release automation pin "${sha}" does not match "${automationPin.sha}" at ${automationPin.file}:${automationPin.line}; update together`,
-        );
-      }
+      checkAutomationPin(file, line, uses.slice(uses.lastIndexOf("@") + 1));
+    } else if (!checkout && uses !== "./.github/workflows/pi-compatibility.yml") {
+      return;
+    }
+    const inputs = isMap(owner) ? owner.get("with", true) : undefined;
+    if (isMap(inputs)) {
+      checkRef(file, lc, inputs, checkout);
     }
   };
 }
@@ -183,7 +244,7 @@ function checkJobSteps(file, lc, stepsNode, fallbackLine, checkUses, out) {
   for (const step of stepsNode.items) {
     for (const pair of mappingPairs(file, lc, step, line, "step", out)) {
       if (scalarString(pair.key) === "uses") {
-        checkUses(file, lc, pair);
+        checkUses(file, lc, pair, step);
       }
     }
   }
@@ -201,7 +262,7 @@ function checkWorkflowJob(file, lc, job, checkUses, out) {
     const entryLine = nodeLine(lc, entry.key, keyLine);
     const key = scalarString(entry.key);
     if (key === "uses") {
-      checkUses(file, lc, entry);
+      checkUses(file, lc, entry, job.value);
     } else if (key === "steps") {
       checkJobSteps(file, lc, entry.value, entryLine, checkUses, out);
     } else if (key === "container") {

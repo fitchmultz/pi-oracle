@@ -401,13 +401,78 @@ await test("scripts/check-pins.mjs rejects unsupported workflow shapes", async (
   }
 });
 
+await test("shared automation checkouts use the same revision as the release workflows", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-checkout-pins-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const other = "c".repeat(40);
+  for (const [repository, ref, valid] of [
+    ["fitchmultz/.github", "${{ needs.plan.outputs.automation-ref }}", true],
+    ["FitchMultz/.GitHub", VALID_COMMIT_SHA, true],
+    ["fitchmultz/.github", `" ${VALID_COMMIT_SHA} "`, true],
+    ["fitchmultz/.github", `"\\u00a0${VALID_COMMIT_SHA}"`, false],
+    ["fitchmultz/.github", other, false],
+    ["FitchMultz/.GitHub", other, false],
+    ['"  FitchMultz/.GitHub  "', other, false],
+    ["fitchmultz/.github", "main", false],
+    ["fitchmultz/.github", "${{ needs.plan.outputs.source }}", false],
+    ["fitchmultz/.github", undefined, false],
+    ["fitchmultz/pi-oracle", "${{ needs.plan.outputs.source }}", true],
+  ] as const) {
+    const workflow = DEFAULT_WORKFLOW.replace(
+      `- uses: actions/checkout@${VALID_COMMIT_SHA}`,
+      [
+        `- uses: actions/checkout@${other}`,
+        "        with:",
+        `          Repository: ${repository}`,
+        ...(ref === undefined ? [] : [`          Ref: ${ref}`]),
+      ].join("\n"),
+    );
+    await writePinFixture(root, { workflow });
+    const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
+    assert.equal(result.status, valid ? 0 : 1, `${repository}@${String(ref)}: ${result.stderr}`);
+    if (!valid) {
+      assert.match(result.stderr, /automation/i);
+    }
+  }
+});
+
+await test("release qualification checks the automation destination and unresolved repository inputs", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-checkout-owner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writePinFixture(root);
+  const file = join(root, ".github", "workflows", "npm-release.yml");
+  for (const [repository, path] of [
+    ["${{ github.repository_owner }}/.github", "automation"],
+    ["${{ github.repository_owner }}/.github", "${{ env.CHECKOUT_DIR }}"],
+    ["another/repository", "${{ env.CHECKOUT_DIR }}"],
+    ["another/repository", "./automation/"],
+  ] as const) {
+    await writeFile(
+      file,
+      [
+        "jobs:",
+        "  qualification:",
+        "    steps:",
+        `      - uses: actions/checkout@${VALID_COMMIT_SHA}`,
+        "        with:",
+        `          Repository: ${repository}`,
+        "          Ref: main",
+        `          path: ${path}`,
+      ].join("\n"),
+    );
+    const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /npm-release\.yml:7: .*automation checkout ref/);
+  }
+});
+
 await test("scripts/check-pins.mjs rejects split release automation pins across workflows", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-pins-alignment-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writePinFixture(root);
   const differentCommit = "c".repeat(40);
   await writeFile(
-    join(root, ".github", "workflows", "pi-compatibility.yml"),
+    join(root, ".github", "workflows", "npm-release.yml"),
     [
       "jobs:",
       "  compatibility:",
@@ -415,14 +480,22 @@ await test("scripts/check-pins.mjs rejects split release automation pins across 
       "  publish:",
       "    steps:",
       `      - uses: fitchmultz/.github/.github/actions/npm-publish@${differentCommit}`,
+      "  checks:",
+      "    uses: ./.github/workflows/pi-compatibility.yml",
+      `    with: { AUTOMATION-REF: ${differentCommit} }`,
+      "  prepare:",
+      `    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@${VALID_COMMIT_SHA}`,
+      `    with: { automation-ref: ${differentCommit} }`,
       "",
     ].join("\n"),
   );
 
   const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /pi-compatibility\.yml:3: .*does not match.*ci\.yml:9/);
-  assert.match(result.stderr, /pi-compatibility\.yml:6: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:3: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:6: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:9: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:12: .*does not match.*ci\.yml:9/);
 });
 
 interface QualificationFixturePaths {
