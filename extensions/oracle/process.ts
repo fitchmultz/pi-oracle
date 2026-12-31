@@ -203,7 +203,7 @@ export type AcquireProcessLockResult =
   | { status: "held" }
   | { status: "unreadable"; path: string };
 
-async function lockStatus(path: string): Promise<LockStatus> {
+export async function lockStatus(path: string): Promise<LockStatus> {
   const owner = readLock(path);
   if (owner.state === "missing") {
     return "missing";

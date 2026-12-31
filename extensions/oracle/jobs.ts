@@ -2,7 +2,7 @@ import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { lstat, rm, watch, type FileChangeInfo } from "node:fs/promises";
+import { lstat, rename, rm, watch, type FileChangeInfo } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { scrubBrowserSubprocessEnv } from "./browser.ts";
@@ -23,8 +23,11 @@ import { syncDirectory } from "./persistence.ts";
 import {
   hasErrorCode,
   isLockHeld,
+  lockStatus,
+  releaseExclusiveProcessLock,
   stopTrackedWorker,
   trackedProcessState,
+  tryAcquireExclusiveProcessLock,
   workerStartToken,
 } from "./process.ts";
 
@@ -106,6 +109,14 @@ interface SpawnOptions {
   identityRetryMs?: number;
 }
 
+export class WorkerLaunchCancelledError extends Error {
+  constructor() {
+    super("Oracle worker launch cancelled.");
+  }
+}
+
+export class WorkerLaunchConflictError extends Error {}
+
 function workerEnvironment(options: SpawnOptions, nonce: string): NodeJS.ProcessEnv {
   return scrubBrowserSubprocessEnv({
     ...process.env,
@@ -117,9 +128,86 @@ function workerEnvironment(options: SpawnOptions, nonce: string): NodeJS.Process
   });
 }
 
+function pendingLaunchPath(jobDir: string): string {
+  return join(jobDir, "job.json.launch");
+}
+
+function launchLockPath(jobDir: string): string {
+  return join(jobDir, "launch.lock");
+}
+
+function unreadableLaunchLock(path: string): WorkerLaunchConflictError {
+  return new WorkerLaunchConflictError(`Oracle launch lock ${path} is unreadable or malformed.`);
+}
+
+// A paused launcher can outlive the grace interval. Serialize publication with
+// stale-job reconciliation, independently of the worker's own lifetime lock.
+async function withLaunchLock<T>(
+  jobDir: string,
+  run: () => Promise<T>,
+  onHeld?: () => T,
+): Promise<T> {
+  const path = launchLockPath(jobDir);
+  const result = await tryAcquireExclusiveProcessLock(path);
+  if (result.status === "unreadable") {
+    throw unreadableLaunchLock(result.path);
+  }
+  if (result.status === "held") {
+    if (onHeld) {
+      return onHeld();
+    }
+    throw new WorkerLaunchConflictError(`Oracle launch lock ${path} is held.`);
+  }
+  try {
+    return await run();
+  } finally {
+    await releaseExclusiveProcessLock(path, result.lock.nonce);
+  }
+}
+
+function readPendingLaunch(jobDir: string): OracleJob {
+  const job = readJobFromDir(jobDir);
+  if (isJobCancelRequested(jobDir)) {
+    throw new WorkerLaunchCancelledError();
+  }
+  if (!job || !isUnlaunched(job)) {
+    throw new WorkerLaunchConflictError(`Oracle job changed before worker launch: ${jobDir}`);
+  }
+  return job;
+}
+
+async function publishWorkerIdentity(
+  jobDir: string,
+  identity: { pid: number; startToken: string; nonce: string },
+): Promise<void> {
+  const current = readPendingLaunch(jobDir);
+  const pending = pendingLaunchPath(jobDir);
+  await writeJsonAtomic(
+    pending,
+    {
+      ...current,
+      workerPid: identity.pid,
+      workerStartToken: identity.startToken,
+      workerNonce: identity.nonce,
+      updatedAt: new Date().toISOString(),
+    } satisfies OracleJob,
+    { noClobber: true },
+  );
+  try {
+    // Cancel publishes its marker before removing the staged record. After this
+    // check, the rename either wins (so cancel sees the PID) or loses to that removal.
+    readPendingLaunch(jobDir);
+    await rename(pending, getJobJsonPath(jobDir));
+  } catch (error) {
+    await rm(pending, { force: true });
+    throw error;
+  }
+  await syncDirectory(jobDir);
+}
+
 /**
  * Spawns a detached worker process and records its verified `(pid, startToken, nonce)`
- * into `job.json` before returning so cancel and reconciliation always have verified process identity.
+ * into `job.json` before handing it off, unless cancellation wins and the child exits without starting.
  */
 export async function spawnDetachedWorker(
   workerScriptPath: string,
@@ -154,17 +242,10 @@ export async function spawnDetachedWorker(
     }
 
     const startToken = await workerStartToken(pid, options.signal, options.identityRetryMs);
-    const current = readJobFromDir(jobDir);
-    if (!current || !isUnlaunched(current)) {
-      throw new Error(`Oracle job changed before worker launch: ${jobDir}`);
+    await withLaunchLock(jobDir, () => publishWorkerIdentity(jobDir, { pid, startToken, nonce }));
+    if (isJobCancelRequested(jobDir)) {
+      throw new WorkerLaunchCancelledError();
     }
-    await writeJsonAtomic(getJobJsonPath(jobDir), {
-      ...current,
-      workerPid: pid,
-      workerStartToken: startToken,
-      workerNonce: nonce,
-      updatedAt: new Date().toISOString(),
-    } satisfies OracleJob);
     options.signal?.throwIfAborted();
     // The worker cannot claim the record until its launcher publishes the initial identity.
     await new Promise<void>((resolveStart, rejectStart) => {
@@ -175,10 +256,15 @@ export async function spawnDetachedWorker(
     }
     return { pid, startToken, nonce };
   } catch (error) {
-    // The child has not been handed off. Wait for its process and IPC channel to close
-    // before the caller can delete the job directory.
+    // Cancel may stop the child between publication and IPC startup. Preserve the
+    // cancelled record rather than sending dispatch down its failed-launch cleanup path.
+    const cancelled = isJobCancelRequested(jobDir);
+    // Join the child and its IPC channel before dispatch may delete the job directory.
     child.kill("SIGKILL");
     await closed;
+    if (cancelled && !(error instanceof WorkerLaunchCancelledError)) {
+      throw new WorkerLaunchCancelledError();
+    }
     throw error;
   } finally {
     if (child.connected) {
@@ -191,10 +277,22 @@ export async function spawnDetachedWorker(
 }
 
 export async function isJobWorkerAlive(job: OracleJob, agentDir?: string): Promise<boolean> {
-  return (
-    isStarting(job, getJobDir(job.id, agentDir)) ||
-    (await trackedProcessState(job.workerPid, job.workerStartToken)) !== "dead"
-  );
+  if (!isUnlaunched(job)) {
+    return (await trackedProcessState(job.workerPid, job.workerStartToken)) !== "dead";
+  }
+  const jobDir = getJobDir(job.id, agentDir);
+  if (isJobCancelRequested(jobDir)) {
+    return false;
+  }
+  if (Date.now() - Date.parse(job.createdAt) < LIVENESS_INTERVAL_MS) {
+    return true;
+  }
+  const path = launchLockPath(jobDir);
+  const status = await lockStatus(path);
+  if (status === "unreadable") {
+    throw unreadableLaunchLock(path);
+  }
+  return status === "held";
 }
 
 function isUnlaunched(job: OracleJob): boolean {
@@ -232,19 +330,22 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
   if (await isLockHeld(lockPath)) {
     return latest;
   }
-  return recordWorkerExit(latest, jobDir);
-}
-
-function isStarting(latest: OracleJob, jobDir: string): boolean {
-  return (
-    isUnlaunched(latest) &&
-    Date.now() - Date.parse(latest.createdAt) < LIVENESS_INTERVAL_MS &&
-    !isJobCancelRequested(jobDir)
+  if (!isUnlaunched(latest) || isJobCancelRequested(jobDir)) {
+    return recordWorkerExit(latest, jobDir);
+  }
+  return withLaunchLock(
+    jobDir,
+    () => recordWorkerExit(latest, jobDir),
+    () => readJobFromDir(jobDir) ?? latest,
   );
 }
 
 async function recordWorkerExit(latest: OracleJob, jobDir: string): Promise<OracleJob> {
   // Identity queries yield to other writers. Don't overwrite a completion or a new owner.
+  const cancelled = isJobCancelRequested(jobDir);
+  if (cancelled) {
+    await rm(pendingLaunchPath(jobDir), { force: true });
+  }
   const current = readJobFromDir(jobDir);
   if (!current) {
     return latest;
@@ -258,19 +359,7 @@ async function recordWorkerExit(latest: OracleJob, jobDir: string): Promise<Orac
     return current;
   }
 
-  const cancelled = isJobCancelRequested(jobDir);
-  const status = cancelled ? "cancelled" : "failed";
-  const now = new Date().toISOString();
-  const next: OracleJob = {
-    ...current,
-    status,
-    phase: status,
-    updatedAt: now,
-    completedAt: now,
-    error: cancelled ? "Cancelled by user." : workerExitError(current),
-  };
-  await writeJsonAtomic(getJobJsonPath(jobDir), next);
-  return next;
+  return finishWorkerExit(jobDir, current, cancelled);
 }
 
 export async function cancelJob(
@@ -290,18 +379,21 @@ export async function cancelJob(
   const pollMs = options.pollMs ?? 50;
   // Workers check the marker at startup and while running.
   await writeTextAtomic(getCancelMarkerPath(jobDir), `${new Date().toISOString()}\n`);
+  await rm(pendingLaunchPath(jobDir), { force: true });
+  const launched = readJobFromDir(jobDir) ?? job;
 
   if (
-    job.workerPid !== undefined &&
-    typeof job.workerStartToken === "string" &&
-    job.workerStartToken !== ""
+    !isTerminalStatus(launched.status) &&
+    launched.workerPid !== undefined &&
+    typeof launched.workerStartToken === "string" &&
+    launched.workerStartToken !== ""
   ) {
-    await stopTrackedWorker(job.workerPid, job.workerStartToken, pollMs, () =>
-      isTerminalStatus(readJobFromDir(jobDir)?.status ?? job.status),
+    await stopTrackedWorker(launched.workerPid, launched.workerStartToken, pollMs, () =>
+      isTerminalStatus(readJobFromDir(jobDir)?.status ?? launched.status),
     );
   }
 
-  return finishCancellation(jobDir, job);
+  return finishCancellation(jobDir, launched);
 }
 
 async function finishCancellation(jobDir: string, job: OracleJob): Promise<OracleJob> {
@@ -332,21 +424,29 @@ async function finishCancellation(jobDir: string, job: OracleJob): Promise<Oracl
     );
   }
 
-  let archiveWarning: string | undefined;
+  return finishWorkerExit(jobDir, current, true);
+}
+
+async function finishWorkerExit(
+  jobDir: string,
+  job: OracleJob,
+  cancelled: boolean,
+): Promise<OracleJob> {
+  const status = cancelled ? "cancelled" : "failed";
+  let message = cancelled ? "Cancelled by user." : workerExitError(job);
   try {
-    await removeRetainedArchive(current);
+    await removeRetainedArchive(job);
   } catch (error) {
-    archiveWarning = error instanceof Error ? error.message : String(error);
+    message += ` ${error instanceof Error ? error.message : String(error)}`;
   }
   const now = new Date().toISOString();
   const next: OracleJob = {
-    ...current,
-    status: "cancelled",
-    phase: "cancelled",
+    ...job,
+    status,
+    phase: status,
     updatedAt: now,
     completedAt: now,
-    error:
-      archiveWarning === undefined ? "Cancelled by user." : `Cancelled by user. ${archiveWarning}`,
+    error: message,
   };
   await writeJsonAtomic(getJobJsonPath(jobDir), next);
   return next;

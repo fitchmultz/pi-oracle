@@ -10,7 +10,6 @@ import { hasProviderAuthState, readProviderAuthMeta } from "./auth.ts";
 import { BrowserSession } from "./browser.ts";
 import { getOracleJobsDir, getOracleStatePath, getProviderSpec } from "./config.ts";
 import {
-  acquireExclusiveProcessLock,
   getAdmissionLockPath,
   getJobJsonPath,
   getWorkerLockPath,
@@ -20,7 +19,6 @@ import {
   listJobs,
   normalizeConversationKey,
   readJobFromDir,
-  releaseExclusiveProcessLock,
   removeRetainedArchive,
   writeJsonAtomic,
   writeTextAtomic,
@@ -28,6 +26,7 @@ import {
   type OracleJobPhase,
 } from "./jobs.ts";
 import { artifactsSchema } from "./job-store.ts";
+import { releaseExclusiveProcessLock, tryAcquireExclusiveProcessLock } from "./process.ts";
 import { chatgptDriver } from "./providers/chatgpt.ts";
 import { grokDriver } from "./providers/grok.ts";
 import type { ProviderDriver, ProviderRunResult } from "./providers/types.ts";
@@ -145,9 +144,12 @@ async function claimCapacitySlot(
     if (!(await hasCapacity(job))) {
       return false;
     }
-    const lock = await acquireExclusiveProcessLock(lockPath);
-    if (!lock) {
+    const result = await tryAcquireExclusiveProcessLock(lockPath);
+    if (result.status === "held") {
       return false;
+    }
+    if (result.status === "unreadable") {
+      throw new Error(`Oracle admission lock ${result.path} is unreadable or malformed.`);
     }
     try {
       // Every worker rechecks capacity and publishes "running" under the same lock.
@@ -161,7 +163,7 @@ async function claimCapacitySlot(
       await start();
       return true;
     } finally {
-      await releaseExclusiveProcessLock(lockPath, lock.nonce);
+      await releaseExclusiveProcessLock(lockPath, result.lock.nonce);
     }
   };
   while (!(await tryStart())) {
@@ -362,10 +364,13 @@ export async function runWorkerJob(
   }
 
   const lockPath = getWorkerLockPath(jobDir);
-  const lock = await acquireExclusiveProcessLock(lockPath);
-  if (!lock) {
-    // Another live worker already owns this job; exit without mutating job.json.
+  const result = await tryAcquireExclusiveProcessLock(lockPath);
+  if (result.status === "held") {
+    // Another worker may own this job; exit without mutating job.json.
     return readJobFromDir(jobDir) ?? initial;
+  }
+  if (result.status === "unreadable") {
+    throw new Error(`Oracle worker lock ${result.path} is unreadable or malformed.`);
   }
 
   try {
@@ -373,9 +378,9 @@ export async function runWorkerJob(
     if (isTerminalStatus(latestBeforeClaim.status)) {
       return latestBeforeClaim;
     }
-    return await runClaimedJob(jobDir, latestBeforeClaim, lock, options);
+    return await runClaimedJob(jobDir, latestBeforeClaim, result.lock, options);
   } finally {
-    await releaseExclusiveProcessLock(lockPath, lock.nonce);
+    await releaseExclusiveProcessLock(lockPath, result.lock.nonce);
   }
 }
 

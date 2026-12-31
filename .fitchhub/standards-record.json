@@ -3,37 +3,15 @@
   "standards": [
     {
       "slug": "agent-baseline",
-      "version": "v1.8",
-      "url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+      "version": "v1.9",
+      "url": "https://fitchhub.com/standards/agent-baseline/v1.9.md"
     },
     {
       "slug": "oxlint-oxfmt",
-      "version": "v6.4",
-      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+      "version": "v6.5",
+      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md"
     }
   ],
-  "waivers": [
-    {
-      "id": "tsconfig-skiplibcheck-genai",
-      "rule": "oxlint-oxfmt:4.2/skipLibCheck",
-      "scope": "tsconfig.json",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "expiresOn": "2027-06-30",
-      "reason": "Transitive dependency node_modules/@google/genai/dist/node/node.d.ts (via @earendil-works/pi-ai 1.12.0 -> @earendil-works/pi-coding-agent 1.12.0) references DOM globals RequestInfo, ErrorEvent, and HeadersInit absent from Node lib; adding DOM lib would pollute Node runtime types.",
-      "compensatingCheck": "Repository owns zero maintained .d.{ts,mts,cts} files (asserted in core tests) and runs packed-consumer checks on official and fork Pi hosts.",
-      "removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; ./node_modules/.bin/tsc --noEmit --skipLibCheck false -p tsconfig.json >/dev/null 2>&1 || exit 1"
-    },
-    {
-      "id": "first-party-fleet-reusable-workflows-main",
-      "rule": "agent-baseline:8/secret-reusable-workflow-sha-pin",
-      "scope": ".github/workflows",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "expiresOn": "2027-06-30",
-      "reason": "First-party fitchmultz/.github reusable release workflows (npm-release.yml and npm-version.yml) stay aligned at @main fleet-wide per pi-ecosystem policy and release-coverage automationRef receipt reuse; pinning to a commit SHA breaks PR receipt reuse across fleet updates.",
-      "compensatingCheck": "scripts/check-pins.mjs enforces full 40-char SHA pins on all third-party GitHub Actions, SHA-256 digests on container images, and restricts @main exclusively to first-party fitchmultz/.github/.github/workflows/*.yml callers, while fleet workflows self-checkout job.workflow_sha and propagate automation-ref."
-    }
-  ],
+  "waivers": [],
   "sizeOverrides": []
 }

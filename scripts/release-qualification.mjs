@@ -10,7 +10,8 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs as parseNodeArgs } from "node:util";
 
-const USE_PROCESS_GROUP = process.platform !== "win32";
+import { handleSmokeSignals, trackSmokeChild, USE_PROCESS_GROUP } from "./smoke-process.mjs";
+
 const SIGKILL_ESCALATION_MS = 5_000;
 
 /**
@@ -47,17 +48,6 @@ const SIGKILL_ESCALATION_MS = 5_000;
  *     env: Record<string, string>,
  *   ) => unknown,
  * }} AutomationApi
- *
- * @typedef {{
- *   child: import("node:child_process").ChildProcess,
- *   exited: Promise<void>,
- * }} TrackedChild
- *
- * @typedef {{
- *   activeChild: TrackedChild | undefined,
- *   interruptedExitCode: number | undefined,
- *   terminationPromise: Promise<void> | null,
- * }} QualificationState
  */
 
 const HEAVY_EVIDENCE_SUBDIRS = [
@@ -304,98 +294,10 @@ function pruneHeavyEvidence(runEvidenceRoot) {
 }
 
 /**
- * @param {import("node:child_process").ChildProcess} child
- * @param {NodeJS.Signals} signal
- */
-function signalChildTree(child, signal) {
-  if (USE_PROCESS_GROUP && child.pid !== undefined) {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {
-      // Fall through to direct child signal if the process group already exited.
-    }
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // Child may already have exited.
-  }
-}
-
-/**
- * @param {TrackedChild | undefined} tracked
- * @returns {Promise<void>}
- */
-async function terminateActiveChild(tracked) {
-  if (tracked === undefined) {
-    return;
-  }
-  signalChildTree(tracked.child, "SIGTERM");
-  const killTimer = setTimeout(() => {
-    signalChildTree(tracked.child, "SIGKILL");
-  }, SIGKILL_ESCALATION_MS);
-  killTimer.unref();
-  try {
-    await tracked.exited;
-  } finally {
-    clearTimeout(killTimer);
-  }
-}
-
-/**
- * @param {QualificationState} state
- * @returns {boolean}
- */
-function isInterrupted(state) {
-  return state.interruptedExitCode !== undefined;
-}
-
-/**
- * @param {string} smokeScript
- * @param {string} cwd
- * @param {Record<string, string>} env
- * @param {QualificationState} state
+ * @param {Awaited<ReturnType<typeof trackSmokeChild>["done"]>} outcome
  * @param {"official" | "fork"} flavor
- * @returns {Promise<void>}
  */
-async function runSmokeChild(smokeScript, cwd, env, state, flavor) {
-  if (isInterrupted(state)) {
-    return;
-  }
-
-  /** @type {{ code: number | null, signal: NodeJS.Signals | null, error?: Error }} */
-  const outcome = await new Promise((resolveOutcome) => {
-    const child = spawn(process.execPath, [smokeScript, "run", "--mode", "packed"], {
-      cwd,
-      env,
-      stdio: "inherit",
-      detached: USE_PROCESS_GROUP,
-    });
-    let settled = false;
-    /** @type {Promise<void>} */
-    const exited = new Promise((resolveExit) => {
-      /** @param {{ code: number | null, signal: NodeJS.Signals | null, error?: Error }} result */
-      const finish = (result) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (state.activeChild?.child === child) {
-          state.activeChild = undefined;
-        }
-        resolveExit(undefined);
-        resolveOutcome(result);
-      };
-      child.once("error", (error) => finish({ code: 1, signal: null, error }));
-      child.once("close", (code, signal) => finish({ code, signal }));
-    });
-    state.activeChild = { child, exited };
-  });
-
-  if (isInterrupted(state)) {
-    return;
-  }
+function checkSmokeOutcome(outcome, flavor) {
   if (outcome.error !== undefined) {
     throw outcome.error;
   }
@@ -423,66 +325,21 @@ async function qualify(options) {
   mkdirSync(options.tempRoot, { recursive: true });
 
   const runEvidenceRoot = mkdtempSync(join(options.evidenceRoot, "qual-"));
-  /** @type {string | undefined} */
-  let scratchRoot;
-  let cleanedUp = false;
-
-  /** @type {QualificationState} */
-  const state = {
-    activeChild: undefined,
-    interruptedExitCode: undefined,
-    terminationPromise: null,
-  };
-
-  const cleanup = () => {
-    if (cleanedUp) {
-      return;
-    }
-    cleanedUp = true;
-    try {
-      pruneHeavyEvidence(runEvidenceRoot);
-    } finally {
-      if (scratchRoot !== undefined) {
-        rmSync(scratchRoot, { recursive: true, force: true });
-      }
-    }
-  };
-
-  /** @param {number} exitCode */
-  const handleSignal = (exitCode) => {
-    if (state.interruptedExitCode !== undefined) {
-      return;
-    }
-    state.interruptedExitCode = exitCode;
-    process.exitCode = exitCode;
-    process.off("SIGINT", onSigInt);
-    process.off("SIGTERM", onSigTerm);
-    const finish = async () => {
-      await terminateActiveChild(state.activeChild);
-      cleanup();
-      process.exit(exitCode);
-    };
-    state.terminationPromise = finish();
-    state.terminationPromise.catch(() => {
-      cleanup();
-      process.exit(exitCode);
-    });
-  };
-  const onSigInt = () => handleSignal(130);
-  const onSigTerm = () => handleSignal(143);
-
-  process.on("SIGINT", onSigInt);
-  process.on("SIGTERM", onSigTerm);
-
+  const scratchRoot = mkdtempSync(join(options.tempRoot, "oracle-qual-"));
+  /** @type {ReturnType<typeof trackSmokeChild> | undefined} */
+  let activeChild;
+  const signals = handleSmokeSignals(async () => {
+    activeChild?.stop(SIGKILL_ESCALATION_MS);
+    await activeChild?.done;
+  });
   try {
-    scratchRoot = mkdtempSync(join(options.tempRoot, "oracle-qual-"));
     /** @type {readonly [flavor: "official" | "fork", target: string][]} */
     const hosts = [
       ["official", options.officialVersion],
       ["fork", options.forkDir],
     ];
     for (const [flavor, target] of hosts) {
-      if (isInterrupted(state)) {
+      if (signals.isInterrupted()) {
         break;
       }
       const env = validateEnvRecord(
@@ -490,17 +347,18 @@ async function qualify(options) {
         `isolatedEnvironment(${flavor})`,
       );
       const rawHost = await api.prepareHost(join(scratchRoot, flavor, "host"), flavor, target, env);
-      if (isInterrupted(state)) {
+      if (signals.isInterrupted()) {
         break;
       }
       const host = validatePreparedHost(rawHost, flavor);
       if (flavor === "fork") {
         assert.equal(host.provenanceRef, options.forkRef);
       }
-      await runSmokeChild(
-        smokeScript,
-        options.extensionDir,
-        {
+      const child = spawn(process.execPath, [smokeScript, "run", "--mode", "packed"], {
+        cwd: options.extensionDir,
+        stdio: "inherit",
+        detached: USE_PROCESS_GROUP,
+        env: {
           ...env,
           PI_HOST_CLI: host.cli,
           PI_COMPAT_EXPECTED_VERSION: host.version,
@@ -509,17 +367,21 @@ async function qualify(options) {
           PI_ORACLE_RELEASE_SHA256: candidate.sha256,
           PI_ORACLE_REAL_TEST_ARTIFACT_ROOT: join(runEvidenceRoot, flavor),
         },
-        state,
-        flavor,
-      );
+      });
+      activeChild = trackSmokeChild(child, 0, SIGKILL_ESCALATION_MS);
+      const outcome = await activeChild.done;
+      activeChild = undefined;
+      if (!signals.isInterrupted()) {
+        checkSmokeOutcome(outcome, flavor);
+      }
     }
   } finally {
-    process.off("SIGINT", onSigInt);
-    process.off("SIGTERM", onSigTerm);
-    if (state.terminationPromise !== null) {
-      await state.terminationPromise;
-    } else {
-      cleanup();
+    await signals.drain();
+    signals.dispose();
+    try {
+      pruneHeavyEvidence(runEvidenceRoot);
+    } finally {
+      rmSync(scratchRoot, { recursive: true, force: true });
     }
   }
 }
@@ -533,5 +395,5 @@ try {
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+  process.exitCode ??= 1;
 }

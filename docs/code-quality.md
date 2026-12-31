@@ -1,21 +1,26 @@
 # Engineering checks
 
-Follow the standards linked from [AGENTS.md](../AGENTS.md). The [standards record](../.fitchhub/standards-record.json) pins the adopted editions and records standing waivers. [package.json](../package.json) and [package-lock.json](../package-lock.json) own npm tool versions. The package scripts and executable configs for [Oxlint](../.oxlintrc.json), [Oxfmt](../.oxfmtrc.json), and [TypeScript](../tsconfig.json) define the checks. CI workflow runs record which checks ran and their results for the revision tested.
+[AGENTS.md](../AGENTS.md) links the current standards. The [standards record](../.fitchhub/standards-record.json) pins the adopted editions. [package.json](../package.json) and [package-lock.json](../package-lock.json) own tool versions.
 
 ## Verification
 
-- `npm run verify:oracle` checks formatting, type-aware lint, file sizes, and waivers; builds the worker; and checks types, tests, smoke tooling, and packed contents.
-- `npm run check:size` runs the [file-size guard](../tools/check-size.sh).
-- `npm run check:waivers` runs `node tools/check-waivers.mjs --probe` to validate the standards record, reject expired waivers, and run the configured removal probes to detect stale waivers.
-- [scripts/lint-workflows.sh](../scripts/lint-workflows.sh) runs `actionlint`, ShellCheck on tracked `.sh` scripts, and the pin checker. The `actionlint` compatibility exception for `concurrency.queue: max` is scoped to `npm-version.yml`.
-- `node scripts/check-pins.mjs` checks full commit SHA pins for third-party GitHub Actions and SHA-256 digests for container images. It enforces the first-party `@main` exception recorded below.
-- [Pi compatibility CI](../.github/workflows/pi-compatibility.yml) gates `compatibility` with `needs: workflow-lint`, so workflow, shell, and pin checks must pass before merge. The fleet compatibility workflow runs `npm run check:static` for repository checks and `npm run check:runtime` against each Pi target.
+- `npm run verify:oracle` checks formatting, type-aware lint, file sizes, waivers, and pins; builds the worker; and checks types, tests, smoke tooling, and packed contents. [Oxlint](../.oxlintrc.json) pairs its native TypeScript rule with [compiler-comments.mjs](../compiler-comments.mjs) to catch compiler directives in checked JavaScript and spellings the native rule misses.
+- `npm run check:size` checks bytes and physical lines, including the byte limit for the platform smoke Dockerfile. `npm run check:waivers` validates the standards record, tracked scopes, and any removal probes.
+- [Pi compatibility](../.github/workflows/pi-compatibility.yml) installs checksum-verified linters for `npm run check:static`, which runs [scripts/lint-workflows.sh](../scripts/lint-workflows.sh) alongside the repository checks. `npm run check:runtime` checks types and exercises each Pi host.
 
-[.npmrc](../.npmrc) sets `ignore-scripts=true` by default. Run `npm run build:worker` before packing locally, `npm run pack:check` to verify package contents, or `npm run release:check` for release verification. Bare `npm pack` does not run the build hook under this policy.
+[.npmrc](../.npmrc) disables install scripts. Run `npm run build:worker` before packing locally. Bare `npm pack` skips the build hook. `npm run pack:check` rebuilds and verifies package contents; `npm run release:check` also runs the [platform smoke tests](platform-smoke.md).
 
-## Standing waivers
+## Pi host types
 
-The standards record is the source of truth for each waiver's approved scope, rationale, compensating checks, approval, and expiry or removal condition:
+Oracle ships extension source, prompts, and a bundled worker, with no public library declarations. [tsconfig.json](../tsconfig.json) checks all maintained TypeScript and JavaScript under Node globals and maps `pi-ai` to the extension view supplied by Pi. It overrides the [strict base](../tsconfig.base.json) with `skipLibCheck: true` for two upstream declaration conflicts:
 
-- `tsconfig-skiplibcheck-genai`: Transitive Google GenAI declarations use browser globals that the Node TypeScript project does not provide. The core tests enforce that the repository tracks no maintained `.d.ts`, `.d.mts`, or `.d.cts` files, and packed-consumer checks exercise both Pi hosts.
-- `first-party-fleet-reusable-workflows-main`: [npm-release.yml](../.github/workflows/npm-release.yml) propagates `automation-ref` across its release jobs so qualification can reuse receipts for the same fleet revision. [npm-version.yml](../.github/workflows/npm-version.yml) invokes `npm-release-bump.yml@main` directly. The approved standing waiver in the [standards record](../.fitchhub/standards-record.json) covers both workflows; the pin checker still enforces immutable third-party action and container references.
+- `@earendil-works/pi-coding-agent` 1.12.0, `dist/core/tools/find.d.ts:7`: Node 26 types do not export `path.PlatformPath` (TS2694).
+- `@google/genai` 3.6.1, `dist/node/node.d.ts`: `RequestInfo` (TS2552, lines 5860, 5869, and 10558) and `HeadersInit` (TS2304, line 15867) require browser declarations absent from this host.
+
+[Core tests](../test/unit/core.test.ts) reject maintained declaration files, including hidden files in source snapshots without Git metadata. Packed checks load Oracle in official Pi and Fitch Pi. On SDK updates, run `npm run typecheck -- --skipLibCheck false` and remove the override when clean. Do not add DOM globals to the Node project.
+
+## Release workflows
+
+Update all `fitchmultz/.github` release and compatibility calls together. [The pin checker](../scripts/check-pins.mjs) requires full commit SHAs, rejects split automation revisions, and checks container digests. [Release qualification](../.github/workflows/npm-release.yml) uses the plan's `automation-ref` through publication.
+
+[Version reconciliation](../.github/workflows/npm-version.yml) needs `concurrency.queue: max` to preserve pending runs. [actionlint 1.7.12 lacks this key](https://github.com/rhysd/actionlint/pull/654). The workflow lint script validates the queue and cancellation settings and accepts only that one diagnostic on the validated line. Remove the filter when unmodified actionlint accepts the workflow.

@@ -69,6 +69,7 @@ import {
   reconcileDeadWorker,
   releaseExclusiveProcessLock,
   resolveJobByIdOrPrefix,
+  spawnDetachedWorker,
   tryAcquireExclusiveProcessLock,
   writeJsonAtomic,
   writeTextAtomic,
@@ -346,6 +347,7 @@ await test("jobs verify process start token (PID reuse safety), handle missing-P
   const reconciled = await reconcileDeadWorker(runningJob);
   assert.equal(reconciled.status, "failed");
   assert.match(reconciled.error ?? "", /exited unexpectedly/i);
+  assert.equal(existsSync(externalArchive), false, "reconciliation must remove the archive");
 
   const cleanedA = await cleanJobDir(jobA.id);
   assert.equal(cleanedA.removed, true);
@@ -428,6 +430,117 @@ await test("jobs verify process start token (PID reuse safety), handle missing-P
   } satisfies OracleJob);
   assert.equal(await pruneExpiredJobs(DEFAULT_ORACLE_CONFIG), 1);
   assert.equal(readJob(oldJob.id), undefined);
+});
+
+await test("dead-worker reconciliation records a retained archive cleanup warning", async (t) => {
+  await using cleanup = new AsyncDisposableStack();
+  const root = await mkdtemp(join(tmpdir(), "oracle-reconcile-archive-"));
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  const archivePath = join(root, "retained-context.tar.zst");
+  await writeFile(archivePath, "context");
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "Check cleanup failure",
+    archivePath,
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  await writeTextAtomic(getCancelMarkerPath(jobDir), "\n");
+
+  const remove = fs.rm;
+  t.mock.method(
+    fs,
+    "rm",
+    (path: Parameters<typeof remove>[0], options?: Parameters<typeof remove>[1]) =>
+      path === archivePath
+        ? Promise.reject(Object.assign(new Error("Permission denied"), { code: "EACCES" }))
+        : remove(path, options),
+  );
+  syncBuiltinESMExports();
+  cleanup.defer(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const reconciled = await reconcileDeadWorker(job);
+  assert.equal(reconciled.status, "cancelled");
+  assert.match(
+    reconciled.error ?? "",
+    /^Cancelled by user\. Could not remove retained Oracle archive/,
+  );
+  assert.deepEqual(readJob(job.id), reconciled);
+  assert.equal(existsSync(archivePath), true);
+});
+
+await test("a paused launcher survives reconciliation but cannot overwrite cancellation", async (t) => {
+  await using cleanup = new AsyncDisposableStack();
+  const root = await mkdtemp(join(tmpdir(), "oracle-cancel-launch-"));
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "Cancel during launch",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  const stale = { ...job, createdAt: new Date(0).toISOString() };
+  await writeJsonAtomic(getJobJsonPath(jobDir), stale);
+  const workerPath = join(root, "waiting-worker.mjs");
+  await writeFile(
+    workerPath,
+    'process.once("message", () => process.exit(0));\nprocess.once("disconnect", () => process.exit(0));\n',
+  );
+
+  const rename = fs.rename;
+  const paused = Promise.withResolvers<{ pid: number; startToken: string }>();
+  const resume = Promise.withResolvers<undefined>();
+  let intercepted = false;
+  t.mock.method(
+    fs,
+    "rename",
+    async (from: Parameters<typeof rename>[0], to: Parameters<typeof rename>[1]) => {
+      if (!intercepted && to === getJobJsonPath(jobDir)) {
+        intercepted = true;
+        const record = parseRecord(await readFile(from, "utf8"));
+        const pid = record["workerPid"];
+        const startToken = record["workerStartToken"];
+        assert.ok(typeof pid === "number");
+        assert.ok(typeof startToken === "string");
+        paused.resolve({ pid, startToken });
+        await resume.promise;
+      }
+      return rename(from, to);
+    },
+  );
+  syncBuiltinESMExports();
+  cleanup.defer(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const launching = spawnDetachedWorker(workerPath, jobDir);
+  const settledLaunch = Promise.allSettled([launching]);
+  cleanup.defer(async () => {
+    resume.resolve(undefined);
+    await settledLaunch;
+  });
+  const identity = await Promise.race([
+    paused.promise,
+    launching.then(() => assert.fail("launcher never reached its job.json rename")),
+  ]);
+  assert.equal(readJob(job.id)?.workerPid, undefined);
+  assert.equal(
+    await isJobWorkerAlive(stale),
+    true,
+    "a publishing job still occupies its queue slot",
+  );
+  assert.equal((await reconcileDeadWorker(stale)).status, "queued");
+  const cancelled = await cancelJob(job.id);
+  assert.equal(cancelled.status, "cancelled");
+  resume.resolve(undefined);
+  await settledLaunch;
+  assert.deepEqual(readJob(job.id), cancelled);
+  await assert.rejects(launching, /Oracle worker launch cancelled/);
+  assert.equal(await isTrackedProcessAlive(identity.pid, identity.startToken), false);
 });
 
 await test("session startup can share one scanned job snapshot across pruning and watching", async (t) => {

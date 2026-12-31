@@ -20,6 +20,18 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs as parseNodeArgs } from "node:util";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import config from "../platform-smoke.config.mjs";
+import {
+  authEnvNamesForProvider,
+  resolveSmokeModel,
+  resolveSmokeProvider,
+  truthyEnv as truthy,
+} from "./platform-smoke/provider-policy.mjs";
+import {
+  handleSmokeSignals,
+  stopSmokeChildren,
+  trackSmokeChild,
+  USE_PROCESS_GROUP,
+} from "./smoke-process.mjs";
 
 const DEFAULT_PROVIDER = config.realSmoke.defaultProvider;
 const DEFAULT_MODEL = config.realSmoke.defaultModel;
@@ -31,55 +43,17 @@ const EXPECTED_PI_VERSION =
     "@earendil-works/pi-coding-agent"
   ];
 const PACKAGE_NAME = "pi-oracle";
-const USE_PROCESS_GROUP = process.platform !== "win32";
 const REAP_SIGKILL_MS = 3_000;
 
-/** @typedef {{ child: import("node:child_process").ChildProcess, exited: Promise<void> }} TrackedChild */
-/** @type {Set<TrackedChild>} */
+/** @type {Set<ReturnType<typeof trackSmokeChild>>} */
 const activeChildren = new Set();
-let interrupted = false;
+const signals = handleSmokeSignals(reapActiveChildren);
 
-function isInterrupted() {
-  return interrupted;
-}
+const { isInterrupted } = signals;
 
 /** @param {string} filePath @param {unknown} value */
 function writeJson(filePath, value) {
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
-}
-
-/** @param {import("node:child_process").ChildProcess} child @param {NodeJS.Signals} signal */
-function safeKill(child, signal) {
-  if (USE_PROCESS_GROUP && child.pid !== undefined) {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {
-      // Fall through to direct child signal if the process group already exited.
-    }
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // Child may have already exited.
-  }
-}
-
-/** @param {import("node:child_process").ChildProcess} child @returns {TrackedChild} */
-function trackChild(child) {
-  /** @type {Promise<void>} */
-  const exited = new Promise((resolveExit) => {
-    const onDone = () => {
-      activeChildren.delete(tracked);
-      resolveExit(undefined);
-    };
-    child.once("close", onDone);
-    child.once("error", onDone);
-  });
-  /** @type {TrackedChild} */
-  const tracked = { child, exited };
-  activeChildren.add(tracked);
-  return tracked;
 }
 
 /**
@@ -144,11 +118,6 @@ function env(name) {
   return value === "" ? undefined : value;
 }
 
-/** @param {string | undefined} value */
-function truthy(value) {
-  return ["1", "true", "yes", "on"].includes((value ?? "").toLowerCase());
-}
-
 /** @param {string | number | undefined} value @param {string} label */
 function positiveTimeoutMs(value, label) {
   const timeoutMs = Number(value ?? DEFAULT_TIMEOUT_MS);
@@ -166,56 +135,21 @@ function invocation(command, args) {
     : { command: process.execPath, args: [selectedCli, ...args] };
 }
 
-/** @param {string} command @returns {Promise<boolean>} */
-function commandExists(command) {
-  if (interrupted) {
-    return Promise.resolve(false);
+/** @param {string} command */
+async function commandExists(command) {
+  if (isInterrupted()) {
+    return false;
   }
-  return new Promise((resolvePromise) => {
-    const cli = invocation(command, ["--version"]);
-    let settled = false;
-    const child = spawn(cli.command, cli.args, { stdio: "ignore", detached: USE_PROCESS_GROUP });
-    trackChild(child);
-    /** @param {boolean} result */
-    const finish = (result) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(result);
-    };
-    const timer = setTimeout(() => {
-      safeKill(child, "SIGKILL");
-      finish(false);
-    }, COMMAND_PROBE_TIMEOUT_MS);
-    child.on("error", () => finish(false));
-    child.on("exit", (code) => finish(code === 0));
-  });
-}
-
-/** @param {string} provider */
-function authEnvNamesForProvider(provider) {
-  /** @type {Record<string, readonly string[]>} */
-  const keys = config.realSmoke.authEnvByProvider;
-  // The remaining keys are checked locally but not forwarded to Crabbox.
-  /** @type {Record<string, readonly string[]>} */
-  const localKeys = {
-    opencode: ["OPENCODE_API_KEY"],
-    cloudflare: ["CLOUDFLARE_API_KEY"],
-    xiaomi: ["XIAOMI_API_KEY"],
-  };
-  return keys[provider] ?? localKeys[provider] ?? [];
-}
-
-function smokeProvider() {
-  const provider = env("PI_ORACLE_REAL_TEST_PROVIDER") ?? DEFAULT_PROVIDER;
-  if (provider.toLowerCase() === "openrouter") {
-    throw new Error(
-      "OpenRouter is unsupported by pi-oracle repository policy. Set PI_ORACLE_REAL_TEST_PROVIDER to a supported Pi provider.",
-    );
+  const cli = invocation(command, ["--version"]);
+  const child = spawn(cli.command, cli.args, { stdio: "ignore", detached: USE_PROCESS_GROUP });
+  const tracked = trackSmokeChild(child, COMMAND_PROBE_TIMEOUT_MS, 0);
+  activeChildren.add(tracked);
+  try {
+    const { code, error, timedOut } = await tracked.done;
+    return !timedOut && error === undefined && code === 0;
+  } finally {
+    activeChildren.delete(tracked);
   }
-  return provider;
 }
 
 async function checkCommands() {
@@ -235,12 +169,16 @@ async function checkCommands() {
 }
 
 async function doctor() {
-  const provider = smokeProvider();
-  const model = env("PI_ORACLE_REAL_TEST_MODEL") ?? DEFAULT_MODEL;
+  const provider = resolveSmokeProvider();
+  const model = resolveSmokeModel();
   const failures = await checkCommands();
+  if (isInterrupted()) {
+    return;
+  }
   const warnings = [];
-  const authEnvNames = authEnvNamesForProvider(provider);
-  if (truthy(env("PI_ORACLE_REAL_TEST_MODEL_AGENT"))) {
+  const authEnvNames = authEnvNamesForProvider(provider, config, true);
+  const modelAgent = truthy(env("PI_ORACLE_REAL_TEST_MODEL_AGENT"));
+  if (modelAgent) {
     if (authEnvNames.length === 0) {
       warnings.push(
         `No known API-key env mapping for provider ${provider}; pi may still work if that provider is configured another way.`,
@@ -267,92 +205,67 @@ async function doctor() {
 }
 
 /** @param {string} command @param {string[]} args @param {CommandOptions} options @returns {Promise<CommandResult>} */
-function runCommand(command, args, options) {
+async function runCommand(command, args, options) {
   const timeoutMs = positiveTimeoutMs(options.timeoutMs, "command timeout");
-  if (interrupted) {
-    return Promise.resolve({
+  if (isInterrupted()) {
+    return {
       code: null,
       signal: "SIGTERM",
       timedOut: false,
       stoppedAfterCondition: false,
       stdout: "",
       stderr: "",
-    });
+    };
   }
-  return new Promise((resolvePromise) => {
-    const cli = invocation(command, args);
-    const child = spawn(cli.command, cli.args, {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: USE_PROCESS_GROUP,
-    });
-    trackChild(child);
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let stoppedAfterCondition = false;
-    let stopping = false;
-    /** @type {NodeJS.Timeout | undefined} */
-    let killTimer;
-    const stopChild = () => {
-      if (stopping) {
-        return;
-      }
-      stopping = true;
-      clearInterval(conditionTimer);
-      safeKill(child, "SIGTERM");
-      killTimer = setTimeout(() => safeKill(child, "SIGKILL"), 2_000);
-      killTimer.unref();
-    };
-    const clearTimers = () => {
-      clearTimeout(timer);
-      clearInterval(conditionTimer);
-      clearTimeout(killTimer);
-      killTimer = undefined;
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stopChild();
-    }, timeoutMs);
-    const { until } = options;
-    const conditionTimer = until
-      ? setInterval(() => {
-          try {
-            if (until()) {
-              stoppedAfterCondition = true;
-              stopChild();
-            }
-          } catch {
-            // Keep running; caller validates artifacts after exit.
-          }
-        }, 500)
-      : undefined;
-    conditionTimer?.unref();
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (/** @type {string} */ c) => {
-      stdout += c;
-    });
-    child.stderr.on("data", (/** @type {string} */ c) => {
-      stderr += c;
-    });
-    child.on("error", (error) => {
-      clearTimers();
-      resolvePromise({
-        code: 1,
-        signal: undefined,
-        timedOut,
-        stoppedAfterCondition,
-        stdout,
-        stderr: `${stderr}${error.stack ?? error.message}\n`,
-      });
-    });
-    child.on("close", (code, signal) => {
-      clearTimers();
-      resolvePromise({ code, signal, timedOut, stoppedAfterCondition, stdout, stderr });
-    });
+  const cli = invocation(command, args);
+  const child = spawn(cli.command, cli.args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: USE_PROCESS_GROUP,
   });
+  const tracked = trackSmokeChild(child, timeoutMs, 2_000);
+  activeChildren.add(tracked);
+  let stdout = "";
+  let stderr = "";
+  let stoppedAfterCondition = false;
+  const { until } = options;
+  const conditionTimer = until
+    ? setInterval(() => {
+        try {
+          if (until()) {
+            stoppedAfterCondition = true;
+            clearInterval(conditionTimer);
+            tracked.stop(2_000);
+          }
+        } catch {
+          // Keep running; caller validates artifacts after exit.
+        }
+      }, 500)
+    : undefined;
+  conditionTimer?.unref();
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (/** @type {string} */ c) => {
+    stdout += c;
+  });
+  child.stderr.on("data", (/** @type {string} */ c) => {
+    stderr += c;
+  });
+  try {
+    const { code, signal, error, timedOut } = await tracked.done;
+    return {
+      code: error === undefined ? code : 1,
+      signal: error === undefined ? signal : undefined,
+      timedOut,
+      stoppedAfterCondition,
+      stdout,
+      stderr: error === undefined ? stderr : `${stderr}${error.stack ?? error.message}\n`,
+    };
+  } finally {
+    clearInterval(conditionTimer);
+    activeChildren.delete(tracked);
+  }
 }
 
 /** @param {string} dir @param {string} name @param {CommandResult} result */
@@ -442,8 +355,8 @@ function piCommand() {
   return env("PI_HOST_CLI") ?? "pi";
 }
 
-/** @param {Model & { runDir: string }} options @returns {Promise<Project>} */
-async function preparePackedProject({ runDir, provider, model }) {
+/** @param {Model & { runDir: string, tmpRoot: string }} options @returns {Promise<Project>} */
+async function preparePackedProject({ runDir, tmpRoot, provider, model }) {
   const installDir = join(runDir, "packed-install");
   const packDir = join(installDir, "pack");
   const piProject = join(installDir, "pi-project");
@@ -493,7 +406,11 @@ async function preparePackedProject({ runDir, provider, model }) {
     projectEnv,
   );
   /** @type {NodeJS.ProcessEnv} */
-  const offlineEnv = { ...process.env, PI_OFFLINE: "1" };
+  const offlineEnv = {
+    ...process.env,
+    PI_OFFLINE: "1",
+    PI_CODING_AGENT_DIR: join(tmpRoot, "packed-install-agent"),
+  };
   delete offlineEnv["PI_ORACLE_DATA_DIR"];
   delete offlineEnv["PI_ORACLE_JOBS_DIR"];
   const piRun = { cwd: piProject, env: offlineEnv, timeoutMs: 120_000 };
@@ -829,31 +746,14 @@ async function checkSymlinkEscape(fixture, tmpRoot, assert) {
   );
 }
 
-async function reapActiveChildren() {
-  const children = [...activeChildren];
-  if (children.length === 0) {
-    return;
-  }
-  for (const { child } of children) {
-    safeKill(child, "SIGTERM");
-  }
-  const killTimer = setTimeout(() => {
-    for (const { child } of children) {
-      safeKill(child, "SIGKILL");
-    }
-  }, REAP_SIGKILL_MS);
-  killTimer.unref();
-  try {
-    await Promise.allSettled(children.map(({ exited }) => exited));
-  } finally {
-    clearTimeout(killTimer);
-  }
+function reapActiveChildren() {
+  return stopSmokeChildren(activeChildren, REAP_SIGKILL_MS);
 }
 
 /** @param {string} mode */
 async function run(mode) {
-  const provider = smokeProvider();
-  const model = env("PI_ORACLE_REAL_TEST_MODEL") ?? DEFAULT_MODEL;
+  const provider = resolveSmokeProvider();
+  const model = resolveSmokeModel();
   const timeoutMs = positiveTimeoutMs(
     env("PI_ORACLE_REAL_TEST_TIMEOUT_MS"),
     "PI_ORACLE_REAL_TEST_TIMEOUT_MS",
@@ -868,46 +768,6 @@ async function run(mode) {
   mkdirSync(runDir, { recursive: true });
   /** @type {string | undefined} */
   let tmpRoot;
-  let cleanedUp = false;
-  /** @type {Promise<void> | null} */
-  let terminationPromise = null;
-  const getTerminationPromise = () => terminationPromise;
-  const cleanupTmp = () => {
-    if (cleanedUp) {
-      return;
-    }
-    cleanedUp = true;
-    if (tmpRoot !== undefined && !truthy(env("PI_ORACLE_REAL_TEST_KEEP_TMP"))) {
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  };
-  /** @param {number} exitCode */
-  const handleSignal = (exitCode) => {
-    if (interrupted) {
-      return;
-    }
-    interrupted = true;
-    process.exitCode = exitCode;
-    process.off("SIGINT", onSigInt);
-    process.off("SIGTERM", onSigTerm);
-    const finish = async () => {
-      try {
-        await reapActiveChildren();
-      } finally {
-        cleanupTmp();
-      }
-      process.exit(exitCode);
-    };
-    terminationPromise = finish();
-    terminationPromise.catch(() => {
-      cleanupTmp();
-      process.exit(exitCode);
-    });
-  };
-  const onSigInt = () => handleSignal(130);
-  const onSigTerm = () => handleSignal(143);
-  process.on("SIGINT", onSigInt);
-  process.on("SIGTERM", onSigTerm);
   /** @type {SmokeAssert} */
   function assert(id, condition, message) {
     assertions.push({ id, ok: condition, ...(condition ? {} : { error: message }) });
@@ -923,7 +783,7 @@ async function run(mode) {
     tmpRoot = mkdtempSync(join(tmpdir(), "pi-oracle-real-smoke-"));
     const prepared =
       mode === "packed"
-        ? await preparePackedProject({ runDir, provider, model })
+        ? await preparePackedProject({ runDir, tmpRoot, provider, model })
         : prepareSourceProject({ provider, model });
     if (isInterrupted()) {
       return;
@@ -966,14 +826,10 @@ async function run(mode) {
       process.exitCode = 1;
     }
   } finally {
-    process.off("SIGINT", onSigInt);
-    process.off("SIGTERM", onSigTerm);
-    const pendingTermination = getTerminationPromise();
-    if (pendingTermination !== null) {
-      await pendingTermination;
-    } else {
-      await reapActiveChildren();
-      cleanupTmp();
+    await signals.drain();
+    await reapActiveChildren();
+    if (tmpRoot !== undefined && !truthy(env("PI_ORACLE_REAL_TEST_KEEP_TMP"))) {
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   }
 }
@@ -991,6 +847,11 @@ try {
     process.exitCode = 1;
   }
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+  if (!isInterrupted()) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+} finally {
+  await signals.drain();
+  signals.dispose();
 }

@@ -40,6 +40,8 @@ import {
   resolveJobByIdOrPrefix,
   spawnDetachedWorker,
   tryAcquireExclusiveProcessLock,
+  WorkerLaunchCancelledError,
+  WorkerLaunchConflictError,
   type CreateJobInput,
   type OracleJob,
 } from "./jobs.ts";
@@ -542,7 +544,12 @@ async function dispatch(
     }
     spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir, { signal });
   } catch (error) {
-    await removeJobDir(jobDir);
+    if (error instanceof WorkerLaunchCancelledError) {
+      return abortedResponse();
+    }
+    if (!(error instanceof WorkerLaunchConflictError)) {
+      await removeJobDir(jobDir);
+    }
     if (isAborted(signal)) {
       return abortedResponse();
     }

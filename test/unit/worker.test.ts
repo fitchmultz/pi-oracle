@@ -16,6 +16,7 @@ import {
   acquireExclusiveProcessLock,
   cancelJob,
   createJobRecord,
+  getAdmissionLockPath,
   getCancelMarkerPath,
   getJobJsonPath,
   getProcessIdentity,
@@ -87,7 +88,7 @@ for (const { platform, recover, queries } of [
 
       const pidsDuringLookup: (number | undefined)[] = [];
       const ticks = "639000000000000001";
-      mockStartTokenQuery(t, platform, async () => {
+      const lookup = mockStartTokenQuery(t, platform, async () => {
         pidsDuringLookup.push(readJob(job.id, root)?.workerPid);
         if (pidsDuringLookup.length === 1 || !recover) {
           throw new Error("creation-time query failed");
@@ -123,7 +124,12 @@ for (const { platform, recover, queries } of [
         assert.equal(existsSync(started), false);
         assert.deepEqual(readJob(job.id, root), JSON.parse(JSON.stringify(job)));
       }
-      assert.deepEqual(pidsDuringLookup, Array(queries).fill(undefined));
+      // Only a verified child can advance to taking the launcher's process lock.
+      if (recover) {
+        const lockQuery = lookup.mock.calls[queries]?.arguments[1].at(-1);
+        assert.equal(lockQuery?.includes(`Get-Process -Id ${process.pid} `), true);
+      }
+      assert.deepEqual(pidsDuringLookup, Array(queries + Number(recover)).fill(undefined));
       assert.partialDeepStrictEqual(launch.mock.calls[0]?.arguments[2], { windowsHide: true });
       assert.equal(child?.connected, false);
     },
@@ -469,6 +475,88 @@ for (const failure of ["open", "event"]) {
     assert.equal(close.mock.callCount(), failure === "open" ? 0 : 1);
   });
 }
+
+for (const failure of ["main", "reclaim"]) {
+  await test(`worker fails explicitly without changing an unreadable admission ${failure} lock`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "oracle-admission-unreadable-"));
+    setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+    setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { job, jobDir } = await createJobRecord({
+      provider: "chatgpt",
+      cwd: root,
+      prompt: "Admission failure",
+      config: DEFAULT_ORACLE_CONFIG,
+    });
+
+    const lockPath = getAdmissionLockPath();
+    const staleOwner = JSON.stringify({
+      pid: process.pid,
+      startToken: "stale-start-token",
+      nonce: "stale-owner",
+    });
+    const blockedPath = failure === "main" ? lockPath : `${lockPath}.reclaim`;
+    const fixtureFile = failure === "main" ? join(lockPath, "preserve") : blockedPath;
+    const contents = "{malformed-lock";
+    if (failure === "main") {
+      // A directory produces a real read error even when tests run as root.
+      await mkdir(lockPath);
+    } else {
+      await writeFile(lockPath, staleOwner);
+    }
+    await writeFile(fixtureFile, contents);
+
+    const running = runWorkerJob(jobDir, {
+      skipAuthStateCheck: true,
+      driver: { run: async () => assert.fail("driver ran without admission") },
+    });
+    let result: OracleJob | undefined;
+    try {
+      result = await withDeadline<OracleJob | undefined>(running, 2_000, () => undefined);
+      assert.ok(result, `Worker did not stop with ${blockedPath} unreadable`);
+    } finally {
+      if (result === undefined) {
+        await writeFile(getCancelMarkerPath(jobDir), "");
+        await Promise.allSettled([running]);
+      }
+    }
+
+    const message = `Oracle admission lock ${blockedPath} is unreadable or malformed.`;
+    assert.equal(result.status, "failed");
+    assert.equal(result.startedAt, undefined);
+    assert.partialDeepStrictEqual(readJob(job.id), { status: "failed", error: message });
+    assert.match(await readFile(job.workerLogPath, "utf8"), /Failed: Error: Oracle admission lock/);
+    assert.equal(existsSync(getWorkerLockPath(jobDir)), false);
+    assert.equal(await readFile(fixtureFile, "utf8"), contents);
+    if (failure === "reclaim") {
+      assert.equal(await readFile(lockPath, "utf8"), staleOwner);
+    }
+  });
+}
+
+await test("worker reports an unreadable job lock without writing job.json or the lock", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-worker-unreadable-"));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(root, "data"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "Worker lock failure",
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  const jobPath = getJobJsonPath(jobDir);
+  const original = await readFile(jobPath, "utf8");
+  const lockPath = getWorkerLockPath(jobDir);
+  const contents = "{malformed-lock";
+  await writeFile(lockPath, contents);
+
+  await assert.rejects(runWorkerJob(jobDir), {
+    message: `Oracle worker lock ${lockPath} is unreadable or malformed.`,
+  });
+  assert.equal(await readFile(jobPath, "utf8"), original);
+  assert.equal(await readFile(lockPath, "utf8"), contents);
+});
 
 await test("a follow-up waiting for its conversation does not take an unrelated job's slot", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-capacity-"));

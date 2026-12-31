@@ -898,3 +898,140 @@ await test("bundled worker.mjs executes cleanly under node_modules via plain Nod
     "Ran from node_modules worker.mjs!",
   );
 });
+
+await test("session_start scopes project cleanup retention to matching cwd while preserving global pruning", async (t) => {
+  const oldEnv = { ...process.env };
+  const root = await mkdtemp(join(tmpdir(), "oracle-cleanup-scope-"));
+  t.after(async () => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in oldEnv)) {
+        delete process.env[key];
+      }
+    }
+    Object.assign(process.env, oldEnv);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const agentDir = join(root, "agent");
+  const dataDir = join(root, "oracle-data");
+  const jobsDir = join(root, "jobs");
+  const projectA = join(root, "project-a");
+  const projectAPrefix = join(root, "project-a-other");
+  const projectB = join(root, "project-b");
+  for (const dir of [
+    agentDir,
+    join(dataDir, "state"),
+    jobsDir,
+    join(projectA, ".pi"),
+    projectAPrefix,
+    projectB,
+  ]) {
+    await mkdir(dir, { recursive: true });
+  }
+  await writeFile(
+    join(agentDir, "oracle.json"),
+    JSON.stringify({
+      cleanup: { completeJobRetentionMs: 600_000, failedJobRetentionMs: 1_200_000 },
+    }),
+  );
+  Object.assign(process.env, {
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_ORACLE_DATA_DIR: dataDir,
+    PI_ORACLE_JOBS_DIR: jobsDir,
+    PI_OFFLINE: "1",
+  });
+
+  const seed = async (id: string, cwd: string, status: "complete" | "failed", ageMs: number) => {
+    const completedAt = new Date(Date.now() - ageMs).toISOString();
+    const { job, jobDir } = await createJobRecord({
+      id,
+      provider: "chatgpt",
+      tier: "instant",
+      cwd,
+      prompt: id,
+      config: DEFAULT_ORACLE_CONFIG,
+    });
+    await writeJsonAtomic(getJobJsonPath(jobDir), {
+      ...job,
+      status,
+      phase: status,
+      completedAt,
+      updatedAt: completedAt,
+    });
+  };
+  const runStart = async (cwd: string, projectTrusted: boolean) => {
+    const settingsManager = SettingsManager.inMemory(
+      { compaction: { enabled: false }, retry: { enabled: false } },
+      { projectTrusted },
+    );
+    const loader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noThemes: true,
+      noContextFiles: true,
+      additionalExtensionPaths: [fileURLToPath(new URL("../../", import.meta.url))],
+    });
+    await loader.reload();
+    const modelRuntime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      modelsStorePath: join(agentDir, "models-store.json"),
+      allowModelNetwork: false,
+    });
+    const faux = fauxProvider();
+    modelRuntime.registerNativeProvider(faux.provider);
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      modelRuntime,
+      resourceLoader: loader,
+      model: faux.getModel(),
+      settingsManager,
+      sessionManager: SessionManager.inMemory(cwd),
+      tools: ["oracle_*"],
+    });
+    try {
+      await session.bindExtensions({ mode: "json" });
+    } finally {
+      try {
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      } finally {
+        session.dispose();
+      }
+    }
+  };
+
+  const zeroCleanup = JSON.stringify({
+    cleanup: { completeJobRetentionMs: 0, failedJobRetentionMs: 0 },
+  });
+  await writeFile(join(projectA, ".pi", "oracle.json"), zeroCleanup);
+  await seed("a-recent", projectA, "complete", 5_000);
+  await seed("b-recent", projectB, "complete", 5_000);
+  await seed("b-expired", projectB, "failed", 1_500_000);
+  await seed("a-prefix", projectAPrefix, "complete", 5_000);
+  await runStart(`${projectA}/`, true);
+  assert.equal(readJob("a-recent"), undefined);
+  assert.ok(readJob("b-recent"));
+  assert.ok(readJob("a-prefix"));
+  assert.equal(readJob("b-expired"), undefined);
+
+  await writeFile(
+    join(projectA, ".pi", "oracle.json"),
+    JSON.stringify({ cleanup: { completeJobRetentionMs: 86_400_000 } }),
+  );
+  await seed("a-kept", projectA, "complete", 900_000);
+  await seed("b-global", projectB, "complete", 900_000);
+  await runStart(projectA, true);
+  assert.ok(readJob("a-kept"));
+  assert.equal(readJob("b-global"), undefined);
+
+  await writeFile(join(projectA, ".pi", "oracle.json"), zeroCleanup);
+  await seed("untrusted-a", projectA, "complete", 5_000);
+  await seed("untrusted-b-expired", projectB, "complete", 900_000);
+  await runStart(projectA, false);
+  assert.ok(readJob("untrusted-a"));
+  assert.equal(readJob("untrusted-b-expired"), undefined);
+});

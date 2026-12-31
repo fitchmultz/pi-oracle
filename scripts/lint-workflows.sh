@@ -90,9 +90,8 @@ if ! queue_line="$(awk '
     "$npm_version_workflow" >&2
   exit 1
 fi
-# Surgical actionlint diagnostic filter per Baseline v1.8 §8: actionlint 1.7.12 does not yet
-# recognize GitHub Actions concurrency.queue (rhysd/actionlint#657). Run unfiltered actionlint
-# and allow ONLY the single diagnostic on the awk-validated top-level concurrency.queue: max line.
+# actionlint 1.7.12 does not recognize GitHub Actions concurrency.queue (rhysd/actionlint#654).
+# Run unfiltered actionlint and allow only the diagnostic on the validated top-level queue: max line.
 actionlint_rc=0
 actionlint_out="$("$actionlint_bin" -oneline -shellcheck "$shellcheck_bin" "$npm_version_workflow" 2>&1)" || actionlint_rc=$?
 if [[ "$actionlint_rc" -ne 0 && "$actionlint_rc" -ne 1 ]]; then
@@ -105,23 +104,9 @@ if [[ "$actionlint_rc" -eq 0 ]]; then
     exit 1
   fi
 else
-  allowed_re="^\\.github/workflows/npm-version\\.yml:${queue_line}:[0-9]+: unexpected key \"queue\" for \"concurrency\" section"
-  unexpected_lines=()
-  matched_count=0
-  while IFS= read -r diag_line; do
-    [[ -n "$diag_line" ]] || continue
-    if [[ "$diag_line" =~ $allowed_re ]]; then
-      matched_count=$((matched_count + 1))
-    else
-      unexpected_lines+=("$diag_line")
-    fi
-  done <<< "$actionlint_out"
-  if [[ "${#unexpected_lines[@]}" -gt 0 || "$matched_count" -ne 1 ]]; then
-    if [[ "${#unexpected_lines[@]}" -gt 0 ]]; then
-      printf '%s\n' "${unexpected_lines[@]}" >&2
-    else
-      printf '%s: actionlint failed without expected queue diagnostic\n' "$npm_version_workflow" >&2
-    fi
+  allowed_re="^\\.github/workflows/npm-version\\.yml:${queue_line}:[0-9]+: "'unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group" \[syntax-check\]$'
+  if [[ ! "$actionlint_out" =~ $allowed_re ]]; then
+    printf '%s\n' "${actionlint_out:-actionlint failed without the expected queue diagnostic}" >&2
     exit 1
   fi
 fi
