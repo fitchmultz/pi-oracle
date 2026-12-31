@@ -181,22 +181,26 @@ await test("archive packs tar.zst and tar.gz, respects outer and nested .gitigno
   );
 });
 
-await test("archive skips cyclic and checkout-root symlinks while keeping directories with excluded file extensions", async (t) => {
-  const root = await testDir(t, "oracle-archive-links-");
-  const src = join(root, "src");
-  await mkdir(join(src, "foo.db"), { recursive: true });
-  execFileSync("git", ["init", "-q"], { cwd: root });
-  await writeFile(join(src, "foo.db", "index.ts"), "export {};\n");
-  await writeFile(join(src, "cache.db"), "excluded database");
-  await symlink("loop", join(src, "loop"));
-  await symlink(".", join(root, "root-link"));
+for (const git of [false, true]) {
+  await test(`${git ? "Git" : "filesystem"} traversal skips cyclic and root symlinks but keeps directories with excluded file extensions`, async (t) => {
+    const root = await testDir(t, "oracle-archive-links-");
+    const src = join(root, "src");
+    await mkdir(join(src, "foo.db"), { recursive: true });
+    if (git) {
+      execFileSync("git", ["init", "-q"], { cwd: root });
+    }
+    await writeFile(join(src, "foo.db", "index.ts"), "export {};\n");
+    await writeFile(join(src, "cache.db"), "excluded database");
+    await symlink("loop", join(src, "loop"));
+    await symlink(".", join(root, "root-link"));
 
-  const result = await createContextArchive({
-    cwd: root,
-    files: [".", "root-link"],
-    format: "tar.gz",
-    maxBytes: 4096,
-    outputPath: join(root, "context.tar.gz"),
+    const result = await createContextArchive({
+      cwd: root,
+      files: [".", "root-link"],
+      format: "tar.gz",
+      maxBytes: 4096,
+      outputPath: join(root, "context.tar.gz"),
+    });
+    assert.deepEqual(result.includedPaths, ["src/foo.db/index.ts"]);
   });
-  assert.deepEqual(result.includedPaths, ["src/foo.db/index.ts"]);
-});
+}

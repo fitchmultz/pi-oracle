@@ -94,8 +94,14 @@ await test("rejects unpinned, ambiguous, and split workflow references in one sc
     "alias-and-merge.yml": `saved: &jobs { build: { steps: [{ uses: actions/checkout@v7 }] } }
 jobs: { <<: *jobs }`,
     "invalid-escape.yml": String.raw`jobs: { build: { steps: [{ "\qses": actions/checkout@v7 }] } }`,
+    "not-a-workflow.yml": "[name, ci]",
+    "missing-jobs.yml": "name: ci",
     "invalid-jobs.yml": "jobs: scalar",
+    "invalid-call.yml": "jobs: { build: { uses: {} } }",
     "invalid-steps.yml": `jobs:
+  malformed: scalar
+  invalid_container: { container: [] }
+  invalid_service: { services: { db: [] } }
   wrong_steps: { steps: {} }
   wrong_step: { steps: [scalar] }
   wrong_uses: { steps: [{ uses: [] }] }
@@ -136,10 +142,16 @@ ${checkout("fitchmultz/.github")}`,
     /aliases.*cannot bypass pin verification/,
     /merge keys.*cannot bypass pin verification/,
     /YAML parse error.*\\q/,
+    /workflow root must be a YAML mapping/,
+    /workflow must declare jobs/,
     /jobs must be a YAML mapping/,
+    /job "malformed" must be a YAML mapping/,
+    /container must be a pinned image string or mapping/,
+    /service "db" must be a pinned image string or mapping/,
     /steps must be a YAML sequence/,
     /step must be a YAML mapping/,
-    /uses value must be a string scalar/,
+    /invalid-call\.yml:.*uses value must be a string scalar/,
+    /invalid-steps\.yml:.*uses value must be a string scalar/,
     /services must be a YAML mapping/,
     /container mapping must declare a pinned image/,
     /container\.image must be a string scalar/,

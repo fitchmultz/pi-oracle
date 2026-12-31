@@ -14,11 +14,12 @@ import {
   BrowserSession,
   runAgentBrowser,
 } from "../../extensions/oracle/browser.ts";
-import { expectRecord, parseRecord } from "../support.ts";
+import { expectRecord, parseRecord, setTestEnv } from "../support.ts";
 
 await test("agent-browser sees equivalent Windows settings from clean and mixed trusted config", async (t) => {
   await using cleanup = new AsyncDisposableStack();
   const root = await mkdtemp(join(tmpdir(), "obr-"));
+  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", undefined);
   cleanup.defer(() => rm(root, { recursive: true, force: true }));
   const calls: Array<Record<string, unknown>> = [];
   const spawn = t.mock.method(childProcess, "execFile");

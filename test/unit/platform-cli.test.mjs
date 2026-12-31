@@ -9,6 +9,31 @@ import { setTestEnv, testDir } from "../support.ts";
 const platformSmoke = fileURLToPath(new URL("../../scripts/platform-smoke.mjs", import.meta.url));
 const realSmoke = fileURLToPath(new URL("../../scripts/oracle-real-smoke.mjs", import.meta.url));
 
+await test("release and smoke CLIs offer offline help and reject mistyped options", async (t) => {
+  const cwd = await testDir(t, "oracle-cli-");
+  const scripts = fileURLToPath(new URL("../../scripts/", import.meta.url));
+  for (const name of [
+    "check-pins",
+    "release-qualification",
+    "platform-smoke",
+    "oracle-real-smoke",
+  ]) {
+    /** @param {string} option */
+    const invoke = (option) =>
+      spawnSync(process.execPath, [join(scripts, `${name}.mjs`), option], {
+        cwd,
+        env: { HOME: cwd, PATH: cwd },
+        encoding: "utf8",
+      });
+    const help = invoke("--help");
+    assert.equal(help.status, 0, `${name}: ${help.stderr}`);
+    assert.match(help.stdout, /usage:/i, name);
+    const typo = invoke("--targte");
+    assert.equal(typo.status, 1, name);
+    assert.match(typo.stderr, /unknown (option|argument)/i, name);
+  }
+});
+
 await test("platform smoke rejects invalid or empty target selections", async (t) => {
   const cwd = await testDir(t, "oracle-platform-cli-");
   for (const command of ["doctor", "run"]) {

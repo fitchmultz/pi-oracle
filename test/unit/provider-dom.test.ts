@@ -10,25 +10,18 @@ import { BrowserSession, type ExecOptions } from "../../extensions/oracle/browse
 import { DEFAULT_ORACLE_CONFIG } from "../../extensions/oracle/config.ts";
 import { chatgptDriver } from "../../extensions/oracle/providers/chatgpt.ts";
 import { grokDriver } from "../../extensions/oracle/providers/grok.ts";
-import { setTestEnv, testDir } from "../support.ts";
+import { isolateBrowser, testDir } from "../support.ts";
 
 await test(
   "provider drivers read completed turns through real Chromium DOM",
   { timeout: 60_000 },
   async (t) => {
     const root = await testDir(t, "oracle-dom-");
-    const homeDir = join(root, "home");
-    const dataDir = join(root, "data");
     // Keep socket paths short on POSIX so Unix domain sun_path stays within OS limits.
     const sockDir = await mkdtemp(join(process.platform === "win32" ? tmpdir() : "/tmp", "ora-d-"));
     t.after(() => rm(sockDir, { recursive: true, force: true }));
-    await mkdir(homeDir, { recursive: true });
-    await mkdir(dataDir, { recursive: true });
-
-    setTestEnv(t, "HOME", homeDir);
-    setTestEnv(t, "USERPROFILE", homeDir);
-    setTestEnv(t, "PI_ORACLE_DATA_DIR", dataDir);
-    setTestEnv(t, "AGENT_BROWSER_SOCKET_DIR", sockDir);
+    await mkdir(join(root, "data"));
+    isolateBrowser(t, root, { socketDir: sockDir });
 
     class FixtureSession extends BrowserSession {
       html = "";
@@ -114,8 +107,7 @@ await test(
             provider,
             status: "running",
             phase: "awaiting_response",
-            tier: "instant",
-            mode: "auto",
+            ...(provider === "chatgpt" ? { tier: "instant" } : { mode: "auto" }),
             cwd: root,
             promptPath: join(root, "prompt"),
             createdAt: new Date().toISOString(),

@@ -8,7 +8,7 @@ import {
   runAgentBrowser,
   scrubBrowserSubprocessEnv,
 } from "../../extensions/oracle/browser.ts";
-import { parseRecord, testDir } from "../support.ts";
+import { parseRecord, setTestEnv, testDir } from "../support.ts";
 
 await test("browser env scrubbing strips safe-storage and session overrides across POSIX and Windows", () => {
   const posixScrubbed = scrubBrowserSubprocessEnv(
@@ -53,18 +53,13 @@ await test("browser env scrubbing strips safe-storage and session overrides acro
 await test("agent-browser ignores project config and ambient output formatting without mutating process.cwd()", async (t) => {
   const root = await testDir(t, "oracle-browser-config-");
   const fakeHome = join(root, "home");
+  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", undefined);
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    PATH: process.env["PATH"],
+    SystemRoot: process.env["SystemRoot"],
     HOME: fakeHome,
     USERPROFILE: fakeHome,
   };
-  delete env["PI_CODING_AGENT_DIR"];
-  delete env["PI_ORACLE_DATA_DIR"];
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("AGENT_BROWSER_")) {
-      delete env[key];
-    }
-  }
 
   await t.test("ignores ambient AGENT_BROWSER_JSON and project agent-browser.json", async () => {
     const ambient = await runAgentBrowser(["--session", "oracle-config-test", "session"], {

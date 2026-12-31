@@ -11,9 +11,10 @@ import {
   resolveAgentBrowserCommand,
   runAgentBrowser,
 } from "../../extensions/oracle/browser.ts";
-import { setTestEnv, testDir } from "../support.ts";
+import { isolateBrowser, testDir } from "../support.ts";
 
-await test("browser resolves bundled agent-browser binary, runs --version, and parses eval output", async () => {
+await test("the bundled agent-browser reports its version", async (t) => {
+  isolateBrowser(t, await testDir(t, "oracle-version-"));
   const resolved = resolveAgentBrowserCommand();
   assert.ok(
     resolved.source === "bundled-native" || resolved.source === "bundled-js",
@@ -22,7 +23,9 @@ await test("browser resolves bundled agent-browser binary, runs --version, and p
   const res = await runAgentBrowser(["--version"]);
   assert.equal(res.code, 0);
   assert.match(res.stdout, /agent-browser\s+\d+\.\d+/);
+});
 
+await test("browser output decodes nested JSON and preserves plain text", () => {
   assert.deepEqual(parseEvalOutput('"{\\"ok\\":true,\\"count\\":2}"'), { ok: true, count: 2 });
   assert.equal(parseEvalOutput('"plain text"'), "plain text");
   assert.equal(parseEvalOutput("undefined"), undefined);
@@ -43,7 +46,7 @@ await test("ensureChromeInstalled checks structured chrome.installed status rath
 process.exit(1);
 `,
   );
-  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", stub);
+  isolateBrowser(t, root, { binary: stub });
 
   await assert.rejects(
     () => ensureChromeInstalled({ autoInstall: false }),
@@ -54,14 +57,13 @@ process.exit(1);
 await test("runAgentBrowser closes stdin and joins cancelled children", async (t) => {
   const root = await testDir(t, "oracle-browser-exec-");
   const script = join(root, "agent-browser.cjs");
-  const env = { HOME: root, USERPROFILE: root, SystemRoot: process.env["SystemRoot"] };
-  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", script);
+  isolateBrowser(t, root, { binary: script });
 
   await writeFile(
     script,
     "process.stdin.on('end', () => console.log('EOF')); process.stdin.resume();",
   );
-  const res = await runAgentBrowser([], { env, timeoutMs: 5_000 });
+  const res = await runAgentBrowser([], { timeoutMs: 5_000 });
   assert.equal(res.stdout.trim(), "EOF");
 
   await t.test(
@@ -85,7 +87,7 @@ setTimeout(() => {}, 15_000);
 `,
       );
       const controller = new AbortController();
-      const result = runAgentBrowser([], { env, signal: controller.signal });
+      const result = runAgentBrowser([], { signal: controller.signal });
       await Promise.all([
         (async () => {
           const child = spawn.mock.calls.at(-1)?.result;

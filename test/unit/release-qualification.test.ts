@@ -38,7 +38,7 @@ const PRIVATE_DIRS = [
 ] as const;
 
 const SMOKE = `
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -52,6 +52,7 @@ for (const dir of ${JSON.stringify(PRIVATE_DIRS)}) {
   writeFileSync(join(run, dir, "private.txt"), "do not retain");
 }
 writeFileSync(join(run, "summary.json"), JSON.stringify({
+  packageName: JSON.parse(readFileSync("package.json", "utf8")).name,
   host: basename(env.PI_HOST_CLI),
   version: env.PI_COMPAT_EXPECTED_VERSION,
   packageDir: env.PI_PACKAGE_DIR,
@@ -85,6 +86,7 @@ async function qualify(t: TestContext, options: { forkRef?: string; failFork?: b
   await writeFile(join(automation, "scripts/workspace.mjs"), WORKSPACE);
   await writeFile(join(automation, "scripts/hosts.mjs"), HOSTS);
   await writeFile(join(extension, "scripts/oracle-real-smoke.mjs"), SMOKE);
+  await writeFile(join(extension, "package.json"), JSON.stringify({ name: "fixture-extension" }));
   await writeFile(join(candidate, "release.json"), JSON.stringify({ filename, sha256: SHA256 }));
   await writeFile(tarball, "stub-tarball");
   await writeFile(join(evidence, "caller.txt"), "keep");
@@ -151,6 +153,7 @@ await test("qualifies the retained candidate on both hosts and preserves only re
     ["fork", "1.12.0-fork"],
   ] as const) {
     const report = await summary(managed, flavor);
+    assert.equal(report["packageName"], "fixture-extension");
     assert.equal(report["host"], `${flavor}-pi`);
     assert.equal(report["version"], version);
     assert.equal(report["tarball"], tarball);

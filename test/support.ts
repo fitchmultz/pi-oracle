@@ -62,6 +62,23 @@ export function setTestEnv(t: TestContext, name: string, value: string | undefin
   t.after(() => set(previous));
 }
 
+export function isolateBrowser(
+  t: TestContext,
+  home: string,
+  options: { binary?: string; socketDir?: string } = {},
+): void {
+  for (const key of Object.keys(process.env)) {
+    if (key.toUpperCase().startsWith("AGENT_BROWSER_") && key !== "AGENT_BROWSER_SOCKET_DIR") {
+      setTestEnv(t, key, undefined);
+    }
+  }
+  setTestEnv(t, "HOME", home);
+  setTestEnv(t, "USERPROFILE", home);
+  setTestEnv(t, "PI_ORACLE_DATA_DIR", join(home, "data"));
+  setTestEnv(t, "PI_ORACLE_AGENT_BROWSER_BIN", options.binary);
+  setTestEnv(t, "AGENT_BROWSER_SOCKET_DIR", options.socketDir);
+}
+
 export function expectRecord(value: unknown): asserts value is Record<string, unknown> {
   assert.ok(typeof value === "object" && value !== null && !Array.isArray(value));
 }
