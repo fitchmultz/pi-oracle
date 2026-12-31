@@ -19,6 +19,7 @@
   "include": [
     "extensions/**/*.ts",
     "test/**/*.ts",
+    "test/**/*.mjs",
     "scripts/**/*.mjs",
     "tools/**/*.mjs",
     "compiler-comments.mjs",
