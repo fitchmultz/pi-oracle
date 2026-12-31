@@ -423,8 +423,8 @@ await test("shared automation checkouts use the same revision as the release wor
       [
         `- uses: actions/checkout@${other}`,
         "        with:",
-        `          repository: ${repository}`,
-        ...(ref === undefined ? [] : [`          ref: ${ref}`]),
+        `          Repository: ${repository}`,
+        ...(ref === undefined ? [] : [`          Ref: ${ref}`]),
       ].join("\n"),
     );
     await writePinFixture(root, { workflow });
@@ -436,13 +436,36 @@ await test("shared automation checkouts use the same revision as the release wor
   }
 });
 
+await test("release qualification cannot switch the automation checkout via an owner expression", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-checkout-owner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writePinFixture(root);
+  const file = join(root, ".github", "workflows", "npm-release.yml");
+  await writeFile(
+    file,
+    [
+      "jobs:",
+      "  qualification:",
+      "    steps:",
+      `      - uses: actions/checkout@${VALID_COMMIT_SHA}`,
+      "        with:",
+      "          Repository: ${{ github.repository_owner }}/.github",
+      "          Ref: main",
+      "          path: automation",
+    ].join("\n"),
+  );
+  const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /npm-release\.yml:7: .*automation checkout ref/);
+});
+
 await test("scripts/check-pins.mjs rejects split release automation pins across workflows", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-pins-alignment-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writePinFixture(root);
   const differentCommit = "c".repeat(40);
   await writeFile(
-    join(root, ".github", "workflows", "pi-compatibility.yml"),
+    join(root, ".github", "workflows", "npm-release.yml"),
     [
       "jobs:",
       "  compatibility:",
@@ -450,14 +473,22 @@ await test("scripts/check-pins.mjs rejects split release automation pins across 
       "  publish:",
       "    steps:",
       `      - uses: fitchmultz/.github/.github/actions/npm-publish@${differentCommit}`,
+      "  checks:",
+      "    uses: ./.github/workflows/pi-compatibility.yml",
+      `    with: { AUTOMATION-REF: ${differentCommit} }`,
+      "  prepare:",
+      `    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@${VALID_COMMIT_SHA}`,
+      `    with: { automation-ref: ${differentCommit} }`,
       "",
     ].join("\n"),
   );
 
   const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /pi-compatibility\.yml:3: .*does not match.*ci\.yml:9/);
-  assert.match(result.stderr, /pi-compatibility\.yml:6: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:3: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:6: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:9: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /npm-release\.yml:12: .*does not match.*ci\.yml:9/);
 });
 
 interface QualificationFixturePaths {

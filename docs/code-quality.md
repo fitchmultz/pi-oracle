@@ -21,6 +21,6 @@ Oracle ships extension source, prompts, and a bundled worker, with no public lib
 
 ## Release workflows
 
-Update all `fitchmultz/.github` release and compatibility calls together. [The pin checker](../scripts/check-pins.mjs) requires full commit SHAs, rejects split automation revisions, and checks container digests. Checkouts of the shared repository must use that same SHA or the release plan's `needs.plan.outputs.automation-ref`, as [release qualification](../.github/workflows/npm-release.yml) does.
+Update all `fitchmultz/.github` release and compatibility calls together. [The pin checker](../scripts/check-pins.mjs) requires full commit SHAs, rejects split automation revisions, and checks container digests. The [release workflow](../.github/workflows/npm-release.yml) passes `needs.plan.outputs.automation-ref` to its reusable workflows and checks out that same revision in `automation/`. The [compatibility workflow](../.github/workflows/pi-compatibility.yml) forwards `inputs.automation-ref`. Literal revisions must match across calls, inputs, and checkouts.
 
 [Version reconciliation](../.github/workflows/npm-version.yml) needs `concurrency.queue: max` to preserve pending runs. [actionlint 1.7.12 lacks this key](https://github.com/rhysd/actionlint/pull/654). The workflow lint script validates the queue and cancellation settings and accepts only that one diagnostic on the validated line. Remove the filter when unmodified actionlint accepts the workflow.
