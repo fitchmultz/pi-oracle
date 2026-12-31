@@ -8,7 +8,6 @@ import {
   isCrossPlatformCaCertCommand,
   trimmedString,
 } from "./browser-config.ts";
-import { browserTiming } from "./browser-timing.ts";
 import { isRecord } from "./config.ts";
 
 export {
@@ -24,11 +23,12 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 /** Leaves headroom above agent-browser's 60s cold-start read budget (30s launch + 25s load + 5s margin). */
 const OPEN_COMMAND_TIMEOUT_MS = 70_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
+const SIGKILL_ESCALATION_MS = 2_000;
 
 interface AgentBrowserCommand {
-  command: string;
-  prefixArgs: string[];
-  source: "env" | "bundled-native" | "bundled-js" | "path";
+  readonly command: string;
+  readonly prefixArgs: readonly string[];
+  readonly source: "env" | "bundled-native" | "bundled-js" | "path";
 }
 
 interface ExecResult {
@@ -55,8 +55,6 @@ interface BrowserLaunchOptions {
   args?: string[];
   idleTimeout?: string;
 }
-
-let cachedCommand: AgentBrowserCommand | undefined;
 
 function isExecutableFile(filePath: string): boolean {
   try {
@@ -126,8 +124,7 @@ export function resolveAgentBrowserCommand(): AgentBrowserCommand {
     }
     return { command: override, prefixArgs: [], source: "env" };
   }
-  cachedCommand ??= bundledAgentBrowserCommand();
-  return { ...cachedCommand, prefixArgs: [...cachedCommand.prefixArgs] };
+  return bundledAgentBrowserCommand();
 }
 
 function bundledAgentBrowserCommand(): AgentBrowserCommand {
@@ -164,13 +161,10 @@ function bundledAgentBrowserCommand(): AgentBrowserCommand {
   };
 }
 
-export function resetAgentBrowserCommandCache(): void {
-  cachedCommand = undefined;
-}
-
 export async function runAgentBrowser(
   args: string[],
   options: ExecOptions = {},
+  browserCommand?: AgentBrowserCommand,
 ): Promise<ExecResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   const deadline = performance.now() + timeoutMs;
@@ -190,7 +184,7 @@ export async function runAgentBrowser(
   };
 
   remainingMs();
-  const { command, prefixArgs } = resolveAgentBrowserCommand();
+  const { command, prefixArgs } = browserCommand ?? resolveAgentBrowserCommand();
   const effectivePlatform = options.platform ?? process.platform;
   const { env, extraArgs, headers } = agentBrowserLaunchConfig(options.env ?? process.env, args, {
     stripCaCert: effectivePlatform !== "linux" && !isCrossPlatformCaCertCommand(args),
@@ -263,16 +257,23 @@ export async function runAgentBrowser(
       // Close stdin immediately so stdin-reading commands receive EOF instead of hanging.
       child.stdin?.end();
 
+      // An exited CLI can leave pipes open through a subprocess that inherited them.
+      const closeOutput = () => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      };
       const terminateChild = () => {
         if (child.exitCode !== null || child.signalCode !== null) {
+          closeOutput();
           return;
         }
+        child.once("exit", closeOutput);
         child.kill("SIGTERM");
         killEscalation = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
             child.kill("SIGKILL");
           }
-        }, browserTiming.sigkillEscalationMs);
+        }, SIGKILL_ESCALATION_MS);
         killEscalation.unref();
       };
 
@@ -282,6 +283,7 @@ export async function runAgentBrowser(
         if (killEscalation) {
           clearTimeout(killEscalation);
         }
+        child.removeListener("exit", closeOutput);
         signal.removeEventListener("abort", terminateChild);
       };
       if (signal.aborted) {
@@ -351,10 +353,12 @@ function doctorHasChrome(doctor: ExecResult): boolean {
 export async function ensureChromeInstalled(
   options: { autoInstall?: boolean; signal?: AbortSignal | undefined } = {},
 ): Promise<void> {
-  const doctor = await runAgentBrowser(["doctor", "--json"], {
-    allowFailure: true,
-    signal: options.signal,
-  });
+  const browserCommand = resolveAgentBrowserCommand();
+  const doctor = await runAgentBrowser(
+    ["doctor", "--json"],
+    { allowFailure: true, signal: options.signal },
+    browserCommand,
+  );
   if (doctorHasChrome(doctor)) {
     return;
   }
@@ -365,14 +369,16 @@ export async function ensureChromeInstalled(
     );
   }
 
-  await runAgentBrowser(["install"], {
-    signal: options.signal,
-    timeoutMs: INSTALL_COMMAND_TIMEOUT_MS,
-  });
+  await runAgentBrowser(
+    ["install"],
+    { signal: options.signal, timeoutMs: INSTALL_COMMAND_TIMEOUT_MS },
+    browserCommand,
+  );
 }
 
 export class BrowserSession {
   readonly sessionName: string;
+  private readonly browserCommand = resolveAgentBrowserCommand();
   private readonly launchArgs: string[];
   private openAttempted = false;
 
@@ -398,26 +404,27 @@ export class BrowserSession {
     this.launchArgs = args;
   }
 
-  private sessionArgs(): string[] {
-    return ["--session", this.sessionName];
+  private run(args: string[], opts?: ExecOptions): Promise<ExecResult> {
+    return runAgentBrowser(["--session", this.sessionName, ...args], opts, this.browserCommand);
   }
 
   async open(url: string, opts?: ExecOptions): Promise<string> {
     this.openAttempted = true;
-    const res = await runAgentBrowser([...this.launchArgs, "open", url], {
-      ...opts,
-      timeoutMs: opts?.timeoutMs ?? OPEN_COMMAND_TIMEOUT_MS,
-    });
+    const res = await runAgentBrowser(
+      [...this.launchArgs, "open", url],
+      { ...opts, timeoutMs: opts?.timeoutMs ?? OPEN_COMMAND_TIMEOUT_MS },
+      this.browserCommand,
+    );
     return res.stdout;
   }
 
   async getUrl(opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.sessionArgs(), "get", "url"], opts);
+    const res = await this.run(["get", "url"], opts);
     return res.stdout.trim();
   }
 
   async evalRaw(js: string, opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.sessionArgs(), "eval", js], opts);
+    const res = await this.run(["eval", js], opts);
     return res.stdout.trim();
   }
 
@@ -431,36 +438,36 @@ export class BrowserSession {
   }
 
   async click(selector: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "click", selector], opts);
+    await this.run(["click", selector], opts);
   }
 
   async hover(selector: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "hover", selector], opts);
+    await this.run(["hover", selector], opts);
   }
 
   async fill(selector: string, text: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "fill", selector, text], opts);
+    await this.run(["fill", selector, "--", text], opts);
   }
 
   async press(key: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "press", key], opts);
+    await this.run(["press", key], opts);
   }
 
   async upload(selector: string, filePath: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "upload", selector, filePath], opts);
+    await this.run(["upload", selector, filePath], opts);
   }
 
   async download(selector: string, destPath: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "download", selector, destPath], opts);
+    await this.run(["download", selector, destPath], opts);
   }
 
   async stateSave(destPath: string, opts?: ExecOptions): Promise<void> {
-    await runAgentBrowser([...this.sessionArgs(), "state", "save", destPath], opts);
+    await this.run(["state", "save", destPath], opts);
   }
 
   async close(): Promise<void> {
     if (this.openAttempted) {
-      await runAgentBrowser([...this.sessionArgs(), "close"]);
+      await this.run(["close"]);
       this.openAttempted = false;
     }
   }

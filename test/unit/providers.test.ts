@@ -4,11 +4,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import {
-  BrowserSession,
-  resetAgentBrowserCommandCache,
-  type ExecOptions,
-} from "../../extensions/oracle/browser.ts";
+import { BrowserSession, type ExecOptions } from "../../extensions/oracle/browser.ts";
 import { DEFAULT_ORACLE_CONFIG } from "../../extensions/oracle/config.ts";
 import type { OracleJob } from "../../extensions/oracle/jobs.ts";
 import {
@@ -425,13 +421,22 @@ await test(
         );
       }
     }
-    const session = new FixtureSession(`oracle-fixture-${randomUUID().slice(0, 8)}`);
+    // The Ubuntu runner ships standalone Chromium alongside Google Chrome.
+    // Use that build for the DOM fixture rather than the system browser wrapper.
+    // https://github.com/actions/runner-images/blob/main/images/ubuntu/scripts/build/install-google-chrome.sh
+    const session = new FixtureSession(`oracle-fixture-${randomUUID().slice(0, 8)}`, {
+      executablePath:
+        process.platform === "linux" && process.env["GITHUB_ACTIONS"] === "true"
+          ? "/usr/bin/chromium"
+          : undefined,
+    });
     cleanup.defer(() => session.close());
     try {
       await session.open("");
     } catch (error) {
       if (
         error instanceof Error &&
+        process.env["CI"] !== "true" &&
         /no compatible browser|chrome.*not found|no chrome/i.test(error.message)
       ) {
         t.skip(error.message);
@@ -534,10 +539,8 @@ await test("ChatGPT and Grok drivers preserve completed response with warnings w
     } else {
       process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = prevBin;
     }
-    resetAgentBrowserCommandCache();
   });
   process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = "/usr/bin/true";
-  resetAgentBrowserCommandCache();
 
   const baseJob = (provider: "chatgpt" | "grok", chatUrl: string): OracleJob => ({
     id: "job-artifact-fallback",

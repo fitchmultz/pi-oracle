@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Verifies GitHub Actions SHA pins, container image SHA-256 digests,
-// first-party reusable workflow waiver boundaries, and Dockerfile npm pinning.
+// Verifies GitHub Actions SHA pins and release automation alignment,
+// container image SHA-256 digests, and Dockerfile npm pinning.
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -14,9 +14,9 @@ import { LineCounter, isMap, isScalar, isSeq, parseDocument, visit } from "yaml"
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LOCAL_USES_RE = /^\.\/[^\s@]+$/;
-const FIRST_PARTY_WORKFLOW_RE =
-  /^fitchmultz\/\.github\/\.github\/workflows\/[A-Za-z0-9._-]+\.yml@main$/;
-const THIRD_PARTY_SHA_USES_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s@]+)?@[0-9a-f]{40}$/;
+const SHA_USES_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s@]+)?@[0-9a-f]{40}$/;
+const RELEASE_AUTOMATION_USES_RE =
+  /^fitchmultz\/\.github\/\.github\/(?:workflows\/(?:npm-release(?:-[\w-]+)?|pi-compatibility|resolve-hosts)\.ya?ml|actions\/[^\s@]+)@/i;
 const DOCKER_USES_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/;
 const IMAGE_DIGEST_RE = /^(?:docker:\/\/)?[^\s@]+@sha256:[0-9a-f]{64}$/;
 const PACKAGE_MANAGER_NPM_RE = /^npm@(\d+\.\d+\.\d+)$/;
@@ -32,6 +32,7 @@ const NPM_VALUE_FLAGS = new Set(
 /**
  * @typedef {{ file: string, line: number, message: string }} Violation
  * @typedef {{ line: number, text: string }} DockerfileInstruction
+ * @typedef {(file: string, lc: LineCounter, pair: Pair) => void} UsesChecker
  */
 
 /** @param {string[]} argv @returns {{ help: true } | { help: false, root: string }} */
@@ -84,8 +85,8 @@ function mapPairsByKey(map, key) {
   return map.items.filter((pair) => scalarString(pair.key) === key);
 }
 
-/** @param {string} uses @param {boolean} allowMain @returns {string | null} */
-function validateUsesValue(uses, allowMain) {
+/** @param {string} uses @returns {string | null} */
+function validateUsesValue(uses) {
   if (uses === "") {
     return "empty uses reference";
   }
@@ -95,27 +96,41 @@ function validateUsesValue(uses, allowMain) {
   if (uses.startsWith("docker://")) {
     return DOCKER_USES_RE.test(uses) ? null : `docker:// action "${uses}" ${SHA256_MSG}`;
   }
-  if ((allowMain && FIRST_PARTY_WORKFLOW_RE.test(uses)) || THIRD_PARTY_SHA_USES_RE.test(uses)) {
+  if (SHA_USES_RE.test(uses)) {
     return null;
-  }
-  if (uses.includes("@main")) {
-    return `unpinned @main reference "${uses}" is only permitted for fitchmultz/.github/.github/workflows/<name>.yml@main`;
   }
   return `action/workflow "${uses}" must be pinned to a full 40-character lowercase hex commit SHA`;
 }
 
-/** @param {string} file @param {LineCounter} lc @param {Pair} pair @param {boolean} allowMain @param {Violation[]} out */
-function checkUsesPair(file, lc, pair, allowMain, out) {
-  const line = nodeLine(lc, pair.value, nodeLine(lc, pair.key, 1));
-  const value = scalarString(pair.value);
-  if (value === undefined) {
-    fail(out, file, line, "uses value must be a string scalar");
-    return;
-  }
-  const error = validateUsesValue(value.trim(), allowMain);
-  if (error !== null) {
-    fail(out, file, line, error);
-  }
+/** @param {Violation[]} out @returns {UsesChecker} */
+function createUsesChecker(out) {
+  /** @type {{ sha: string, file: string, line: number } | undefined} */
+  let automationPin;
+  return (file, lc, pair) => {
+    const line = nodeLine(lc, pair.value, nodeLine(lc, pair.key, 1));
+    const uses = scalarString(pair.value)?.trim();
+    if (uses === undefined) {
+      fail(out, file, line, "uses value must be a string scalar");
+      return;
+    }
+    const error = validateUsesValue(uses);
+    if (error !== null) {
+      fail(out, file, line, error);
+      return;
+    }
+    if (RELEASE_AUTOMATION_USES_RE.test(uses)) {
+      const sha = uses.slice(uses.lastIndexOf("@") + 1);
+      automationPin ??= { sha, file, line };
+      if (sha !== automationPin.sha) {
+        fail(
+          out,
+          file,
+          line,
+          `release automation pin "${sha}" does not match "${automationPin.sha}" at ${automationPin.file}:${automationPin.line}; update together`,
+        );
+      }
+    }
+  };
 }
 
 /** @param {string} file @param {LineCounter} lc @param {string} label @param {unknown} node @param {number} fallbackLine @param {Violation[]} out */
@@ -158,8 +173,8 @@ function mappingPairs(file, lc, node, fallbackLine, label, out) {
   return [];
 }
 
-/** @param {string} file @param {LineCounter} lc @param {unknown} stepsNode @param {number} fallbackLine @param {Violation[]} out */
-function checkJobSteps(file, lc, stepsNode, fallbackLine, out) {
+/** @param {string} file @param {LineCounter} lc @param {unknown} stepsNode @param {number} fallbackLine @param {UsesChecker} checkUses @param {Violation[]} out */
+function checkJobSteps(file, lc, stepsNode, fallbackLine, checkUses, out) {
   const line = nodeLine(lc, stepsNode, fallbackLine);
   if (!isSeq(stepsNode)) {
     fail(out, file, line, "steps must be a YAML sequence");
@@ -168,14 +183,14 @@ function checkJobSteps(file, lc, stepsNode, fallbackLine, out) {
   for (const step of stepsNode.items) {
     for (const pair of mappingPairs(file, lc, step, line, "step", out)) {
       if (scalarString(pair.key) === "uses") {
-        checkUsesPair(file, lc, pair, false, out);
+        checkUses(file, lc, pair);
       }
     }
   }
 }
 
-/** @param {string} file @param {LineCounter} lc @param {Pair} job @param {Violation[]} out */
-function checkWorkflowJob(file, lc, job, out) {
+/** @param {string} file @param {LineCounter} lc @param {Pair} job @param {UsesChecker} checkUses @param {Violation[]} out */
+function checkWorkflowJob(file, lc, job, checkUses, out) {
   const keyLine = nodeLine(lc, job.key, 1);
   const jobName = scalarString(job.key);
   if (jobName === undefined) {
@@ -186,9 +201,9 @@ function checkWorkflowJob(file, lc, job, out) {
     const entryLine = nodeLine(lc, entry.key, keyLine);
     const key = scalarString(entry.key);
     if (key === "uses") {
-      checkUsesPair(file, lc, entry, true, out);
+      checkUses(file, lc, entry);
     } else if (key === "steps") {
-      checkJobSteps(file, lc, entry.value, entryLine, out);
+      checkJobSteps(file, lc, entry.value, entryLine, checkUses, out);
     } else if (key === "container") {
       checkContainerNode(file, lc, "container", entry.value, entryLine, out);
     } else if (key === "services") {
@@ -205,8 +220,8 @@ function checkWorkflowJob(file, lc, job, out) {
   }
 }
 
-/** @param {string} root @param {string} filePath @param {Violation[]} out */
-function checkWorkflowFile(root, filePath, out) {
+/** @param {string} root @param {string} filePath @param {UsesChecker} checkUses @param {Violation[]} out */
+function checkWorkflowFile(root, filePath, checkUses, out) {
   const file = relative(root, filePath).split(sep).join("/");
   const lineCounter = new LineCounter();
   const doc = parseDocument(readFileSync(filePath, "utf8"), {
@@ -256,7 +271,7 @@ function checkWorkflowFile(root, filePath, out) {
   for (const entry of jobs) {
     const entryLine = nodeLine(lineCounter, entry.key, 1);
     for (const job of mappingPairs(file, lineCounter, entry.value, entryLine, "jobs", out)) {
-      checkWorkflowJob(file, lineCounter, job, out);
+      checkWorkflowJob(file, lineCounter, job, checkUses, out);
     }
   }
 }
@@ -275,8 +290,9 @@ function checkWorkflows(root, out) {
     fail(out, ".github/workflows", 1, "no workflow files found");
     return;
   }
+  const checkUses = createUsesChecker(out);
   for (const name of files) {
-    checkWorkflowFile(root, join(dir, name), out);
+    checkWorkflowFile(root, join(dir, name), checkUses, out);
   }
 }
 

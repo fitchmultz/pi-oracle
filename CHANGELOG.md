@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Project cleanup settings no longer delete other projects’ recent jobs.
+- Cancelling a job during launch keeps it cancelled. If a worker exits unexpectedly, Oracle removes the leftover upload archive and reports any cleanup failure.
+- Jobs report unreadable admission locks instead of waiting indefinitely.
+- Browser input preserves prompts that start with command-line flags.
+
 ## 0.7.63 - 2026-12-28
 
 <!-- npm-release:unreleased:start -->

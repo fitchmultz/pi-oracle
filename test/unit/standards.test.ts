@@ -29,7 +29,7 @@ const DEFAULT_WORKFLOW = [
   `      - uses: actions/checkout@${VALID_COMMIT_SHA}`,
   `      - uses: docker://alpine@sha256:${VALID_DIGEST}`,
   "  release:",
-  "    uses: fitchmultz/.github/.github/workflows/npm-release.yml@main",
+  `    uses: fitchmultz/.github/.github/workflows/npm-release.yml@${VALID_COMMIT_SHA}`,
   "",
 ].join("\n");
 const DEFAULT_DOCKERFILE = [
@@ -74,6 +74,40 @@ function runNodeScript(
     encoding: "utf8",
   });
 }
+
+await test("compiler comment checks catch non-LF directives without banning negative tests", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "oracle-comments-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const blocked = {
+    "cr.ts": "/* text\r * @ts-ignore */",
+    "ls.ts": "/* text\u2028 * @ts-ignore */",
+    "ps.ts": "/* text\u2029 * @ts-ignore */",
+    "case.ts": "// @TS-NOCHECKK",
+    "script.mjs": "// @ts-ignore",
+  };
+  for (const [name, comment] of Object.entries(blocked)) {
+    await writeFile(join(dir, name), `${comment}\nexport const value = 1;\n`);
+  }
+  await writeFile(
+    join(dir, "control.test-d.ts"),
+    '// @TS-NOCHECKword\n/* text\r * @ts-expect-error: numbers are not strings */\nexport const value: string = 1;\nexport const example = "// @ts-ignore";\n',
+  );
+  const result = runNodeScript(join(REPO_ROOT, "node_modules/oxlint/bin/oxlint"), [
+    "--format=unix",
+    "-c",
+    ".oxlintrc.json",
+    dir,
+  ]);
+  assert.equal(result.status, 1, result.stderr);
+  const findings = result.stdout.split("\n").filter((line) => line.includes("compiler-comments("));
+  for (const name of Object.keys(blocked)) {
+    assert.ok(
+      findings.some((line) => line.includes(`${name}:`)),
+      result.stdout,
+    );
+  }
+  assert.doesNotMatch(result.stdout, /control\.test-d\.ts/);
+});
 
 await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile pinning", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-pins-test-"));
@@ -182,17 +216,22 @@ await test("scripts/check-pins.mjs enforces workflow, container, and Dockerfile 
       expectedError: /Invalid escape sequence \\q/,
     },
     {
-      name: "rejects non-waived @main external action",
+      name: "rejects reusable workflows from other repositories at @main",
       overrides: {
         workflow:
           "name: ci\njobs:\n  build:\n    uses: external-org/reusable/.github/workflows/ci.yml@main\n",
       },
-      expectedError: /unpinned @main reference.*only permitted for fitchmultz\/\.github/,
+      expectedError: /ci\.yml@main".*40-character lowercase hex commit SHA/,
     },
     {
-      name: "rejects first-party .yaml@main outside the .yml waiver",
-      overrides: { workflow: DEFAULT_WORKFLOW.replace("npm-release.yml", "npm-release.yaml") },
-      expectedError: /unpinned @main reference.*npm-release\.yaml@main/,
+      name: "rejects first-party release workflows at @main",
+      overrides: {
+        workflow: DEFAULT_WORKFLOW.replace(
+          `npm-release.yml@${VALID_COMMIT_SHA}`,
+          "npm-release.yml@main",
+        ),
+      },
+      expectedError: /npm-release\.yml@main".*40-character lowercase hex commit SHA/,
     },
     {
       name: "rejects unpinned docker:// image",
@@ -360,6 +399,30 @@ await test("scripts/check-pins.mjs rejects unsupported workflow shapes", async (
       assert.match(result.stderr, expectedError);
     });
   }
+});
+
+await test("scripts/check-pins.mjs rejects split release automation pins across workflows", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-pins-alignment-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writePinFixture(root);
+  const differentCommit = "c".repeat(40);
+  await writeFile(
+    join(root, ".github", "workflows", "pi-compatibility.yml"),
+    [
+      "jobs:",
+      "  compatibility:",
+      `    uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@${differentCommit}`,
+      "  publish:",
+      "    steps:",
+      `      - uses: fitchmultz/.github/.github/actions/npm-publish@${differentCommit}`,
+      "",
+    ].join("\n"),
+  );
+
+  const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /pi-compatibility\.yml:3: .*does not match.*ci\.yml:9/);
+  assert.match(result.stderr, /pi-compatibility\.yml:6: .*does not match.*ci\.yml:9/);
 });
 
 interface QualificationFixturePaths {
@@ -620,9 +683,13 @@ await test("scripts/release-qualification.mjs runs both hosts, prunes managed ev
 });
 
 interface WaiverOverrides {
+  rule?: string;
   scope?: string;
   expiresOn?: string;
   removalCommand?: string;
+  decisionRef?: string;
+  decidedBy?: string;
+  program?: string;
   standardUrl?: string;
   sizeOverridePath?: string;
 }
@@ -633,16 +700,19 @@ function buildStandardsRecord(waiver: WaiverOverrides = {}) {
     standards: [
       {
         slug: "agent-baseline",
-        version: "v1.8",
-        url: waiver.standardUrl ?? "https://fitchhub.com/standards/agent-baseline/v1.8.md",
+        version: "v1.9",
+        url: waiver.standardUrl ?? "https://fitchhub.com/standards/agent-baseline/v1.9.md",
       },
     ],
     waivers: [
       {
         id: "test-waiver",
-        rule: "agent-baseline:test-rule",
+        rule: waiver.rule ?? "agent-baseline:test-rule",
         scope: waiver.scope ?? "tracked.txt",
         approvedBy: "test-suite",
+        ...(waiver.decisionRef === undefined ? {} : { decisionRef: waiver.decisionRef }),
+        ...(waiver.decidedBy === undefined ? {} : { decidedBy: waiver.decidedBy }),
+        ...(waiver.program === undefined ? {} : { program: waiver.program }),
         approvedAt: "2026-12-30",
         expiresOn: waiver.expiresOn ?? "2027-06-30",
         reason: "Regression fixture waiver.",
@@ -667,7 +737,13 @@ await test("tools/check-waivers.mjs enforces expiry, tracked scope, and removalC
   assert.equal(gitInit.status, 0, gitInit.stderr);
   await writeFile(join(repoDir, "tracked.txt"), "tracked\n");
   await writeFile(join(repoDir, "untracked.txt"), "untracked\n");
-  const gitAdd = spawnSync("git", ["add", "tracked.txt"], { cwd: repoDir, encoding: "utf8" });
+  await mkdir(join(repoDir, ".github", "workflows"), { recursive: true });
+  await writeFile(join(repoDir, ".github", "workflows", "ci.yml"), "name: ci\n");
+  await writeFile(join(repoDir, ".github", "workflows", "untracked.yml"), "name: untracked\n");
+  const gitAdd = spawnSync("git", ["add", "tracked.txt", ".github/workflows/ci.yml"], {
+    cwd: repoDir,
+    encoding: "utf8",
+  });
   assert.equal(gitAdd.status, 0, gitAdd.stderr);
 
   const recordPath = join(root, "standards-record.json");
@@ -796,9 +872,90 @@ await test("tools/check-waivers.mjs enforces expiry, tracked scope, and removalC
     assert.match(result.stderr, /broken removalCommand exited 2; expected exit 1 while active/);
   });
 
+  const runWaiverCase = async (name: string, overrides: WaiverOverrides) => {
+    const filePath = join(root, `${name}.json`);
+    await writeFile(filePath, JSON.stringify(buildStandardsRecord(overrides)));
+    return runNodeScript(CHECK_WAIVERS_SCRIPT, [
+      "--root",
+      repoDir,
+      "--file",
+      filePath,
+      "--today",
+      "2026-12-30",
+    ]);
+  };
+
+  await t.test("enforces exact workflow scope for agent-baseline/workflow-pin", async () => {
+    const dirResult = await runWaiverCase("wf-dir", {
+      rule: "agent-baseline/workflow-pin",
+      scope: ".github/workflows",
+    });
+    assert.equal(dirResult.status, 1, dirResult.stderr);
+    assert.match(dirResult.stderr, /agent-baseline\/workflow-pin requires an exact/);
+
+    const untrackedResult = await runWaiverCase("wf-untracked", {
+      rule: "agent-baseline/workflow-pin",
+      scope: ".github/workflows/untracked.yml",
+    });
+    assert.equal(untrackedResult.status, 1, untrackedResult.stderr);
+    assert.match(untrackedResult.stderr, /stale\/orphaned.*is not a Git-tracked workflow file/);
+
+    const validResult = await runWaiverCase("wf-valid", {
+      rule: "agent-baseline/workflow-pin",
+      scope: ".github/workflows/ci.yml",
+    });
+    assert.equal(validResult.status, 0, validResult.stderr);
+    assert.equal(validResult.stderr, "");
+  });
+
+  await t.test("enforces decisionRef with decidedBy and accepts delegate metadata", async () => {
+    const missingResult = await runWaiverCase("delegate-missing-ref", { decidedBy: "fleet-lead" });
+    assert.equal(missingResult.status, 1, missingResult.stderr);
+    assert.match(missingResult.stderr, /decisionRef: required when decidedBy is present/);
+
+    const validResult = await runWaiverCase("delegate-valid", {
+      decidedBy: "fleet-lead",
+      decisionRef: "DEC-2026-001",
+      program: "generated-consumer",
+    });
+    assert.equal(validResult.status, 0, validResult.stderr);
+    assert.equal(validResult.stderr, "");
+  });
+
   await t.test("passes on the real repository standards record", () => {
     const result = runNodeScript(CHECK_WAIVERS_SCRIPT, ["--root", REPO_ROOT, "--probe"]);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
   });
+});
+
+await test("tools/check-size.sh enforces 48 KiB ceiling on Dockerfile.ubuntu", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-size-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const dockerfileDir = join(root, "scripts", "platform-smoke");
+  const dockerfilePath = join(dockerfileDir, "Dockerfile.ubuntu");
+  await mkdir(dockerfileDir, { recursive: true });
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: root, encoding: "utf8" }).status, 0);
+
+  const checkSizeScript = join(REPO_ROOT, "tools", "check-size.sh");
+  const runCheckSize = () =>
+    spawnSync("sh", [checkSizeScript, "--root", root], { encoding: "utf8" });
+
+  await writeFile(dockerfilePath, `${"#".repeat(49_151)}\n`);
+  assert.equal(runCheckSize().status, 0);
+
+  await writeFile(dockerfilePath, `${"#".repeat(49_152)}\n`);
+  const over = runCheckSize();
+  assert.equal(over.status, 1, over.stderr);
+  assert.match(
+    over.stderr,
+    /scripts\/platform-smoke\/Dockerfile\.ubuntu: 49153 bytes \(limit 49152\)/,
+  );
+
+  await writeFile(
+    join(root, ".gitattributes"),
+    "scripts/platform-smoke/Dockerfile.ubuntu size-exempt=yEs\n",
+  );
+  assert.equal(runCheckSize().status, 0);
 });

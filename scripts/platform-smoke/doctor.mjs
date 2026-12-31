@@ -1,11 +1,12 @@
 // Preflight checks for the pi-oracle Crabbox platform smoke gate.
 
 import { execFileSync, execSync, spawnSync } from "node:child_process";
-import { accessSync, constants, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { isRecord } from "./artifacts.mjs";
 /** @import { SmokeOptions } from "../../platform-smoke.config.mjs" */
 import { buildTargetBaseArgs, nonempty, ubuntuImage } from "./crabbox-runner.mjs";
+import { authEnvNamesForProvider, resolveSmokeProvider, truthyEnv } from "./provider-policy.mjs";
 
 let failures = 0;
 
@@ -25,10 +26,6 @@ function fail(label) {
 /** @param {string} name */
 function env(name) {
   return process.env[name] ?? "";
-}
-/** @param {string | undefined} value */
-function truthy(value) {
-  return /^(1|true|yes|on)$/i.test(value ?? "");
 }
 
 /**
@@ -60,17 +57,6 @@ function shell(command, opts = {}) {
   }
 }
 
-/** @param {string} command */
-function resolveCommand(command) {
-  if (command === "") {
-    return null;
-  }
-  if (command.includes("/") || command.includes("\\")) {
-    return command;
-  }
-  return shell(`command -v ${command}`) ?? command;
-}
-
 /**
  * @param {string} actual
  * @param {string | number} required
@@ -95,15 +81,14 @@ function compareVersions(actual, required) {
 
 /** @param {SmokeOptions} config */
 function requiredRealSmokeAuthEnv(config) {
+  const provider = resolveSmokeProvider(config);
   if (!(config.requiredSuites ?? []).includes("real-extension")) {
     return [];
   }
-  if (!truthy(process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"])) {
+  if (!truthyEnv(process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"])) {
     return [];
   }
-  const provider =
-    nonempty(process.env["PI_ORACLE_REAL_TEST_PROVIDER"]) ?? config.realSmoke?.defaultProvider;
-  return provider === undefined ? [] : (config.realSmoke?.authEnvByProvider?.[provider] ?? []);
+  return authEnvNamesForProvider(provider, config);
 }
 
 /**
@@ -293,9 +278,7 @@ function checkEnvironment(config, hasMac, hasUbuntu) {
   console.log("\n── Environment ──");
   const binary = env("PI_ORACLE_SMOKE_CRABBOX");
   const cbox = binary === "" ? "crabbox" : binary;
-  ok(
-    `Crabbox binary = ${resolveCommand(cbox) ?? cbox}${binary !== "" ? " (env override)" : " (PATH)"}`,
-  );
+  ok(`Crabbox binary = ${cbox}${binary !== "" ? " (env override)" : " (PATH)"}`);
   if (hasMac) {
     ok(`PI_ORACLE_SMOKE_MAC_HOST = ${nonempty(env("PI_ORACLE_SMOKE_MAC_HOST")) ?? "localhost"}`);
     ok(`PI_ORACLE_SMOKE_MAC_PORT = ${nonempty(env("PI_ORACLE_SMOKE_MAC_PORT")) ?? "22"}`);
@@ -314,23 +297,17 @@ function checkEnvironment(config, hasMac, hasUbuntu) {
  */
 function checkCrabbox(cbox, config) {
   console.log("\n── Crabbox ──");
-  const resolvedCbox = resolveCommand(cbox) ?? cbox;
-  try {
-    accessSync(resolvedCbox, constants.X_OK);
-    ok(`binary executable: ${resolvedCbox}`);
-  } catch {
-    fail(`${resolvedCbox} is not executable`);
-  }
+  // execFileSync uses the same PATH resolution as the suite runner.
   const version = silent(cbox, ["--version"]);
   const versionLine = version?.split("\n")[0] ?? "";
   if (nonempty(version) !== undefined) {
     ok(`version: ${versionLine}`);
   } else {
-    fail("could not read Crabbox version");
+    fail(`could not run ${cbox} --version`);
   }
   const requiredVersion = nonempty(config.requiredCrabbox?.minVersion);
   if (requiredVersion !== undefined && versionLine !== "") {
-    if (compareVersions(versionLine, requiredVersion) >= 0) {
+    if (compareVersions(versionLine.replace(/^crabbox\s+v?/i, ""), requiredVersion) >= 0) {
       ok(`required version: ${requiredVersion}+`);
     } else {
       fail(`Crabbox version mismatch: need ${requiredVersion}+, got ${versionLine}`);
@@ -403,7 +380,14 @@ function checkHostTools(config, hasUbuntu) {
 /** @param {SmokeOptions} config */
 function checkAuth(config) {
   console.log("\n── Auth environment ──");
-  const requiredAuth = requiredRealSmokeAuthEnv(config);
+  /** @type {readonly string[]} */
+  let requiredAuth;
+  try {
+    requiredAuth = requiredRealSmokeAuthEnv(config);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+    return;
+  }
   if (requiredAuth.length === 0) {
     ok("no real-smoke auth env required by configured suites");
     return;

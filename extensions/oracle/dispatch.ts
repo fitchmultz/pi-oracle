@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -36,13 +35,14 @@ import {
   isJobWorkerAlive,
   isTerminalStatus,
   listJobs,
-  releaseExclusiveProcessLock,
   resolveJobByIdOrPrefix,
   spawnDetachedWorker,
-  tryAcquireExclusiveProcessLock,
+  WorkerLaunchCancelledError,
+  WorkerLaunchConflictError,
   type CreateJobInput,
   type OracleJob,
 } from "./jobs.ts";
+import { releaseExclusiveProcessLock, waitForExclusiveProcessLock } from "./process.ts";
 import {
   accountLabel,
   errorMessage,
@@ -57,7 +57,6 @@ import {
 
 const BUNDLED_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.mjs", import.meta.url));
 const SOURCE_WORKER_SCRIPT_PATH = fileURLToPath(new URL("./worker.ts", import.meta.url));
-const ADMISSION_LOCK_RETRY_MS = 25;
 
 export function resolveWorkerScriptPath(
   sourcePath = SOURCE_WORKER_SCRIPT_PATH,
@@ -483,22 +482,6 @@ function archiveFailure(error: unknown, signal: AbortSignal | undefined) {
   return failure({ code: "archive_failed", message: errorMessage(error) });
 }
 
-async function acquireAdmissionLock(lockPath: string, signal: AbortSignal | undefined) {
-  // Dead lock holders are reclaimed deterministically inside tryAcquireExclusiveProcessLock;
-  // live contention waits cleanly until the lock clears or the caller aborts.
-  while (true) {
-    signal?.throwIfAborted();
-    const result = await tryAcquireExclusiveProcessLock(lockPath);
-    if (result.status === "acquired") {
-      return result.lock;
-    }
-    if (result.status === "unreadable") {
-      throw new Error(`Oracle submission lock ${result.path} is unreadable or malformed.`);
-    }
-    await sleep(ADMISSION_LOCK_RETRY_MS, undefined, { signal });
-  }
-}
-
 async function dispatch(
   input: CreateJobInput,
   jobDir: string,
@@ -511,7 +494,7 @@ async function dispatch(
   try {
     const lockPath = getAdmissionLockPath();
     let admission: Awaited<ReturnType<typeof checkQueueAdmission>>;
-    const lock = await acquireAdmissionLock(lockPath, signal);
+    const lock = await waitForExclusiveProcessLock(lockPath, "submission", signal);
     try {
       signal?.throwIfAborted();
       admission = await checkQueueAdmission(
@@ -542,7 +525,12 @@ async function dispatch(
     }
     spawned = await spawnDetachedWorker(resolveWorkerScriptPath(), jobDir, { signal });
   } catch (error) {
-    await removeJobDir(jobDir);
+    if (error instanceof WorkerLaunchCancelledError) {
+      return abortedResponse();
+    }
+    if (!(error instanceof WorkerLaunchConflictError)) {
+      await removeJobDir(jobDir);
+    }
     if (isAborted(signal)) {
       return abortedResponse();
     }

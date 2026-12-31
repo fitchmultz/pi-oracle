@@ -17,7 +17,7 @@ The npm install supplies `agent-browser` with native binaries through optional d
 
 ## Configuration
 
-All settings are optional. Global settings go in `~/.pi/agent/oracle.json`. Trusted projects can override `defaults`, `worker`, `artifacts` and `cleanup` in `.pi/oracle.json`. Browser and authentication settings are global only. These are the defaults from [config.ts](../extensions/oracle/config.ts):
+All settings are optional. Global settings go in `~/.pi/agent/oracle.json`. Trusted projects can override `defaults`, `worker`, `artifacts` and `cleanup` in `.pi/oracle.json`. Project `cleanup` overrides apply only to jobs from that project; jobs from other projects use the global retention settings. Browser and authentication settings are global only. These are the defaults from [config.ts](../extensions/oracle/config.ts):
 
 ```json
 {

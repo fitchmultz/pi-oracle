@@ -7,6 +7,8 @@ const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const VERSION_RE = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$/u;
 const WAIVER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const DATE_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/u;
+const WORKFLOW_PIN_RULE = "agent-baseline/workflow-pin";
+const WORKFLOW_SCOPE_RE = /^\.github\/workflows\/[^/]+\.ya?ml$/u;
 
 const TOP_LEVEL_KEYS = new Set(["$schema", "standards", "waivers", "sizeOverrides"]);
 const STANDARD_KEYS = new Set(["slug", "version", "url"]);
@@ -15,6 +17,9 @@ const WAIVER_KEYS = new Set([
   "rule",
   "scope",
   "approvedBy",
+  "decisionRef",
+  "decidedBy",
+  "program",
   "approvedAt",
   "reason",
   "compensatingCheck",
@@ -230,18 +235,21 @@ function listTrackedFiles(repoRoot, errors) {
 /**
  * @param {string} scope
  * @param {readonly string[]} trackedFiles
- * @returns {boolean}
+ * @param {boolean} exactScope
+ * @returns {string | undefined}
  */
-function scopeMatchesTracked(scope, trackedFiles) {
-  if (scope === ".") {
-    return trackedFiles.length > 0;
+function untrackedScopeReason(scope, trackedFiles, exactScope) {
+  if (exactScope) {
+    return trackedFiles.includes(scope) ? undefined : "is not a Git-tracked workflow file.";
   }
   const normalized = scope.replace(/\/+$/u, "");
-  if (normalized.length === 0) {
-    return false;
-  }
   const prefix = `${normalized}/`;
-  return trackedFiles.some((file) => file === normalized || file.startsWith(prefix));
+  const matches =
+    scope === "."
+      ? trackedFiles.length > 0
+      : normalized.length > 0 &&
+        trackedFiles.some((file) => file === normalized || file.startsWith(prefix));
+  return matches ? undefined : "matches zero tracked files.";
 }
 
 /**
@@ -321,11 +329,33 @@ function validateWaiverLifecycle(entry, label, errors) {
 /**
  * @param {Record<string, unknown>} entry
  * @param {string} label
+ * @param {string[]} errors
+ */
+function validateWaiverMetadata(entry, label, errors) {
+  const { decisionRef, decidedBy, program } = entry;
+  for (const [field, value] of Object.entries({
+    decisionRef,
+    decidedBy,
+    program,
+  })) {
+    if (value !== undefined && !isNonEmptyString(value)) {
+      errors.push(`${label}.${field}: must be a non-empty string.`);
+    }
+  }
+  if (decidedBy !== undefined && decisionRef === undefined) {
+    errors.push(`${label}.decisionRef: required when decidedBy is present.`);
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} entry
+ * @param {string} label
  * @param {Set<string>} seenIds
  * @param {string[]} errors
  * @returns {{
  *   id: string;
  *   scope: string | undefined;
+ *   exactScope: boolean;
  *   expiresOn: string | undefined;
  *   removalCommand: string | undefined;
  * }}
@@ -333,7 +363,8 @@ function validateWaiverLifecycle(entry, label, errors) {
 function validateWaiverFields(entry, label, seenIds, errors) {
   checkAllowedKeys(entry, WAIVER_KEYS, label, errors);
 
-  const { id: rawId, approvedAt, scope: rawScope } = entry;
+  const { id: rawId, rule, approvedAt, scope: rawScope } = entry;
+  const exactScope = rule === WORKFLOW_PIN_RULE;
   const id = typeof rawId === "string" ? rawId : label;
   if (typeof rawId !== "string" || !WAIVER_ID_RE.test(rawId)) {
     errors.push(`${label}.id: must match ^[A-Za-z0-9][A-Za-z0-9._-]*$.`);
@@ -349,6 +380,8 @@ function validateWaiverFields(entry, label, seenIds, errors) {
     }
   }
 
+  validateWaiverMetadata(entry, label, errors);
+
   if (typeof approvedAt !== "string" || !isValidDateString(approvedAt)) {
     errors.push(`${label}.approvedAt: must be a valid YYYY-MM-DD date.`);
   }
@@ -357,12 +390,16 @@ function validateWaiverFields(entry, label, seenIds, errors) {
   let scope;
   if (typeof rawScope !== "string" || !isSafeRelativePath(rawScope, true)) {
     errors.push(`${label}.scope: must be a safe relative POSIX path or ".".`);
+  } else if (exactScope && !WORKFLOW_SCOPE_RE.test(rawScope)) {
+    errors.push(
+      `${label}.scope: ${WORKFLOW_PIN_RULE} requires an exact .github/workflows/<filename>.yml or .yaml path.`,
+    );
   } else {
     scope = rawScope;
   }
 
   const lifecycle = validateWaiverLifecycle(entry, label, errors);
-  return { id, scope, ...lifecycle };
+  return { id, scope, exactScope, ...lifecycle };
 }
 
 /**
@@ -394,14 +431,11 @@ function validateWaivers(rawWaivers, repoRoot, today, probe, trackedFiles, error
       errors.push(`Waiver ${waiver.id} expired on ${waiver.expiresOn} (today UTC: ${today}).`);
     }
 
-    if (
-      waiver.scope !== undefined &&
-      trackedFiles !== undefined &&
-      !scopeMatchesTracked(waiver.scope, trackedFiles)
-    ) {
-      errors.push(
-        `Waiver ${waiver.id} is stale/orphaned: scope "${waiver.scope}" matches zero tracked files.`,
-      );
+    if (waiver.scope !== undefined && trackedFiles !== undefined) {
+      const detail = untrackedScopeReason(waiver.scope, trackedFiles, waiver.exactScope);
+      if (detail !== undefined) {
+        errors.push(`Waiver ${waiver.id} is stale/orphaned: scope "${waiver.scope}" ${detail}`);
+      }
     }
 
     if (probe && waiver.removalCommand !== undefined) {

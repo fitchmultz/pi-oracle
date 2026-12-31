@@ -3,18 +3,17 @@
  */
 
 import { spawn } from "node:child_process";
+import { stopSmokeChildren, trackSmokeChild, USE_PROCESS_GROUP } from "../smoke-process.mjs";
 
 /** @import { SmokeOptions } from "../../platform-smoke.config.mjs" */
 /** @typedef {{stdout: string, stderr: string, code: number, signal: NodeJS.Signals | null, timedOut: boolean}} CrabboxResult */
-/** @typedef {{ child: import("node:child_process").ChildProcess, exited: Promise<void>, isCleanup: boolean }} TrackedChild */
 
 const CRABBOX_BIN = nonempty(process.env["PI_ORACLE_SMOKE_CRABBOX"]) ?? "crabbox";
-const USE_PROCESS_GROUP = process.platform !== "win32";
 const ABORT_SIGKILL_MS = 5_000;
 
 let aborted = false;
 
-/** @type {Set<TrackedChild>} */
+/** @type {Set<ReturnType<typeof trackSmokeChild>>} */
 const activeChildren = new Set();
 
 /** @type {Set<Promise<void>>} */
@@ -49,127 +48,57 @@ function env(name) {
 }
 
 /**
- * @param {import("node:child_process").ChildProcess} child
- * @param {NodeJS.Signals} signal
- */
-function signalChildTree(child, signal) {
-  if (USE_PROCESS_GROUP && child.pid !== undefined) {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {
-      // Fall through to direct child signal if process group already exited.
-    }
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // The child may have exited already.
-  }
-}
-
-/**
  * @param {string[]} args
  * @param {{timeout?: number, allowDuringAbort?: boolean}} [opts]
  * @returns {Promise<CrabboxResult>}
  */
-export function execCrabbox(args, opts = {}) {
+export async function execCrabbox(args, opts = {}) {
   const isCleanup = opts.allowDuringAbort === true;
   if (aborted && !isCleanup) {
-    return Promise.resolve({
+    return {
       stdout: "",
       stderr: "[platform-smoke] crabbox command aborted",
       code: 130,
       signal: "SIGTERM",
       timedOut: false,
-    });
-  }
-  return new Promise((resolve) => {
-    const child = spawn(CRABBOX_BIN, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CRABBOX_SYNC_GIT_SEED: "false" },
-      detached: USE_PROCESS_GROUP,
-    });
-    /** @type {Buffer[]} */
-    const stdoutChunks = [];
-    /** @type {Buffer[]} */
-    const stderrChunks = [];
-    /** @type {NodeJS.Timeout | undefined} */
-    let timeout;
-    /** @type {NodeJS.Timeout | undefined} */
-    let killTimeout;
-    let timedOut = false;
-    let settled = false;
-
-    const clearTimers = () => {
-      if (timeout) {
-        clearTimeout(timeout);
-        timeout = undefined;
-      }
-      if (killTimeout) {
-        clearTimeout(killTimeout);
-        killTimeout = undefined;
-      }
     };
-
-    /** @type {Promise<void>} */
-    const exited = new Promise((resolveExit) => {
-      /** @param {CrabboxResult} result */
-      const finish = (result) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        clearTimers();
-        activeChildren.delete(tracked);
-        resolveExit(undefined);
-        resolve(result);
-      };
-
-      child.on("error", (error) => {
-        finish({
-          stdout: Buffer.concat(stdoutChunks).toString(),
-          stderr: `${Buffer.concat(stderrChunks).toString()}\n${error.message}`.trim(),
-          code: timedOut ? 124 : 1,
-          signal: null,
-          timedOut,
-        });
-      });
-
-      child.on("close", (code, signal) => {
-        finish({
-          stdout: Buffer.concat(stdoutChunks).toString(),
-          stderr: Buffer.concat(stderrChunks).toString(),
-          code: timedOut ? 124 : (code ?? (signal === null ? 0 : 1)),
-          signal,
-          timedOut,
-        });
-      });
-    });
-
-    /** @type {TrackedChild} */
-    const tracked = { child, exited, isCleanup };
-    activeChildren.add(tracked);
-
-    if ((opts.timeout ?? 0) > 0) {
-      timeout = setTimeout(() => {
-        timedOut = true;
-        stderrChunks.push(
-          Buffer.from(
-            `\n[platform-smoke] crabbox command timed out after ${String(opts.timeout)}ms\n`,
-          ),
-        );
-        signalChildTree(child, "SIGTERM");
-        killTimeout = setTimeout(() => {
-          signalChildTree(child, "SIGKILL");
-        }, 10_000);
-        killTimeout.unref();
-      }, opts.timeout);
-    }
-
-    child.stdout.on("data", (/** @type {Buffer} */ chunk) => stdoutChunks.push(chunk));
-    child.stderr.on("data", (/** @type {Buffer} */ chunk) => stderrChunks.push(chunk));
+  }
+  const child = spawn(CRABBOX_BIN, args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, CRABBOX_SYNC_GIT_SEED: "false" },
+    detached: USE_PROCESS_GROUP,
   });
+  const timeoutMs = opts.timeout ?? 0;
+  const tracked = trackSmokeChild(child, timeoutMs, 10_000);
+  if (!isCleanup) {
+    activeChildren.add(tracked);
+  }
+  /** @type {Buffer[]} */
+  const stdoutChunks = [];
+  /** @type {Buffer[]} */
+  const stderrChunks = [];
+  child.stdout.on("data", (/** @type {Buffer} */ chunk) => stdoutChunks.push(chunk));
+  child.stderr.on("data", (/** @type {Buffer} */ chunk) => stderrChunks.push(chunk));
+  try {
+    const { code, signal, error, timedOut } = await tracked.done;
+    let stderr = Buffer.concat(stderrChunks).toString();
+    let exitCode = 1;
+    if (timedOut) {
+      stderr += `\n[platform-smoke] crabbox command timed out after ${timeoutMs}ms\n`;
+      exitCode = 124;
+    } else if (error === undefined) {
+      exitCode = code ?? (signal === null ? 0 : 1);
+    }
+    return {
+      stdout: Buffer.concat(stdoutChunks).toString(),
+      stderr: error === undefined ? stderr : `${stderr}\n${error.message}`.trim(),
+      code: exitCode,
+      signal: error === undefined ? signal : null,
+      timedOut,
+    };
+  } finally {
+    activeChildren.delete(tracked);
+  }
 }
 
 /**
@@ -333,30 +262,9 @@ export async function stopLease(config, targetName, leaseId) {
   return stopPromise;
 }
 
-async function terminateRunningChildren() {
-  const running = [...activeChildren].filter((entry) => !entry.isCleanup);
-  if (running.length === 0) {
-    return;
-  }
-  for (const entry of running) {
-    signalChildTree(entry.child, "SIGTERM");
-  }
-  const killTimer = setTimeout(() => {
-    for (const entry of running) {
-      signalChildTree(entry.child, "SIGKILL");
-    }
-  }, ABORT_SIGKILL_MS);
-  killTimer.unref();
-  try {
-    await Promise.allSettled(running.map((entry) => entry.exited));
-  } finally {
-    clearTimeout(killTimer);
-  }
-}
-
 export async function stopOwnedLeases() {
   aborted = true;
-  await terminateRunningChildren();
+  await stopSmokeChildren(activeChildren, ABORT_SIGKILL_MS);
   while (pendingWarmups.size > 0) {
     await Promise.allSettled(pendingWarmups);
   }

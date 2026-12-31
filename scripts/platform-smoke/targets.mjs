@@ -6,7 +6,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import defaultConfig from "../../platform-smoke.config.mjs";
 /** @import { SmokeOptions, TargetConfig, ReleaseCandidate } from "../../platform-smoke.config.mjs" */
 /** @import { Check } from "./assertions.mjs" */
 /** @import { CrabboxResult } from "./crabbox-runner.mjs" */
@@ -23,6 +22,12 @@ import {
   writeSummary,
 } from "./artifacts.mjs";
 import { nonempty, runOnLease, stopLease, warmupLease } from "./crabbox-runner.mjs";
+import {
+  authEnvNamesForProvider,
+  resolveSmokeModel,
+  resolveSmokeProvider,
+  truthyEnv,
+} from "./provider-policy.mjs";
 
 function makeRunId() {
   return `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -93,37 +98,10 @@ function posixSection(name, command) {
 }
 
 /** @param {SmokeOptions} [config] */
-function realSmokeProvider(config = {}) {
-  return (
-    nonempty(process.env["PI_ORACLE_REAL_TEST_PROVIDER"]) ??
-    nonempty(config.realSmoke?.defaultProvider) ??
-    defaultConfig.realSmoke.defaultProvider
-  );
-}
-
-/** @param {SmokeOptions} [config] */
-function realSmokeModel(config = {}) {
-  return (
-    nonempty(process.env["PI_ORACLE_REAL_TEST_MODEL"]) ??
-    nonempty(config.realSmoke?.defaultModel) ??
-    defaultConfig.realSmoke.defaultModel
-  );
-}
-
-/** @param {string | undefined} value */
-function truthy(value) {
-  return /^(1|true|yes|on)$/i.test(value ?? "");
-}
-
-function realSmokeUsesModelAgent() {
-  return truthy(process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"]);
-}
-
-/** @param {SmokeOptions} [config] */
 function realSmokeAllowedEnvNames(config = {}) {
-  const provider = realSmokeProvider(config);
-  const authNames = realSmokeUsesModelAgent()
-    ? (config.realSmoke?.authEnvByProvider?.[provider] ?? [])
+  const provider = resolveSmokeProvider(config);
+  const authNames = truthyEnv(process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"])
+    ? authEnvNamesForProvider(provider, config)
     : [];
   return [
     "PI_ORACLE_REAL_TEST_PROVIDER",
@@ -141,9 +119,9 @@ function shellQuote(value) {
 
 /** @param {SmokeOptions} [config] */
 export function buildRealExtensionCommand(_targetName = "ubuntu", config = {}) {
-  const provider = realSmokeProvider(config);
-  const model = realSmokeModel(config);
-  const useModelAgent = realSmokeUsesModelAgent();
+  const provider = resolveSmokeProvider(config);
+  const model = resolveSmokeModel(config);
+  const useModelAgent = truthyEnv(process.env["PI_ORACLE_REAL_TEST_MODEL_AGENT"]);
   return [
     "set -euo pipefail",
     `export PI_ORACLE_REAL_TEST_PROVIDER=${shellQuote(provider)}`,
@@ -183,13 +161,35 @@ export function buildPlatformBuildCommand(
   lines.push(
     'echo "Starting pi-oracle platform-build in $(pwd) at $(date -u +%Y-%m-%dT%H:%M:%SZ)"',
   );
-  lines.push('RUN_ROOT=".platform-smoke-runs/platform-build-$(date -u +%Y%m%dT%H%M%SZ)-$$"');
   lines.push('SOURCE_ROOT="$(pwd)"');
-  lines.push('PACK_DIR="$SOURCE_ROOT/$RUN_ROOT/pack"');
-  lines.push('PI_PROJECT="$SOURCE_ROOT/$RUN_ROOT/pi-project"');
-  lines.push('mkdir -p "$PACK_DIR" "$PI_PROJECT"');
+  lines.push('RUN_ROOT_ABS=""');
+  lines.push("cleanup() {");
+  lines.push("  cleanup_rc=$?");
+  lines.push("  trap - EXIT INT TERM");
+  lines.push('  if [ -n "$RUN_ROOT_ABS" ] && [ -d "$RUN_ROOT_ABS" ]; then');
+  lines.push('    rm -rf -- "$RUN_ROOT_ABS"');
+  lines.push("  fi");
+  lines.push('  return "$cleanup_rc"');
+  lines.push("}");
+  lines.push("trap cleanup EXIT");
+  lines.push("trap 'cleanup; exit 130' INT");
+  lines.push("trap 'cleanup; exit 143' TERM");
+  lines.push(
+    'mkdir -p -- "$SOURCE_ROOT/.platform-smoke-runs" || { echo "failed to create .platform-smoke-runs" >&2; exit 1; }',
+  );
+  lines.push(
+    'RUN_ROOT_ABS=$(mktemp -d "$SOURCE_ROOT/.platform-smoke-runs/platform-build.XXXXXXXXXX") || { echo "failed to create platform-build temp dir" >&2; exit 1; }',
+  );
+  lines.push('RUN_ROOT=".platform-smoke-runs/$(basename -- "$RUN_ROOT_ABS")"');
+  lines.push('PACK_DIR="$RUN_ROOT_ABS/pack"');
+  lines.push('PI_PROJECT="$RUN_ROOT_ABS/pi-project"');
+  lines.push('PI_AGENT_DIR="$RUN_ROOT_ABS/pi-agent"');
+  lines.push(
+    'mkdir -p -- "$PACK_DIR" "$PI_PROJECT" "$PI_AGENT_DIR" || { echo "failed to create platform-build subdirectories" >&2; exit 1; }',
+  );
   lines.push('echo "PLATFORM_RUN_ROOT=$RUN_ROOT"');
   lines.push('echo "PLATFORM_PI_PROJECT=$PI_PROJECT"');
+  lines.push('echo "PLATFORM_PI_AGENT_DIR=$PI_AGENT_DIR"');
   lines.push("");
   lines.push("NODE_VERSION=$(node --version)");
   lines.push("NODE_MAJOR=${NODE_VERSION#v}");
@@ -239,13 +239,13 @@ export function buildPlatformBuildCommand(
     lines.push("BUILD_WORKER_EXIT=$?");
     lines.push('cat "$PACK_DIR/build-worker.stderr.txt" >&2');
     lines.push(
-      'if [ "$BUILD_WORKER_EXIT" -eq 0 ]; then PACK_TARBALL=$(npm pack --ignore-scripts --silent 2>"$PACK_DIR/npm-pack.stderr.txt"); PACK_EXIT=$?; else PACK_TARBALL=""; PACK_EXIT=$BUILD_WORKER_EXIT; fi',
+      'if [ "$BUILD_WORKER_EXIT" -eq 0 ]; then PACK_TARBALL=$(npm pack --ignore-scripts --silent --pack-destination "$PACK_DIR" 2>"$PACK_DIR/npm-pack.stderr.txt" | awk \'NF { last = $0 } END { print last }\'); PACK_EXIT=$?; else PACK_TARBALL=""; PACK_EXIT=$BUILD_WORKER_EXIT; fi',
     );
     lines.push('cat "$PACK_DIR/npm-pack.stderr.txt" >&2 2>/dev/null || true');
-    lines.push('echo "PLATFORM_NPM_PACK_EXIT=$PACK_EXIT"');
     lines.push(
-      'if [ -n "$PACK_TARBALL" ] && [ -f "$PACK_TARBALL" ]; then mv "$PACK_TARBALL" "$PACK_DIR/$PACK_TARBALL"; fi',
+      'if [ "$PACK_EXIT" -eq 0 ] && { [ -z "$PACK_TARBALL" ] || [ ! -f "$PACK_DIR/$PACK_TARBALL" ]; }; then echo "npm pack did not produce a tarball in $PACK_DIR" >&2; PACK_EXIT=1; fi',
     );
+    lines.push('echo "PLATFORM_NPM_PACK_EXIT=$PACK_EXIT"');
   }
   lines.push('echo "PLATFORM_PACKED_TARBALL=$PACK_TARBALL"');
   lines.push('printf "%s\\n" "$PACK_TARBALL" > "$PACK_DIR/packed-tarball.txt"');
@@ -255,7 +255,7 @@ export function buildPlatformBuildCommand(
   lines.push('if [ ! -x "$PI_CLI" ]; then PI_CLI="$(command -v pi || true)"; fi');
   lines.push('echo "PLATFORM_PI_CLI=$PI_CLI"');
   lines.push(
-    'if [ -n "$PACK_TARBALL" ] && [ -n "$PI_CLI" ] && [ -f "$PACK_DIR/$PACK_TARBALL" ]; then (cd "$PI_PROJECT" && npm init -y >"$PACK_DIR/packed-node-install.stdout.txt" 2>"$PACK_DIR/packed-node-install.stderr.txt" && npm install --ignore-scripts --no-save "$PACK_DIR/$PACK_TARBALL" >>"$PACK_DIR/packed-node-install.stdout.txt" 2>>"$PACK_DIR/packed-node-install.stderr.txt"); PACKED_NODE_INSTALL_EXIT=$?; else echo "missing pi cli or tarball" >"$PACK_DIR/packed-node-install.stderr.txt"; PACKED_NODE_INSTALL_EXIT=1; fi',
+    'if [ "$PACK_EXIT" -eq 0 ] && [ -n "$PACK_TARBALL" ] && [ -n "$PI_CLI" ] && [ -f "$PACK_DIR/$PACK_TARBALL" ]; then (cd "$PI_PROJECT" && npm init -y >"$PACK_DIR/packed-node-install.stdout.txt" 2>"$PACK_DIR/packed-node-install.stderr.txt" && npm install --ignore-scripts --no-save "$PACK_DIR/$PACK_TARBALL" >>"$PACK_DIR/packed-node-install.stdout.txt" 2>>"$PACK_DIR/packed-node-install.stderr.txt"); PACKED_NODE_INSTALL_EXIT=$?; else echo "missing pi cli or tarball" >"$PACK_DIR/packed-node-install.stderr.txt"; PACKED_NODE_INSTALL_EXIT=1; fi',
   );
   lines.push('echo "PLATFORM_PACKED_NODE_INSTALL_EXIT=$PACKED_NODE_INSTALL_EXIT"');
   lines.push(
@@ -271,7 +271,7 @@ export function buildPlatformBuildCommand(
     ),
   );
   lines.push(
-    `if [ "$PACKED_NODE_INSTALL_EXIT" -eq 0 ] && [ -n "$PI_CLI" ]; then (cd "$PI_PROJECT" && PI_OFFLINE=1 "$PI_CLI" install -l ./node_modules/${packageName} --approve >"$PACK_DIR/pi-install.stdout.txt" 2>"$PACK_DIR/pi-install.stderr.txt"); PI_INSTALL_EXIT=$?; else echo "packed npm install failed or missing pi cli" >"$PACK_DIR/pi-install.stderr.txt"; PI_INSTALL_EXIT=1; fi`,
+    `if [ "$PACKED_NODE_INSTALL_EXIT" -eq 0 ] && [ -n "$PI_CLI" ]; then (cd "$PI_PROJECT" && env -u PI_ORACLE_DATA_DIR -u PI_ORACLE_JOBS_DIR PI_CODING_AGENT_DIR="$PI_AGENT_DIR" PI_OFFLINE=1 "$PI_CLI" install -l ./node_modules/${packageName} --approve >"$PACK_DIR/pi-install.stdout.txt" 2>"$PACK_DIR/pi-install.stderr.txt"); PI_INSTALL_EXIT=$?; else echo "packed npm install failed or missing pi cli" >"$PACK_DIR/pi-install.stderr.txt"; PI_INSTALL_EXIT=1; fi`,
   );
   lines.push('echo "PLATFORM_PI_INSTALL_EXIT=$PI_INSTALL_EXIT"');
   lines.push(
@@ -289,7 +289,7 @@ export function buildPlatformBuildCommand(
   lines.push("");
   lines.push('echo "=== pi list ==="');
   lines.push(
-    'if [ -n "$PI_CLI" ]; then (cd "$PI_PROJECT" && PI_OFFLINE=1 "$PI_CLI" list --approve >"$PACK_DIR/pi-list.stdout.txt" 2>"$PACK_DIR/pi-list.stderr.txt"); PI_LIST_EXIT=$?; else echo "missing pi cli" >"$PACK_DIR/pi-list.stderr.txt"; PI_LIST_EXIT=1; fi',
+    'if [ -n "$PI_CLI" ]; then (cd "$PI_PROJECT" && env -u PI_ORACLE_DATA_DIR -u PI_ORACLE_JOBS_DIR PI_CODING_AGENT_DIR="$PI_AGENT_DIR" PI_OFFLINE=1 "$PI_CLI" list --approve >"$PACK_DIR/pi-list.stdout.txt" 2>"$PACK_DIR/pi-list.stderr.txt"); PI_LIST_EXIT=$?; else echo "missing pi cli" >"$PACK_DIR/pi-list.stderr.txt"; PI_LIST_EXIT=1; fi',
   );
   lines.push('echo "PLATFORM_PI_LIST_EXIT=$PI_LIST_EXIT"');
   lines.push(
@@ -551,7 +551,7 @@ function suiteChecks(config, suiteName, result, command, violations) {
       "assertions.json",
     ];
   } else {
-    const provider = realSmokeProvider(config);
+    const provider = resolveSmokeProvider(config);
     checks = [
       {
         id: "real-smoke-exit-zero",

@@ -133,10 +133,14 @@ export function getJobJsonPath(jobDir: string): string {
   return join(jobDir, "job.json");
 }
 
+interface AtomicWriteOptions {
+  noClobber?: boolean;
+}
+
 export async function writeTextAtomic(
   filePath: string,
   text: string,
-  options: { noClobber?: boolean } = {},
+  options: AtomicWriteOptions = {},
 ): Promise<void> {
   const parent = dirname(filePath);
   if (options.noClobber !== true) {
@@ -167,8 +171,12 @@ export async function writeTextAtomic(
   }
 }
 
-export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
-  await writeTextAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`);
+export async function writeJsonAtomic(
+  filePath: string,
+  value: unknown,
+  options?: AtomicWriteOptions,
+): Promise<void> {
+  await writeTextAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`, options);
 }
 
 export function normalizeConversationKey(

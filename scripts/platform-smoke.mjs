@@ -5,6 +5,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs as parseNodeArgs } from "node:util";
+import { handleSmokeSignals } from "./smoke-process.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -165,47 +166,8 @@ async function runTargets(config, targets, suites, singleSuite) {
   /** @type {string | undefined} */
   let inputDir;
   let runConfig = config;
-  let handlingSignal = false;
-  /** @type {Promise<void> | null} */
-  let abortPromise = null;
-  const getAbortPromise = () => abortPromise;
-
   const { isAborted, stopOwnedLeases } = await import("./platform-smoke/crabbox-runner.mjs");
-
-  const cleanupTemp = () => {
-    if (inputDir !== undefined) {
-      rmSync(inputDir, { recursive: true, force: true });
-      inputDir = undefined;
-    }
-  };
-
-  /** @param {number} exitCode */
-  const handleSignal = (exitCode) => {
-    if (handlingSignal) {
-      return;
-    }
-    handlingSignal = true;
-    process.exitCode = exitCode;
-    process.off("SIGINT", onSigInt);
-    process.off("SIGTERM", onSigTerm);
-    const finish = async () => {
-      try {
-        await stopOwnedLeases();
-      } finally {
-        cleanupTemp();
-      }
-      process.exit(exitCode);
-    };
-    abortPromise = finish();
-    abortPromise.catch(() => {
-      cleanupTemp();
-      process.exit(exitCode);
-    });
-  };
-  const onSigInt = () => handleSignal(130);
-  const onSigTerm = () => handleSignal(143);
-  process.on("SIGINT", onSigInt);
-  process.on("SIGTERM", onSigTerm);
+  const signals = handleSmokeSignals(stopOwnedLeases);
 
   try {
     const tarball = process.env["PI_ORACLE_RELEASE_TARBALL"];
@@ -243,13 +205,13 @@ async function runTargets(config, targets, suites, singleSuite) {
       process.exitCode = 1;
     }
   } finally {
-    process.off("SIGINT", onSigInt);
-    process.off("SIGTERM", onSigTerm);
-    const pendingAbort = getAbortPromise();
-    if (pendingAbort !== null) {
-      await pendingAbort;
-    } else {
-      cleanupTemp();
+    try {
+      await signals.drain();
+      if (inputDir !== undefined) {
+        rmSync(inputDir, { recursive: true, force: true });
+      }
+    } finally {
+      signals.dispose();
     }
   }
 }
@@ -271,7 +233,8 @@ async function main() {
   const args = parseCliArgs(process.argv);
   if (args.command === null || args.command === "help") {
     printHelp(config);
-    process.exit(args.command === "help" ? 0 : 1);
+    process.exitCode = args.command === "help" ? 0 : 1;
+    return;
   }
   if (!config) {
     throw new Error("platform-smoke.config.mjs not found or failed to load");
@@ -292,7 +255,9 @@ async function main() {
   await runTargets(config, targets, suites, singleSuite);
 }
 
-main().catch((/** @type {unknown} */ error) => {
+try {
+  await main();
+} catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-});
+  process.exitCode ??= 1;
+}

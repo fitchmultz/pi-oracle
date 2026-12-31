@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fuzzyFilter, Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
@@ -132,7 +133,7 @@ async function markTerminalJobRead(
 export default function oracleExtension(pi: ExtensionAPI): void {
   let watcher: JobWatcher | undefined;
   let activeCtx: ExtensionContext | undefined;
-  let pruning: Promise<unknown> | undefined;
+  let pruning: Promise<void> | undefined;
 
   const updateFooterStatus = (activeCount: number) => {
     if (activeCtx?.hasUI !== true) {
@@ -188,7 +189,24 @@ export default function oracleExtension(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     const config = getConfig(ctx);
     const scannedJobs = listJobs({ includeAllProjects: true });
-    pruning = pruneExpiredJobs(config, undefined, scannedJobs).catch((error: unknown) => {
+    const cwd = resolve(ctx.cwd);
+    // A trusted project's retention override must never delete another project's history.
+    const { local, other } = Object.groupBy(scannedJobs, (job) =>
+      resolve(job.cwd) === cwd ? "local" : "other",
+    );
+    const globalConfig = other && ctx.isProjectTrusted() ? loadOracleConfig(ctx.cwd) : config;
+    const prune = async (previous: Promise<void> | undefined) => {
+      if (previous) {
+        await previous;
+      }
+      if (local) {
+        await pruneExpiredJobs(config, undefined, local);
+      }
+      if (other) {
+        await pruneExpiredJobs(globalConfig, undefined, other);
+      }
+    };
+    pruning = prune(pruning).catch((error: unknown) => {
       console.error("Could not prune expired Oracle jobs:", error);
     });
     await resetWatcher(ctx, scannedJobs);

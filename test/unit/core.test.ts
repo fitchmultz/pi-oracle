@@ -19,7 +19,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { expectRecord, parseRecord } from "../support.ts";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import { unpackTar } from "modern-tar";
@@ -30,15 +30,14 @@ import {
 } from "../../extensions/oracle/archive.ts";
 import {
   agentBrowserEnv,
+  BrowserSession,
   ensureChromeInstalled,
   parseEvalOutput,
-  resetAgentBrowserCommandCache,
   resolveAgentBrowserCommand,
   resolveAuthProfileDir,
   runAgentBrowser,
   scrubBrowserSubprocessEnv,
 } from "../../extensions/oracle/browser.ts";
-import { browserTiming } from "../../extensions/oracle/browser-timing.ts";
 import {
   DEFAULT_ORACLE_CONFIG,
   MAX_TIMER_MS,
@@ -253,7 +252,6 @@ await test("config resolves data/jobs/state paths dynamically from env overrides
 });
 
 await test("browser resolves bundled agent-browser binary and runs --version", async () => {
-  resetAgentBrowserCommandCache();
   const resolved = resolveAgentBrowserCommand();
   assert.ok(
     resolved.source === "bundled-native" || resolved.source === "bundled-js",
@@ -283,12 +281,33 @@ await test("the README documents the package's supported Node engine range", asy
   assert.equal(documentedRange, nodeRange);
 });
 
-await test("the repository tracks no maintained TypeScript declaration files", () => {
-  const declarations = execFileSync("git", ["ls-files", "*.d.ts", "*.d.mts", "*.d.cts"], {
-    cwd: new URL("../../", import.meta.url),
-    encoding: "utf8",
-  });
-  assert.equal(declarations, "");
+await test("the host project has no unchecked TypeScript declaration files", async () => {
+  // Crabbox runs from a source snapshot without Git metadata. Include dotfiles, too.
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const outputs = new Set([
+    ".git",
+    ".artifacts",
+    ".crabbox",
+    ".debug",
+    ".platform-smoke-runs",
+    ".pi",
+    ".cueloop",
+  ]);
+  const pending = [root];
+  for (const dir of pending) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (dir === root && outputs.has(entry.name)) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (entry.name !== "node_modules") {
+          pending.push(join(dir, entry.name));
+        }
+      } else {
+        assert.doesNotMatch(join(dir, entry.name), /\.d\.[cm]?ts$/);
+      }
+    }
+  }
 });
 
 await test("browser env scrubbing strips safe-storage and session overrides across POSIX and Windows", () => {
@@ -354,8 +373,9 @@ await test("agent-browser sees equivalent Windows settings from clean and mixed 
     createInterface({ input: socket }).once("line", (line) => {
       const { id, ...command } = parseRecord(line);
       calls.push(command);
-      const config = launches().at(-1)?.config;
+      const config = spawn.mock.calls.at(-1)?.arguments[2]?.env?.["AGENT_BROWSER_CONFIG"];
       if (
+        spawn.mock.calls.at(-1)?.arguments[1]?.includes("open") === true &&
         config !== undefined &&
         config.length > 0 &&
         config !== configPath &&
@@ -483,6 +503,21 @@ await test("agent-browser sees equivalent Windows settings from clean and mixed 
     await assert.rejects(readFile(config), { code: "ENOENT" });
   }
   assert.deepEqual(await readdir(dataDir), []);
+
+  await t.test("fill sends flag-shaped prompts literally", async () => {
+    const browser = new BrowserSession("oracle");
+    const prompts = ["--help", "--json", "--", "line one\nline two"];
+    for (const prompt of prompts) {
+      await browser.fill("#prompt", prompt, {
+        env: { HOME: root, AGENT_BROWSER_SOCKET_DIR: root, SystemRoot: process.env["SystemRoot"] },
+        timeoutMs: 5000,
+      });
+    }
+    assert.deepEqual(
+      calls.slice(3).map(({ action, selector, value }) => ({ action, selector, value })),
+      prompts.map((value) => ({ action: "fill", selector: "#prompt", value })),
+    );
+  });
 });
 
 await test("agent-browser ignores project config and ambient output formatting without mutating process.cwd()", async (t) => {
@@ -659,7 +694,6 @@ await test("ensureChromeInstalled checks structured chrome.installed status rath
     } else {
       process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = prevBin;
     }
-    resetAgentBrowserCommandCache();
     await rm(root, { recursive: true, force: true });
   });
 
@@ -672,7 +706,6 @@ exit 1
   );
   await chmod(stubBin, 0o755);
   process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = stubBin;
-  resetAgentBrowserCommandCache();
 
   await assert.rejects(
     () => ensureChromeInstalled({ autoInstall: false }),
@@ -680,8 +713,10 @@ exit 1
   );
 });
 
-await test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignoring children to SIGKILL", async (t) => {
+await test("runAgentBrowser closes stdin and joins cancelled children", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-browser-exec-"));
+  const script = join(root, "agent-browser.cjs");
+  const env = { HOME: root, USERPROFILE: root, SystemRoot: process.env["SystemRoot"] };
   const prevBin = process.env["PI_ORACLE_AGENT_BROWSER_BIN"];
   t.after(async () => {
     if (prevBin === undefined) {
@@ -689,52 +724,58 @@ await test("runAgentBrowser closes stdin immediately and escalates SIGTERM-ignor
     } else {
       process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = prevBin;
     }
-    resetAgentBrowserCommandCache();
     await rm(root, { recursive: true, force: true });
   });
+  process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = script;
 
-  process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = "/bin/cat";
-  resetAgentBrowserCommandCache();
-  const catRes = await runAgentBrowser([], { timeoutMs: 2_000 });
-  assert.equal(catRes.code, 0);
-  assert.equal(catRes.stdout, "");
-
-  const trapScript = join(root, "trap-term.sh");
-  const pidFile = join(root, "child.pid");
   await writeFile(
-    trapScript,
-    `#!/bin/sh
-trap '' TERM
-printf '%s\n' "$$" > ${JSON.stringify(pidFile)}
-exec >/dev/null 2>&1
-while :; do sleep 1; done
-`,
+    script,
+    "process.stdin.on('end', () => console.log('EOF')); process.stdin.resume();",
   );
-  await chmod(trapScript, 0o755);
-  process.env["PI_ORACLE_AGENT_BROWSER_BIN"] = trapScript;
-  resetAgentBrowserCommandCache();
+  const res = await runAgentBrowser([], { env, timeoutMs: 5_000 });
+  assert.equal(res.stdout.trim(), "EOF");
 
-  const originalDelay = browserTiming.sigkillEscalationMs;
+  const spawn = t.mock.method(childProcess, "execFile");
   t.after(() => {
-    browserTiming.sigkillEscalationMs = originalDelay;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   });
-  browserTiming.sigkillEscalationMs = 40;
-  await assert.rejects(() => runAgentBrowser([], { timeoutMs: 60 }), /timed out/i);
-  const childPid = Number((await readFile(pidFile, "utf8")).trim());
-  assert.ok(childPid > 0);
-  let alive = true;
-  for (let i = 0; i < 20 && alive; i += 1) {
-    try {
-      process.kill(childPid, 0);
-      await sleep(10);
-    } catch {
-      alive = false;
-    }
-  }
-  assert.equal(
-    alive,
-    false,
-    "timed-out child trapping SIGTERM must be killed by SIGKILL escalation",
+  syncBuiltinESMExports();
+
+  await t.test(
+    "escalates beyond SIGTERM using the production delay",
+    { skip: process.platform === "win32" },
+    async () => {
+      const termFile = join(root, "sigterm");
+      await writeFile(
+        script,
+        `const { writeFileSync } = require("node:fs");
+process.on("SIGTERM", () => writeFileSync(${JSON.stringify(termFile)}, "received"));
+console.log("ready");
+setTimeout(() => {}, 15_000);
+`,
+      );
+      const controller = new AbortController();
+      const result = runAgentBrowser([], { env, signal: controller.signal });
+      await Promise.all([
+        (async () => {
+          const child = spawn.mock.calls.at(-1)?.result;
+          assert.ok(child?.stdout);
+          try {
+            await once(child.stdout, "data", { signal: AbortSignal.timeout(5_000) });
+          } finally {
+            controller.abort();
+          }
+        })(),
+        assert.rejects(result, (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /aborted/);
+          assert.equal(spawn.mock.calls.at(-1)?.result?.signalCode, "SIGKILL");
+          return true;
+        }),
+      ]);
+      assert.equal(await readFile(termFile, "utf8"), "received");
+    },
   );
 });
 
