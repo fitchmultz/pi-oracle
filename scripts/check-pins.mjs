@@ -118,10 +118,11 @@ function suppliesAutomation(file, inputs) {
   if (file !== ".github/workflows/npm-release.yml") {
     return false;
   }
-  // Checkout resolves the destination against the workspace. The release runs
-  // automation/scripts there, and an expression cannot establish a different repo.
+  // Either input can select the code run from automation/scripts at release time.
   const path = scalarString(actionInput(inputs, "path"))?.trim() ?? "";
-  return repository.includes("${{") || resolve(path) === resolve("automation");
+  return (
+    repository.includes("${{") || path.includes("${{") || resolve(path) === resolve("automation")
+  );
 }
 
 /** @param {Violation[]} out @returns {UsesChecker} */

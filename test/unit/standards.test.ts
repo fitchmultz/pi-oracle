@@ -444,6 +444,7 @@ await test("release qualification checks the automation destination and unresolv
   for (const [repository, path] of [
     ["${{ github.repository_owner }}/.github", "automation"],
     ["${{ github.repository_owner }}/.github", "${{ env.CHECKOUT_DIR }}"],
+    ["another/repository", "${{ env.CHECKOUT_DIR }}"],
     ["another/repository", "./automation/"],
   ] as const) {
     await writeFile(
