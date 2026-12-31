@@ -18,6 +18,7 @@ export interface ProcessLockInfo {
 }
 
 const TERM_ESCALATION_MS = 5_000;
+const PROCESS_LOCK_RETRY_MS = 25;
 // Conservative, unmeasured bound for a cold PowerShell startup.
 const WINDOWS_IDENTITY_QUERY_LIMITS = { timeout: 3_000, maxBuffer: 4096 };
 
@@ -366,6 +367,24 @@ export async function acquireExclusiveProcessLock(
 ): Promise<ProcessLockInfo | undefined> {
   const result = await tryAcquireExclusiveProcessLock(lockPath);
   return result.status === "acquired" ? result.lock : undefined;
+}
+
+export async function waitForExclusiveProcessLock(
+  lockPath: string,
+  purpose: string,
+  signal?: AbortSignal,
+): Promise<ProcessLockInfo> {
+  while (true) {
+    signal?.throwIfAborted();
+    const result = await tryAcquireExclusiveProcessLock(lockPath);
+    if (result.status === "acquired") {
+      return result.lock;
+    }
+    if (result.status === "unreadable") {
+      throw new Error(`Oracle ${purpose} lock ${result.path} is unreadable or malformed.`);
+    }
+    await sleep(PROCESS_LOCK_RETRY_MS, undefined, { signal });
+  }
 }
 
 export async function releaseExclusiveProcessLock(lockPath: string, nonce: string): Promise<void> {

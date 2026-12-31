@@ -421,7 +421,15 @@ await test(
         );
       }
     }
-    const session = new FixtureSession(`oracle-fixture-${randomUUID().slice(0, 8)}`);
+    // The Ubuntu runner ships standalone Chromium alongside Google Chrome.
+    // Use that build for the DOM fixture rather than the system browser wrapper.
+    // https://github.com/actions/runner-images/blob/main/images/ubuntu/scripts/build/install-google-chrome.sh
+    const session = new FixtureSession(`oracle-fixture-${randomUUID().slice(0, 8)}`, {
+      executablePath:
+        process.platform === "linux" && process.env["GITHUB_ACTIONS"] === "true"
+          ? "/usr/bin/chromium"
+          : undefined,
+    });
     cleanup.defer(() => session.close());
     try {
       await session.open("");

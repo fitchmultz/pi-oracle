@@ -472,6 +472,59 @@ await test("dead-worker reconciliation records a retained archive cleanup warnin
   assert.equal(existsSync(archivePath), true);
 });
 
+await test("dead-worker reconciliation preserves cancellation acknowledged during archive removal", async (t) => {
+  await using cleanup = new AsyncDisposableStack();
+  const root = await mkdtemp(join(tmpdir(), "oracle-reconcile-cancel-"));
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  setTestEnv(t, "PI_ORACLE_JOBS_DIR", join(root, "jobs"));
+  const archivePath = join(root, "retained-context.tar.zst");
+  await writeFile(archivePath, "context");
+  const { job, jobDir } = await createJobRecord({
+    provider: "chatgpt",
+    cwd: root,
+    prompt: "Cancel during archive removal",
+    archivePath,
+    config: DEFAULT_ORACLE_CONFIG,
+  });
+  const stale = { ...job, createdAt: new Date(0).toISOString() };
+  await writeJsonAtomic(getJobJsonPath(jobDir), stale);
+
+  const remove = fs.rm;
+  const paused = Promise.withResolvers<undefined>();
+  const resume = Promise.withResolvers<undefined>();
+  let intercepted = false;
+  t.mock.method(fs, "rm", async (...args: Parameters<typeof remove>) => {
+    if (!intercepted && args[0] === archivePath) {
+      intercepted = true;
+      paused.resolve(undefined);
+      await resume.promise;
+    }
+    return remove(...args);
+  });
+  syncBuiltinESMExports();
+  cleanup.defer(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const reconciling = reconcileDeadWorker(stale);
+  cleanup.defer(async () => {
+    resume.resolve(undefined);
+    await Promise.allSettled([reconciling]);
+  });
+  await Promise.race([
+    paused.promise,
+    reconciling.then(() => assert.fail("reconciliation never reached archive removal")),
+  ]);
+  const cancelled = await cancelJob(job.id);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.error, "Cancelled by user.");
+  assert.equal(existsSync(archivePath), false);
+  resume.resolve(undefined);
+  assert.deepEqual(await reconciling, cancelled);
+  assert.deepEqual(readJob(job.id), cancelled);
+});
+
 await test("a paused launcher survives reconciliation but cannot overwrite cancellation", async (t) => {
   await using cleanup = new AsyncDisposableStack();
   const root = await mkdtemp(join(tmpdir(), "oracle-cancel-launch-"));

@@ -28,6 +28,7 @@ import {
   stopTrackedWorker,
   trackedProcessState,
   tryAcquireExclusiveProcessLock,
+  waitForExclusiveProcessLock,
   workerStartToken,
 } from "./process.ts";
 
@@ -299,6 +300,14 @@ function isUnlaunched(job: OracleJob): boolean {
   return job.status === "queued" && (job.workerPid === undefined || job.workerPid === 0);
 }
 
+function hasSameWorkerIdentity(job: OracleJob, other: OracleJob): boolean {
+  return (
+    job.workerPid === other.workerPid &&
+    job.workerStartToken === other.workerStartToken &&
+    job.workerNonce === other.workerNonce
+  );
+}
+
 function workerExitError(job: OracleJob): string {
   if (job.workerPid === undefined || job.workerPid === 0) {
     return "Job never started a live worker process.";
@@ -342,24 +351,18 @@ export async function reconcileDeadWorker(job: OracleJob, agentDir?: string): Pr
 
 async function recordWorkerExit(latest: OracleJob, jobDir: string): Promise<OracleJob> {
   // Identity queries yield to other writers. Don't overwrite a completion or a new owner.
-  const cancelled = isJobCancelRequested(jobDir);
-  if (cancelled) {
+  if (isJobCancelRequested(jobDir)) {
     await rm(pendingLaunchPath(jobDir), { force: true });
   }
   const current = readJobFromDir(jobDir);
   if (!current) {
     return latest;
   }
-  if (
-    isTerminalStatus(current.status) ||
-    current.workerPid !== latest.workerPid ||
-    current.workerStartToken !== latest.workerStartToken ||
-    current.workerNonce !== latest.workerNonce
-  ) {
+  if (isTerminalStatus(current.status) || !hasSameWorkerIdentity(current, latest)) {
     return current;
   }
 
-  return finishWorkerExit(jobDir, current, cancelled);
+  return finishWorkerExit(jobDir, current);
 }
 
 export async function cancelJob(
@@ -406,11 +409,7 @@ async function finishCancellation(jobDir: string, job: OracleJob): Promise<Oracl
   if (isTerminalStatus(current.status)) {
     return current;
   }
-  if (
-    current.workerNonce !== latest.workerNonce ||
-    current.workerPid !== latest.workerPid ||
-    current.workerStartToken !== latest.workerStartToken
-  ) {
+  if (!hasSameWorkerIdentity(current, latest)) {
     return finishCancellation(jobDir, current);
   }
   if (state === "alive") {
@@ -424,32 +423,48 @@ async function finishCancellation(jobDir: string, job: OracleJob): Promise<Oracl
     );
   }
 
-  return finishWorkerExit(jobDir, current, true);
+  const result = await finishWorkerExit(jobDir, current);
+  return !isTerminalStatus(result.status) && !hasSameWorkerIdentity(result, current)
+    ? finishCancellation(jobDir, result)
+    : result;
 }
 
-async function finishWorkerExit(
-  jobDir: string,
-  job: OracleJob,
-  cancelled: boolean,
-): Promise<OracleJob> {
-  const status = cancelled ? "cancelled" : "failed";
-  let message = cancelled ? "Cancelled by user." : workerExitError(job);
+async function finishWorkerExit(jobDir: string, job: OracleJob): Promise<OracleJob> {
+  let archiveWarning = "";
   try {
     await removeRetainedArchive(job);
   } catch (error) {
-    message += ` ${error instanceof Error ? error.message : String(error)}`;
+    archiveWarning = ` ${error instanceof Error ? error.message : String(error)}`;
   }
-  const now = new Date().toISOString();
-  const next: OracleJob = {
-    ...job,
-    status,
-    phase: status,
-    updatedAt: now,
-    completedAt: now,
-    error: message,
-  };
-  await writeJsonAtomic(getJobJsonPath(jobDir), next);
-  return next;
+
+  // Cleanup can stall. Only serialize publication, without waiting for a launcher.
+  const lockPath = join(jobDir, "terminal.lock");
+  const lock = await waitForExclusiveProcessLock(lockPath, "terminal");
+  try {
+    const current = readJobFromDir(jobDir);
+    if (!current) {
+      return job;
+    }
+    if (isTerminalStatus(current.status) || !hasSameWorkerIdentity(current, job)) {
+      return current;
+    }
+    const cancelled = isJobCancelRequested(jobDir);
+    const status = cancelled ? "cancelled" : "failed";
+    const message = cancelled ? "Cancelled by user." : workerExitError(current);
+    const now = new Date().toISOString();
+    const next: OracleJob = {
+      ...current,
+      status,
+      phase: status,
+      updatedAt: now,
+      completedAt: now,
+      error: message + archiveWarning,
+    };
+    await writeJsonAtomic(getJobJsonPath(jobDir), next);
+    return next;
+  } finally {
+    await releaseExclusiveProcessLock(lockPath, lock.nonce);
+  }
 }
 
 export async function removeRetainedArchive(job: OracleJob): Promise<void> {

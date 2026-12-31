@@ -294,7 +294,12 @@ await test("Windows cancelJob gives the worker time to exit and only escalates a
       const fixturePid = 987_654;
       const ticks = "639000000000000002";
       const events: string[] = [];
-      const query = mockStartTokenQuery(subtest, "win32", async () => {
+      const query = mockStartTokenQuery(subtest, "win32", async (_options, args) => {
+        if (args.at(-1)?.includes(`Get-Process -Id ${process.pid} `) === true) {
+          events.push("terminal lock");
+          return "639000000000000004\n";
+        }
+        assert.equal(args.at(-1)?.includes(`Get-Process -Id ${fixturePid} `), true);
         if (scenario === "reused PID" && events.includes("identity")) {
           return "639000000000000003\n";
         }
@@ -344,10 +349,10 @@ await test("Windows cancelJob gives the worker time to exit and only escalates a
       assert.deepEqual(
         events,
         scenario === "force kill"
-          ? ["identity", "grace period", "identity", "SIGKILL"]
-          : ["identity", "grace period"],
+          ? ["identity", "grace period", "identity", "SIGKILL", "terminal lock"]
+          : ["identity", "grace period", "terminal lock"],
       );
-      assert.equal(query.mock.callCount(), expectedQueries);
+      assert.equal(query.mock.callCount(), expectedQueries + 1);
     });
   }
 });

@@ -42,15 +42,15 @@ type StartTokenQuery = (
 export function mockStartTokenQuery(
   t: TestContext,
   platform: "darwin" | "win32",
-  lookup: (options: QueryOptions) => Promise<string>,
+  lookup: (options: QueryOptions, args: readonly string[]) => Promise<string>,
 ): Mock<StartTokenQuery> {
   t.after(() => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
   });
   t.mock.property(process, "platform", platform);
-  const query = t.mock.fn(async (_file: string, _args: string[], options: QueryOptions) => ({
-    stdout: await lookup(options),
+  const query = t.mock.fn(async (_file: string, args: string[], options: QueryOptions) => ({
+    stdout: await lookup(options, args),
     stderr: "",
   }));
   // Node uses the symbol at runtime, not the __promisify__ namespace in its declarations.
