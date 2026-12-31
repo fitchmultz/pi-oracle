@@ -401,6 +401,41 @@ await test("scripts/check-pins.mjs rejects unsupported workflow shapes", async (
   }
 });
 
+await test("shared automation checkouts use the same revision as the release workflows", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-checkout-pins-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const other = "c".repeat(40);
+  for (const [repository, ref, valid] of [
+    ["fitchmultz/.github", "${{ needs.plan.outputs.automation-ref }}", true],
+    ["FitchMultz/.GitHub", VALID_COMMIT_SHA, true],
+    ["fitchmultz/.github", `" ${VALID_COMMIT_SHA} "`, true],
+    ["fitchmultz/.github", `"\\u00a0${VALID_COMMIT_SHA}"`, false],
+    ["fitchmultz/.github", other, false],
+    ["FitchMultz/.GitHub", other, false],
+    ['"  FitchMultz/.GitHub  "', other, false],
+    ["fitchmultz/.github", "main", false],
+    ["fitchmultz/.github", "${{ needs.plan.outputs.source }}", false],
+    ["fitchmultz/.github", undefined, false],
+    ["fitchmultz/pi-oracle", "${{ needs.plan.outputs.source }}", true],
+  ] as const) {
+    const workflow = DEFAULT_WORKFLOW.replace(
+      `- uses: actions/checkout@${VALID_COMMIT_SHA}`,
+      [
+        `- uses: actions/checkout@${other}`,
+        "        with:",
+        `          repository: ${repository}`,
+        ...(ref === undefined ? [] : [`          ref: ${ref}`]),
+      ].join("\n"),
+    );
+    await writePinFixture(root, { workflow });
+    const result = runNodeScript(CHECK_PINS_SCRIPT, ["--root", root]);
+    assert.equal(result.status, valid ? 0 : 1, `${repository}@${String(ref)}: ${result.stderr}`);
+    if (!valid) {
+      assert.match(result.stderr, /automation/i);
+    }
+  }
+});
+
 await test("scripts/check-pins.mjs rejects split release automation pins across workflows", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "oracle-pins-alignment-"));
   t.after(() => rm(root, { recursive: true, force: true }));

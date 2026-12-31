@@ -17,6 +17,7 @@ const LOCAL_USES_RE = /^\.\/[^\s@]+$/;
 const SHA_USES_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s@]+)?@[0-9a-f]{40}$/;
 const RELEASE_AUTOMATION_USES_RE =
   /^fitchmultz\/\.github\/\.github\/(?:workflows\/(?:npm-release(?:-[\w-]+)?|pi-compatibility|resolve-hosts)\.ya?ml|actions\/[^\s@]+)@/i;
+const RELEASE_PLAN_REF_RE = /^\$\{\{\s*needs\.plan\.outputs\.automation-ref\s*\}\}$/;
 const DOCKER_USES_RE = /^docker:\/\/[^\s@]+@sha256:[0-9a-f]{64}$/;
 const IMAGE_DIGEST_RE = /^(?:docker:\/\/)?[^\s@]+@sha256:[0-9a-f]{64}$/;
 const PACKAGE_MANAGER_NPM_RE = /^npm@(\d+\.\d+\.\d+)$/;
@@ -32,7 +33,7 @@ const NPM_VALUE_FLAGS = new Set(
 /**
  * @typedef {{ file: string, line: number, message: string }} Violation
  * @typedef {{ line: number, text: string }} DockerfileInstruction
- * @typedef {(file: string, lc: LineCounter, pair: Pair) => void} UsesChecker
+ * @typedef {(file: string, lc: LineCounter, pair: Pair, step?: unknown) => void} UsesChecker
  */
 
 /** @param {string[]} argv @returns {{ help: true } | { help: false, root: string }} */
@@ -106,7 +107,48 @@ function validateUsesValue(uses) {
 function createUsesChecker(out) {
   /** @type {{ sha: string, file: string, line: number } | undefined} */
   let automationPin;
-  return (file, lc, pair) => {
+  /** @param {string} file @param {number} line @param {string} sha */
+  const checkAutomationPin = (file, line, sha) => {
+    automationPin ??= { sha, file, line };
+    if (sha !== automationPin.sha) {
+      fail(
+        out,
+        file,
+        line,
+        `release automation pin "${sha}" does not match "${automationPin.sha}" at ${automationPin.file}:${automationPin.line}; update together`,
+      );
+    }
+  };
+  /** @param {string} file @param {LineCounter} lc @param {number} line @param {YAMLMap} step */
+  const checkCheckout = (file, lc, line, step) => {
+    /** @type {unknown} */
+    const inputs = mapPairsByKey(step, "with")[0]?.value;
+    if (!isMap(inputs)) {
+      return;
+    }
+    /** @param {string} key */
+    const input = (key) =>
+      inputs.items.findLast((entry) => scalarString(entry.key)?.toLowerCase() === key);
+    const repository = input("repository");
+    if (scalarString(repository?.value)?.trim().toLowerCase() !== "fitchmultz/.github") {
+      return;
+    }
+    const ref = input("ref");
+    const refLine = nodeLine(lc, ref?.value, nodeLine(lc, repository?.value, line));
+    // Checkout recognizes a commit SHA after trimming ASCII whitespace only.
+    const value = (scalarString(ref?.value) ?? "").replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "");
+    if (/^[0-9a-f]{40}$/.test(value)) {
+      checkAutomationPin(file, refLine, value);
+    } else if (!RELEASE_PLAN_REF_RE.test(value)) {
+      fail(
+        out,
+        file,
+        refLine,
+        "release automation checkout ref must be a full 40-character lowercase hex commit SHA or ${{ needs.plan.outputs.automation-ref }}",
+      );
+    }
+  };
+  return (file, lc, pair, step) => {
     const line = nodeLine(lc, pair.value, nodeLine(lc, pair.key, 1));
     const uses = scalarString(pair.value)?.trim();
     if (uses === undefined) {
@@ -119,16 +161,9 @@ function createUsesChecker(out) {
       return;
     }
     if (RELEASE_AUTOMATION_USES_RE.test(uses)) {
-      const sha = uses.slice(uses.lastIndexOf("@") + 1);
-      automationPin ??= { sha, file, line };
-      if (sha !== automationPin.sha) {
-        fail(
-          out,
-          file,
-          line,
-          `release automation pin "${sha}" does not match "${automationPin.sha}" at ${automationPin.file}:${automationPin.line}; update together`,
-        );
-      }
+      checkAutomationPin(file, line, uses.slice(uses.lastIndexOf("@") + 1));
+    } else if (isMap(step) && /^actions\/checkout@/i.test(uses)) {
+      checkCheckout(file, lc, line, step);
     }
   };
 }
@@ -183,7 +218,7 @@ function checkJobSteps(file, lc, stepsNode, fallbackLine, checkUses, out) {
   for (const step of stepsNode.items) {
     for (const pair of mappingPairs(file, lc, step, line, "step", out)) {
       if (scalarString(pair.key) === "uses") {
-        checkUses(file, lc, pair);
+        checkUses(file, lc, pair, step);
       }
     }
   }
